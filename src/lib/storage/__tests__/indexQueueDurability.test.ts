@@ -6,7 +6,6 @@ import {
   resetQueuesForTests,
   setCommitImplForTests,
   flushAllQueues,
-  IndexRetryExhaustedError,
   IndexNotReadyError,
 } from "../indexQueue";
 import { isCurrentOptimisticState } from "../../../hooks/useFileActions";
@@ -111,29 +110,23 @@ describe("IndexQueue integrity", () => {
     expect(committedStates(calls)).toEqual([["a"], ["b"]]);
   });
 
-  it("keeps the newest state in stuckEntry after retry exhaustion and commits it on manual retry", async () => {
+  it("keeps retrying through more than five network failures and commits automatically", async () => {
     vi.useFakeTimers();
     const calls: TeleFile[][] = [];
-    let fail = true;
+    let failuresRemaining = 7;
     setCommitImplForTests(CHANNEL, async (state) => {
       calls.push(state);
-      if (fail) throw new Error("network timeout");
+      if (failuresRemaining > 0) {
+        failuresRemaining--;
+        throw new Error("network timeout");
+      }
     });
 
-    const a = enqueueSave(CHANNEL, [A]);
-    const aOutcome = a.catch((err) => err as Error);
-    await vi.advanceTimersByTimeAsync(120_000);
+    const saved = enqueueSave(CHANNEL, [A]);
+    await vi.advanceTimersByTimeAsync(600_000);
 
-    await expect(aOutcome).resolves.toBeInstanceOf(IndexRetryExhaustedError);
-    expect(useFileStore.getState().indexQueueState).toBe("failed");
-    expect(calls.length).toBeGreaterThanOrEqual(6);
-
-    fail = false;
-    const before = calls.length;
-    retryQueue(CHANNEL);
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(calls.length).toBe(before + 1);
+    await expect(saved).resolves.toBeUndefined();
+    expect(calls.length).toBe(8);
     expect(committedStates(calls)[calls.length - 1]).toEqual(["a"]);
     expect(useFileStore.getState().indexQueueState).toBe("idle");
   });
