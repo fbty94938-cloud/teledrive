@@ -124,7 +124,7 @@ mod windows_host {
                     if let Ok(mut pending) = self.pending.lock() {
                         pending.remove(&request_id);
                     }
-                    Err(FspError::WIN32(1460))
+                    Err(FspError::NTSTATUS(0xC00000B5u32 as i32))
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     if let Ok(mut pending) = self.pending.lock() {
@@ -497,9 +497,9 @@ pub fn get_winfsp_drive_status(state: tauri::State<'_, WinFspMountState>) -> Win
             mount_point,
             read_only: true,
             phase: if mounted {
-                "read-only-fixture-mounted"
+                "remote-catalog-mounted"
             } else if runtime_initialized {
-                "winfsp-ready-fixture-not-mounted"
+                "winfsp-ready-remote-not-mounted"
             } else if installed {
                 "driver-found-runtime-init-failed"
             } else {
@@ -524,7 +524,7 @@ pub fn get_winfsp_drive_status(state: tauri::State<'_, WinFspMountState>) -> Win
 }
 
 #[tauri::command]
-pub fn start_winfsp_fixture_mount(
+pub fn start_winfsp_remote_mount(
     app: tauri::AppHandle,
     state: tauri::State<'_, WinFspMountState>,
     mount_point: Option<String>,
