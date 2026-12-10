@@ -2,7 +2,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { logger } from "@/lib/logger";
 import { useFileStore } from "@/stores/fileStore";
-import { useAuthStore } from "@/stores/authStore";
 import type { TeleFile } from "@/lib/types";
 import { normalizeFolderFullPath, normalizeFolderPath } from "@/lib/utils";
 import { resolveDownloadSegments } from "@/lib/telegram/downloader";
@@ -10,6 +9,7 @@ import { getClient } from "@/lib/telegram/client";
 import { iteratePipelinedDownloadParts } from "@/lib/telegram/pipelinedDownload";
 import {
   computeE2eeSeekPlan,
+  E2EE_HEADER_BYTES,
   requireEncryptionKey,
   StreamDecryptor,
 } from "@/lib/secure/e2ee";
@@ -30,7 +30,6 @@ interface WinFspEntry {
 }
 
 const READ_CHUNK_BYTES = 512 * 1024;
-const E2EE_HEADER_BYTES = 24;
 
 function catalogPath(relativePath: string): string {
   if (!relativePath || relativePath === ".") return "/";
@@ -124,7 +123,6 @@ function bytesToBase64(bytes: Uint8Array): string {
 }
 
 async function readWireRange(
-  file: TeleFile,
   peer: unknown,
   segments: Array<{ messageId: number; media: unknown; size: number }>,
   rangeStart: number,
@@ -179,17 +177,16 @@ async function readFileRange(file: TeleFile, offset: number, requestedLength: nu
   });
 
   if (!file.enc) {
-    return readWireRange(file, peer, segments, offset, offset + length - 1);
+    return readWireRange(peer, segments, offset, offset + length - 1);
   }
 
   // TDE1 uses independently authenticated 512 KiB plaintext blocks. Fetch the
   // small stream header, calculate the exact encrypted byte range, then decrypt
   // only the blocks that overlap the requested Windows read.
-  const header = await readWireRange(file, peer, segments, 0, E2EE_HEADER_BYTES - 1);
+  const header = await readWireRange(peer, segments, 0, E2EE_HEADER_BYTES - 1);
   const seek = computeE2eeSeekPlan(header, plainSize, offset, offset + length - 1);
   const encryptionKey = await requireEncryptionKey(file.enc.s);
   const encryptedRange = await readWireRange(
-    file,
     peer,
     segments,
     seek.wireStartOffset,
