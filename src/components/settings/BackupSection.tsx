@@ -101,8 +101,33 @@ const INTERVAL_PRESETS: Array<{
   { value: "24h", labelKey: "backup.cadence.every24h", minutes: 1440 },
 ];
 
-const MAX_FOLDERS = 5;
-const MAX_EXCLUDES = 20;
+const MAX_FOLDERS = 10;
+const MAX_EXCLUDES = 48;
+
+const WSL_HOME_SOURCE = String.raw`\\wsl.localhost\Ubuntu\home\user`;
+const WSL_HOME_SAFE_EXCLUDES = [
+  "**/.ssh", "**/.ssh/**",
+  "**/.gnupg", "**/.gnupg/**",
+  "**/.aws", "**/.aws/**",
+  "**/.azure", "**/.azure/**",
+  "**/.kube", "**/.kube/**",
+  "**/.docker", "**/.docker/**",
+  "**/.local/share/twinmind/vault", "**/.local/share/twinmind/vault/**",
+  "**/.env*", "**/.netrc", "**/.git-credentials",
+  "**/id_rsa*", "**/id_ed25519*",
+  "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx",
+  "**/.cache", "**/.cache/**",
+  "**/.venv", "**/.venv/**",
+  "**/venv", "**/venv/**",
+  "**/__pycache__", "**/__pycache__/**",
+  "**/.pytest_cache", "**/.pytest_cache/**",
+  "**/.mypy_cache", "**/.mypy_cache/**",
+  "**/.ruff_cache", "**/.ruff_cache/**",
+  "**/target", "**/target/**",
+  "**/.tox", "**/.tox/**",
+  "**/.npm/_cacache/**", "**/.cargo/registry/**",
+  "**/.nvm", "**/.nvm/**", "**/.deno", "**/.deno/**",
+];
 
 export default function BackupSection() {
   const { t } = useTranslation("settings");
@@ -123,6 +148,7 @@ export default function BackupSection() {
     removeFolder,
     addExclude,
     removeExclude,
+    applyPreset,
   } = useBackupFolders();
   const {
     isRunning: runnerIsRunning,
@@ -291,6 +317,24 @@ export default function BackupSection() {
     addFolder(target);
     setManualFolderInput("");
     setFolderDialogOpen(false);
+  }
+
+  function handleAddWslHomePreset() {
+    const isWindows = typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent);
+    if (isWebRuntime() || !isWindows) {
+      toast.error("The Ubuntu WSL home preset is available in the Windows desktop app only.");
+      return;
+    }
+    if (!paths.includes(WSL_HOME_SOURCE) && paths.length >= MAX_FOLDERS) {
+      toast.warning(t("backup.toasts.maxFolders", { count: MAX_FOLDERS }));
+      return;
+    }
+
+    applyPreset(WSL_HOME_SOURCE, WSL_HOME_SAFE_EXCLUDES);
+    // Do not let an existing global auto-delete preference remove WSL source files.
+    setAutoDelete(false);
+    toast.success("Ubuntu WSL home added as a backup source. Automatic source deletion is off.");
+    toast.info("A single source scan is capped at 250,000 entries. Your WSL home is larger, so split it into smaller top-level sources if the first run reports truncation. Nothing is deleted.");
   }
 
   function handleAddExclude() {
@@ -525,6 +569,20 @@ export default function BackupSection() {
                 <FolderPlus className="h-3.5 w-3.5 mr-1.5 text-[#0B57D0] dark:text-[#8ab4f8]" />
                 {t("backup.folders.add")}
               </Button>
+
+              {typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent) && !isWebRuntime() && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleAddWslHomePreset}
+                  disabled={paths.includes(WSL_HOME_SOURCE) || paths.length >= MAX_FOLDERS || isSaving}
+                  className="rounded-full text-xs font-medium border-slate-300 dark:border-white/[0.08] hover:bg-slate-100 dark:hover:bg-white/[0.06] text-slate-700 dark:text-slate-200 cursor-pointer h-9 px-4"
+                >
+                  <FolderPlus className="h-3.5 w-3.5 mr-1.5 text-[#0B57D0] dark:text-[#8ab4f8]" />
+                  {paths.includes(WSL_HOME_SOURCE) ? "Ubuntu home added" : "Add Ubuntu WSL home"}
+                </Button>
+              )}
               {!isMobilePlatform() && (
                 <button
                   type="button"
