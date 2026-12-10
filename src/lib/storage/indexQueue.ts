@@ -639,38 +639,6 @@ class ChannelQueue {
   }
 
   /**
-   * Exhausted transient retries: keep the newest state and try again every
-   * 60s, in addition to the manual Retry button. Never silently drop it.
-   */
-  private scheduleStuckRetry(): void {
-    if (this.stuckTimer) {
-      clearTimeout(this.stuckTimer);
-      this.stuckTimer = null;
-    }
-    if (!this.stuckEntry) return;
-    this.stuckTimer = setTimeout(() => {
-      this.stuckTimer = null;
-      if (!this.stuckEntry) {
-        this.updateStoreState();
-        return;
-      }
-      if (this.pending) {
-        // A newer snapshot already won; the stuck one is obsolete.
-        this.stuckEntry = null;
-        this.updateStoreState();
-        void this.drain();
-        return;
-      }
-      this.retryingEntry = this.stuckEntry;
-      this.stuckEntry = null;
-      this.retryAttempt = 0;
-      this.lastError = null;
-      void this.drain();
-      this.updateStoreState();
-    }, 60_000);
-  }
-
-  /**
    * Writes the index atomically.
    *
    * Fast path: one changed chunk, stable chunk count -> one in-place edit
@@ -1266,12 +1234,18 @@ async function resolvePeerWithTimeout(client: any, channelId: string): Promise<a
 
 const queues: Map<string, ChannelQueue> = new Map();
 
+/**
+ * Wake pending transient index writes after connectivity is restored.
+ * Telegram FLOOD_WAIT remains authoritative and is never bypassed.
+ */
+export function resumePendingIndexWrites(): void {
+  for (const queue of queues.values()) queue.resumeAfterNetworkRestore();
+}
+
 // Resume transient index writes as soon as the Tauri WebView reports that
-// connectivity has returned. The queue itself preserves Telegram FLOOD_WAIT.
+// connectivity has returned. Keep this module safe to import in Node tests.
 if (typeof window !== "undefined") {
-  window.addEventListener("online", () => {
-    for (const queue of queues.values()) queue.resumeAfterNetworkRestore();
-  });
+  window.addEventListener("online", resumePendingIndexWrites);
 }
 
 /**
