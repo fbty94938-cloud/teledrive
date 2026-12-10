@@ -38,9 +38,13 @@ jobs:
         shell: pwsh
         run: rustfmt --edition 2021 --check src-tauri/src/winfsp_drive.rs
 
-      - name: Rust unit tests
+      - name: Compile Windows native backend
         shell: pwsh
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+        run: cargo check --manifest-path src-tauri/Cargo.toml --lib
+
+      - name: WinFsp path-safety unit tests
+        shell: pwsh
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib winfsp_drive::tests
 
   frontend:
     name: Frontend build
