@@ -46,7 +46,6 @@ mod windows_host {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use tauri::{AppHandle, Emitter};
-    use winfsp::U16CStr;
     use windows::Win32::Foundation::{
         STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_NOT_A_DIRECTORY,
         STATUS_OBJECT_NAME_NOT_FOUND,
@@ -57,6 +56,7 @@ mod windows_host {
     };
     use winfsp::host::{CoarseGuard, FileSystemHost, VolumeParams};
     use winfsp::FspError;
+    use winfsp::U16CStr;
 
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
