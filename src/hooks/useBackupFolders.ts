@@ -112,7 +112,11 @@ export function useBackupFolders(): UseBackupFolders {
       const trimmedPath = absPath.trim();
       if (!trimmedPath) return false;
       const nextPaths = paths.includes(trimmedPath) ? paths : [...paths, trimmedPath];
-      const nextExcludes = Array.from(new Set([...excludes, ...excludePatterns.map((p) => p.trim()).filter(Boolean)]));
+      // Preset safety exclusions take priority over older custom patterns
+      // when the license-store persistence cap is reached.
+      const nextExcludes = Array.from(
+        new Set([...excludePatterns.map((p) => p.trim()).filter(Boolean), ...excludes]),
+      );
       if (nextPaths.length === paths.length && sameArr(nextExcludes, excludes)) return true;
       void persist(nextPaths, nextExcludes);
       return true;
