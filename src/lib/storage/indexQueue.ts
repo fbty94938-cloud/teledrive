@@ -146,13 +146,13 @@ export const CHUNK_SIZE = 25;
  */
 const EDIT_TIMEOUT_MS = 20_000;
 /**
- * Telegram floods a channel after ~20 messages in a burst. A 460-file index
- * used to send 47 chunks back-to-back and immediately enter a 5-minute
- * FLOOD_WAIT. One second between chunks keeps structural writes under the
- * limit without meaningfully slowing normal 1-3 chunk saves.
+ * Telegram returned FLOOD_WAIT_270/273 during a 38-chunk structural index
+ * commit when chunks were sent 1.1s apart. Keep catalog message traffic below
+ * ~15 sends/minute (4s spacing), leaving headroom for file-upload and other
+ * channel messages. Tests bypass this delay.
  */
 const CHUNK_SEND_DELAY_MS =
-  import.meta.env.MODE === "test" ? 0 : 1_100;
+  import.meta.env.MODE === "test" ? 0 : 4_000;
 
 function sleep(ms: number): Promise<void> {
   return ms <= 0 ? Promise.resolve() : new Promise((r) => setTimeout(r, ms));
