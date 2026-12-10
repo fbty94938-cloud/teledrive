@@ -232,7 +232,9 @@ mod windows_host {
     }
 
     pub fn stop_mount(state: &Mutex<MountState>) -> Result<(), String> {
-        let mut guard = state.lock().map_err(|_| "WinFsp mount state lock poisoned".to_string())?;
+        let mut guard = state
+            .lock()
+            .map_err(|_| "WinFsp mount state lock poisoned".to_string())?;
         if let Some(mut host) = guard.host.take() {
             host.stop();
             host.unmount();
