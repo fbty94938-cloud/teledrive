@@ -1,4 +1,5 @@
 import { useState, useCallback, useEffect } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { logger } from "@/lib/logger";
 import { HardDrive, RefreshCw, Info, Loader2, Files, Folder, Trash2, ShieldCheck, RotateCcw, Radio, MessageSquare, ArrowLeftRight } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
@@ -18,6 +19,18 @@ import { useAuthStore } from "@/stores/authStore";
 import { Button } from "@/components/ui/button";
 import { getErrorMessage } from "@/lib/utils";
 import { toast } from "sonner";
+import { isWebRuntime } from "@/lib/runtime/bridge";
+
+
+interface WinFspDriveStatus {
+  platformSupported: boolean;
+  driverInstalled: boolean;
+  runtimeInitialized: boolean;
+  mounted: boolean;
+  mountPoint: string | null;
+  readOnly: boolean;
+  phase: string;
+}
 
 function formatBytes(bytes: number): string {
   if (!bytes || !isFinite(bytes) || bytes <= 0) return "0 Bytes";
@@ -54,6 +67,54 @@ export default function StorageSection() {
   const [eligibleChannels, setEligibleChannels] = useState<EligibleChannel[]>([]);
   const [customChannelInput, setCustomChannelInput] = useState("");
   const openRecovery = useRecoveryStore((s) => s.openFor);
+
+  const [winfspStatus, setWinfspStatus] = useState<WinFspDriveStatus | null>(null);
+  const [winfspBusy, setWinfspBusy] = useState(false);
+
+  const refreshWinFspStatus = useCallback(async () => {
+    if (isWebRuntime()) return;
+    try {
+      const status = await invoke<WinFspDriveStatus>("get_winfsp_drive_status");
+      setWinfspStatus(status);
+    } catch (error) {
+      logger.debug("[StorageSection] WinFsp status unavailable:", error);
+      setWinfspStatus(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshWinFspStatus();
+  }, [refreshWinFspStatus]);
+
+  const handleMountWinFspPreview = useCallback(async () => {
+    setWinfspBusy(true);
+    try {
+      const status = await invoke<WinFspDriveStatus>(
+        "start_winfsp_fixture_mount",
+        { mountPoint: "T:" },
+      );
+      setWinfspStatus(status);
+      toast.success("Read-only WinFsp preview mounted at T:.");
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Could not mount the WinFsp preview."));
+    } finally {
+      setWinfspBusy(false);
+    }
+  }, []);
+
+  const handleStopWinFspPreview = useCallback(async () => {
+    setWinfspBusy(true);
+    try {
+      await invoke("stop_winfsp_mount");
+      await refreshWinFspStatus();
+      toast.success("WinFsp preview unmounted.");
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Could not unmount the WinFsp preview."));
+    } finally {
+      setWinfspBusy(false);
+    }
+  }, [refreshWinFspStatus]);
+
 
   useEffect(() => {
     let active = true;
@@ -507,6 +568,48 @@ export default function StorageSection() {
           </div>
         )}
       </div>
+
+
+      {/* WinFsp development preview — fixture only, not connected to Telegram yet. */}
+      {winfspStatus?.platformSupported && (
+        <div className="p-5 border border-slate-200/90 dark:border-white/[0.06] rounded-2xl bg-white dark:bg-[#0c0d0f] shadow-xs space-y-3.5">
+          <div className="flex items-center gap-3">
+            <div className="h-9 w-9 rounded-full bg-sky-500/10 dark:bg-sky-500/20 text-sky-600 dark:text-sky-300 flex items-center justify-center shrink-0">
+              <HardDrive className="h-4.5 w-4.5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <h3 className="text-sm font-semibold text-[#1F1F1F] dark:text-[#E3E3E3]">
+                WinFsp drive development preview
+              </h3>
+              <p className="text-xs text-[#747775] dark:text-[#8E918F]">
+                {winfspStatus.mounted
+                  ? `Mounted at ${winfspStatus.mountPoint ?? "T:"} · read-only fixture`
+                  : winfspStatus.driverInstalled
+                    ? "WinFsp detected · ready for a read-only preview"
+                    : "WinFsp driver not detected"}
+              </p>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={winfspBusy || !winfspStatus.driverInstalled || !winfspStatus.runtimeInitialized}
+              onClick={() => void (winfspStatus.mounted ? handleStopWinFspPreview() : handleMountWinFspPreview())}
+              className="rounded-full text-xs font-medium h-8 px-3.5 shrink-0"
+            >
+              {winfspBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : winfspStatus.mounted ? (
+                "Unmount T:"
+              ) : (
+                "Mount preview T:"
+              )}
+            </Button>
+          </div>
+          <p className="text-xs text-[#747775] dark:text-[#8E918F] leading-relaxed">
+            This temporary read-only preview exposes a test README.txt only. It is not connected to your Telegram files yet, does not upload anything, and is not a bootable Ubuntu disk.
+          </p>
+        </div>
+      )}
 
       {/* Storage Guidelines Info Box */}
       <div className="p-4 rounded-2xl border border-slate-200/60 dark:border-white/[0.06] bg-[#F0F4F9] dark:bg-[#060709] text-xs text-[#444746] dark:text-[#C4C7C5] leading-relaxed flex items-start gap-3">
