@@ -27,7 +27,7 @@ mod windows_host {
     use super::{FIXTURE_DATA, FIXTURE_NAME};
     use std::ffi::OsStr;
     use std::sync::Mutex;
-    use widestring::U16CStr;
+    use winfsp::U16CStr;
     use windows::Win32::Foundation::{
         STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_NOT_A_DIRECTORY,
         STATUS_OBJECT_NAME_NOT_FOUND,
@@ -36,7 +36,7 @@ mod windows_host {
         DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
         VolumeInfo, WideNameInfo,
     };
-    use winfsp::host::{FileSystemHost, VolumeParams};
+    use winfsp::host::{CoarseGuard, FileSystemHost, VolumeParams};
     use winfsp::FspError;
 
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -72,7 +72,7 @@ mod windows_host {
         fn relative_path(file_name: &U16CStr) -> Result<String, FspError> {
             let raw = file_name.to_string_lossy();
             let relative = raw.trim_start_matches('\\');
-            super::super::normalize_catalog_path(relative)
+            super::normalize_catalog_path(relative)
                 .map_err(|_| FspError::NTSTATUS(STATUS_ACCESS_DENIED_I32))
         }
     }
@@ -175,7 +175,7 @@ mod windows_host {
     }
 
     pub struct MountState {
-        pub host: Option<FileSystemHost<PreviewFileSystem>>,
+        pub host: Option<FileSystemHost<PreviewFileSystem, CoarseGuard>>,
         pub mount_point: Option<String>,
     }
 
@@ -217,7 +217,7 @@ mod windows_host {
             .case_preserved_names(true)
             .case_sensitive_search(false);
 
-        let mut host = FileSystemHost::new(volume, PreviewFileSystem)
+        let mut host = FileSystemHost::<PreviewFileSystem, CoarseGuard>::new(volume, PreviewFileSystem)
             .map_err(|e| format!("Failed to create WinFsp host: {e}"))?;
         host.mount(&mount_point)
             .map_err(|e| format!("Failed to mount {mount_point}: {e}"))?;
@@ -290,14 +290,15 @@ pub fn get_winfsp_drive_status(state: tauri::State<'_, WinFspMountState>) -> Win
         let installed = winfsp_driver_installed();
         let runtime_initialized = installed && winfsp::winfsp_init().is_ok();
         let mount_point = windows_host::mount_point(&state.inner);
+        let mounted = mount_point.is_some();
         return WinFspDriveStatus {
             platform_supported: true,
             driver_installed: installed,
             runtime_initialized,
-            mounted: mount_point.is_some(),
+            mounted,
             mount_point,
             read_only: true,
-            phase: if mount_point.is_some() {
+            phase: if mounted {
                 "read-only-fixture-mounted"
             } else if runtime_initialized {
                 "winfsp-ready-fixture-not-mounted"
