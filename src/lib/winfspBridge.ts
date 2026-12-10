@@ -44,24 +44,74 @@ function pathKey(path: string): string {
   return normalizeFolderPath(path).normalize("NFC").toLocaleLowerCase("en-US");
 }
 
-function activeFiles(): TeleFile[] {
+interface CatalogIndex {
+  byPath: Map<string, TeleFile>;
+  children: Map<string, WinFspEntry[]>;
+}
+
+let indexedFiles: TeleFile[] | null = null;
+let catalogIndex: CatalogIndex | null = null;
+
+function getCatalogIndex(): CatalogIndex {
   const state = useFileStore.getState();
   if (state.indexLoadState !== "ready" || !state.bootstrapComplete) {
     throw new Error("TeleDrive catalog is not ready yet. Wait for the initial Telegram index sync.");
   }
-  return state.files.filter((file) => !file.trashed && !file.archived);
+
+  if (indexedFiles !== state.files || !catalogIndex) {
+    const byPath = new Map<string, TeleFile>();
+    const childrenByParent = new Map<string, Map<string, { entry: WinFspEntry; uploadedAt: number }>>();
+
+    for (const file of state.files) {
+      if (file.trashed || file.archived) continue;
+
+      const fullPathKey = pathKey(normalizeFolderFullPath(file.folderPath, file.name));
+      const previous = byPath.get(fullPathKey);
+      if (!previous || (file.uploadedAt ?? 0) >= (previous.uploadedAt ?? 0)) {
+        byPath.set(fullPathKey, file);
+      }
+
+      const parentKey = pathKey(file.folderPath);
+      let childMap = childrenByParent.get(parentKey);
+      if (!childMap) {
+        childMap = new Map();
+        childrenByParent.set(parentKey, childMap);
+      }
+      const nameKey = file.name.normalize("NFC").toLocaleLowerCase("en-US");
+      const previousChild = childMap.get(nameKey);
+      if (!previousChild || (file.uploadedAt ?? 0) >= previousChild.uploadedAt) {
+        childMap.set(nameKey, {
+          entry: {
+            name: file.name,
+            isDirectory: isFolder(file),
+            size: isFolder(file) ? 0 : Math.max(0, Number(file.size) || 0),
+          },
+          uploadedAt: file.uploadedAt ?? 0,
+        });
+      }
+    }
+
+    const children = new Map<string, WinFspEntry[]>();
+    for (const [parentKey, items] of childrenByParent) {
+      children.set(
+        parentKey,
+        Array.from(items.values())
+          .map((item) => item.entry)
+          .sort((a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base" })),
+      );
+    }
+
+    indexedFiles = state.files;
+    catalogIndex = { byPath, children };
+  }
+
+  return catalogIndex;
 }
 
 function findEntry(relativePath: string): TeleFile | undefined {
   const fullPath = catalogPath(relativePath);
   if (fullPath === "/") return undefined;
-
-  const targetKey = pathKey(fullPath);
-  const candidates = activeFiles().filter(
-    (file) => pathKey(normalizeFolderFullPath(file.folderPath, file.name)) === targetKey,
-  );
-  if (candidates.length <= 1) return candidates[0];
-  return candidates.sort((a, b) => (b.uploadedAt ?? 0) - (a.uploadedAt ?? 0))[0];
+  return getCatalogIndex().byPath.get(pathKey(fullPath));
 }
 
 function statEntry(relativePath: string) {
@@ -84,27 +134,8 @@ function listDirectory(relativePath: string): { entries: WinFspEntry[] } {
   if (parent !== "/" && !statEntry(relativePath).isDirectory) {
     throw new Error("not a directory");
   }
-
-  const files = activeFiles();
-  const parentKey = pathKey(parent);
-  const entries = files
-    .filter((file) => pathKey(file.folderPath) === parentKey)
-    .map((file) => ({
-      name: file.name,
-      isDirectory: isFolder(file),
-      size: isFolder(file) ? 0 : Math.max(0, Number(file.size) || 0),
-    }));
-
-  const seen = new Set<string>();
-  const unique = entries
-    .filter((entry) => {
-      const key = entry.name.normalize("NFC").toLocaleLowerCase("en-US");
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .sort((a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base" }));
-  return { entries: unique };
+  const entries = getCatalogIndex().children.get(pathKey(parent)) ?? [];
+  return { entries };
 }
 
 function concatBytes(chunks: Uint8Array[], expectedLength: number): Uint8Array {
