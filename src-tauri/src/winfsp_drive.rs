@@ -47,7 +47,7 @@ mod windows_host {
     use std::sync::{mpsc, Arc, Mutex};
     use tauri::{AppHandle, Emitter};
     use windows::Win32::Foundation::{
-        STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_NOT_A_DIRECTORY,
+        STATUS_ACCESS_DENIED, STATUS_NOT_A_DIRECTORY,
         STATUS_OBJECT_NAME_NOT_FOUND,
     };
     use winfsp::filesystem::{
@@ -101,7 +101,7 @@ mod windows_host {
                 length,
             };
 
-            if let Err(error) = self.app.emit("winfsp-request", &request) {
+            if let Err(_error) = self.app.emit("winfsp-request", &request) {
                 if let Ok(mut pending) = self.pending.lock() {
                     pending.remove(&request_id);
                 }
@@ -171,7 +171,7 @@ mod windows_host {
         fn relative_path(file_name: &U16CStr) -> winfsp::Result<String> {
             let raw = file_name.to_string_lossy();
             let relative = raw.trim_start_matches('\\');
-            super::super::normalize_catalog_path(relative)
+            super::normalize_catalog_path(relative)
                 .map_err(|_| FspError::NTSTATUS(STATUS_ACCESS_DENIED_I32))
         }
 
