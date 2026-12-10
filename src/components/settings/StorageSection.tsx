@@ -86,30 +86,30 @@ export default function StorageSection() {
     void refreshWinFspStatus();
   }, [refreshWinFspStatus]);
 
-  const handleMountWinFspPreview = useCallback(async () => {
+  const handleMountWinFspRemote = useCallback(async () => {
     setWinfspBusy(true);
     try {
       const status = await invoke<WinFspDriveStatus>(
-        "start_winfsp_fixture_mount",
+        "start_winfsp_remote_mount",
         { mountPoint: "T:" },
       );
       setWinfspStatus(status);
-      toast.success("Read-only WinFsp preview mounted at T:.");
+      toast.success("TeleDrive read-only cloud drive mounted at T:.");
     } catch (error) {
-      toast.error(getErrorMessage(error, "Could not mount the WinFsp preview."));
+      toast.error(getErrorMessage(error, "Could not mount the TeleDrive drive."));
     } finally {
       setWinfspBusy(false);
     }
   }, []);
 
-  const handleStopWinFspPreview = useCallback(async () => {
+  const handleStopWinFspRemote = useCallback(async () => {
     setWinfspBusy(true);
     try {
       await invoke("stop_winfsp_mount");
       await refreshWinFspStatus();
-      toast.success("WinFsp preview unmounted.");
+      toast.success("TeleDrive T: drive unmounted.");
     } catch (error) {
-      toast.error(getErrorMessage(error, "Could not unmount the WinFsp preview."));
+      toast.error(getErrorMessage(error, "Could not unmount TeleDrive T:."));
     } finally {
       setWinfspBusy(false);
     }
@@ -579,13 +579,13 @@ export default function StorageSection() {
             </div>
             <div className="min-w-0 flex-1">
               <h3 className="text-sm font-semibold text-[#1F1F1F] dark:text-[#E3E3E3]">
-                WinFsp drive development preview
+                TeleDrive cloud drive (T:)
               </h3>
               <p className="text-xs text-[#747775] dark:text-[#8E918F]">
                 {winfspStatus.mounted
-                  ? `Mounted at ${winfspStatus.mountPoint ?? "T:"} · read-only fixture`
+                  ? `Mounted at ${winfspStatus.mountPoint ?? "T:"} · read-only remote catalog`
                   : winfspStatus.driverInstalled
-                    ? "WinFsp detected · ready for a read-only preview"
+                    ? "WinFsp detected · ready to mount your Telegram file catalog"
                     : "WinFsp driver not detected"}
               </p>
             </div>
@@ -593,7 +593,7 @@ export default function StorageSection() {
               variant="outline"
               size="sm"
               disabled={winfspBusy || !winfspStatus.driverInstalled || !winfspStatus.runtimeInitialized}
-              onClick={() => void (winfspStatus.mounted ? handleStopWinFspPreview() : handleMountWinFspPreview())}
+              onClick={() => void (winfspStatus.mounted ? handleStopWinFspRemote() : handleMountWinFspRemote())}
               className="rounded-full text-xs font-medium h-8 px-3.5 shrink-0"
             >
               {winfspBusy ? (
@@ -601,12 +601,12 @@ export default function StorageSection() {
               ) : winfspStatus.mounted ? (
                 "Unmount T:"
               ) : (
-                "Mount preview T:"
+                "Mount T:"
               )}
             </Button>
           </div>
           <p className="text-xs text-[#747775] dark:text-[#8E918F] leading-relaxed">
-            This temporary read-only preview exposes a test README.txt only. It is not connected to your Telegram files yet, does not upload anything, and is not a bootable Ubuntu disk.
+            This is a read-only cloud file drive backed by your existing TeleDrive catalog. Files are read on demand through your authenticated Telegram session. Upload and write support is not enabled yet. It is not a bootable Ubuntu disk.
           </p>
         </div>
       )}
