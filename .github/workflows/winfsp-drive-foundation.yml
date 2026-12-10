@@ -72,6 +72,7 @@ jobs:
           src/lib/backup/__tests__/runner.test.ts
           src/lib/storage/__tests__/indexQueueCommit.test.ts
           src/lib/storage/__tests__/indexQueueDurability.test.ts
+          src/stores/__tests__/fileStore.test.ts
 
       - name: Build frontend
         run: npm run build
