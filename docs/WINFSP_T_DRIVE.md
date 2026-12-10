@@ -76,3 +76,29 @@ The adapter must call these paths via an explicit bridge; it must not directly m
 ## Developer-machine status recorded during setup
 
 The development machine has WinFsp 2.2 runtime and developer files installed. A temporary 64 MiB MEMFS T: mount was successfully created, written, read, SHA-256 verified, and unmounted. This validates the WinFsp installation only; it does not imply the TeleDrive adapter has been implemented.
+
+## Using the mounted T: drive inside Ubuntu WSL2
+
+WSL2 normally mounts Windows drive letters below `/mnt`. After TeleDrive has successfully mounted T: in Windows, check from Ubuntu:
+
+```bash
+ls -la /mnt/t
+```
+
+If `/mnt/t` is not present, mount the Windows drive manually:
+
+```bash
+sudo mkdir -p /mnt/t
+sudo mount -t drvfs T: /mnt/t
+ls -la /mnt/t
+```
+
+To disconnect it:
+
+```bash
+sudo umount /mnt/t
+```
+
+This exposes the **TeleDrive file catalog** to Linux processes. It does not convert Telegram into a block device and does not move or replace the Ubuntu `ext4.vhdx`. Keep the active WSL distribution local. Do not delete the original WSL files just because the T: directory is visible; first verify that every required file can be opened and restored from Telegram.
+
+Microsoft's WSL documentation describes default Windows-drive mount points under `/mnt` and the manual `mount -t drvfs T: /mnt/t` form: https://learn.microsoft.com/windows/wsl/wsl2-mount-disk
