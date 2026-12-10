@@ -40,7 +40,6 @@ import {
 } from "./indexFormat";
 import { useFileStore } from "../../stores/fileStore";
 import {
-  computeRetryDelay,
   isHardError,
   parseFloodWaitSeconds,
   FLOOD_WAIT_CAP_SECONDS,
@@ -156,6 +155,20 @@ const CHUNK_SEND_DELAY_MS =
 
 function sleep(ms: number): Promise<void> {
   return ms <= 0 ? Promise.resolve() : new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * Index persistence can outlast a long network outage. Retry with exponential
+ * backoff up to five minutes; Telegram FLOOD_WAIT remains authoritative.
+ */
+function computeIndexRetryDelay(attempt: number, err: any): number {
+  const floodSeconds = parseFloodWaitSeconds(err);
+  if (floodSeconds != null) {
+    return Math.min(floodSeconds, FLOOD_WAIT_CAP_SECONDS) * 1000 +
+      Math.floor(Math.random() * 1000);
+  }
+  const base = Math.min(300_000, 1_000 * Math.pow(2, Math.max(0, attempt - 1)));
+  return base + Math.floor(Math.random() * Math.min(10_000, Math.max(250, base * 0.1)));
 }
 
 interface QueueEntry {
@@ -569,7 +582,7 @@ class ChannelQueue {
     // snapshot queued and retry indefinitely with capped exponential backoff.
     // Only isHardError() failures are allowed to terminate the queue.
 
-    const delayMs = computeRetryDelay(this.retryAttempt, err);
+    const delayMs = computeIndexRetryDelay(this.retryAttempt, err);
     if (floodSeconds !== null) {
       this.serverRetryAt = Date.now() + delayMs;
       try {
