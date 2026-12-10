@@ -363,11 +363,8 @@ mod windows_host {
         requested: Option<String>,
     ) -> Result<String, String> {
         let mount_point = requested.unwrap_or_else(|| "T:".to_string());
-        if mount_point.len() != 2
-            || !mount_point.ends_with(':')
-            || !mount_point.as_bytes()[0].is_ascii_alphabetic()
-        {
-            return Err("Mount point must be a drive letter such as T:".to_string());
+        if !mount_point.eq_ignore_ascii_case("T:") {
+            return Err("This preview supports T: only; choose another unused letter only after the mount-point safety check is implemented.".to_string());
         }
 
         let mut guard = state
