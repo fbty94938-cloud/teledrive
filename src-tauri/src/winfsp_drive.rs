@@ -11,6 +11,7 @@ use serde::Serialize;
 pub struct WinFspDriveStatus {
     pub platform_supported: bool,
     pub driver_installed: bool,
+    pub runtime_initialized: bool,
     pub mounted: bool,
     pub mount_point: Option<String>,
     pub read_only: bool,
@@ -22,30 +23,35 @@ pub struct WinFspDriveStatus {
 #[tauri::command]
 pub fn get_winfsp_drive_status() -> WinFspDriveStatus {
     #[cfg(target_os = "windows")]
-    let driver_installed = {
+    let (driver_installed, runtime_initialized) = {
         let roots = [
             std::env::var_os("ProgramFiles(x86)").map(std::path::PathBuf::from),
             std::env::var_os("ProgramFiles").map(std::path::PathBuf::from),
         ];
-        roots.into_iter().flatten().any(|root| {
+        let installed = roots.into_iter().flatten().any(|root| {
             root.join("WinFsp")
                 .join("bin")
                 .join("winfsp-x64.dll")
                 .is_file()
-        })
+        });
+        let initialized = installed && winfsp::winfsp_init().is_ok();
+        (installed, initialized)
     };
 
     #[cfg(not(target_os = "windows"))]
-    let driver_installed = false;
+    let (driver_installed, runtime_initialized) = (false, false);
 
     WinFspDriveStatus {
         platform_supported: cfg!(target_os = "windows"),
         driver_installed,
+        runtime_initialized,
         mounted: false,
         mount_point: None,
         read_only: true,
-        phase: if cfg!(target_os = "windows") && driver_installed {
-            "driver-ready-host-not-implemented"
+        phase: if cfg!(target_os = "windows") && runtime_initialized {
+            "winfsp-runtime-ready-host-not-implemented"
+        } else if cfg!(target_os = "windows") && driver_installed {
+            "driver-found-runtime-init-failed"
         } else if cfg!(target_os = "windows") {
             "winfsp-driver-missing"
         } else {
