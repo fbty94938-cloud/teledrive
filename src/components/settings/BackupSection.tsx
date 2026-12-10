@@ -104,7 +104,7 @@ const INTERVAL_PRESETS: Array<{
 const MAX_FOLDERS = 10;
 const MAX_EXCLUDES = 48;
 
-const WSL_HOME_SOURCE = String.raw`\\wsl.localhost\Ubuntu\home\user`;
+const WSL_HOME_SOURCE = "\\\\wsl.localhost\\Ubuntu\\home\\user";
 const WSL_HOME_SAFE_EXCLUDES = [
   "**/.ssh", "**/.ssh/**",
   "**/.gnupg", "**/.gnupg/**",
