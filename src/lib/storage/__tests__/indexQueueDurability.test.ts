@@ -131,6 +131,31 @@ describe("IndexQueue integrity", () => {
     expect(useFileStore.getState().indexQueueState).toBe("idle");
   });
 
+  it("wakes a pending transient retry immediately when connectivity returns", async () => {
+    vi.useFakeTimers();
+    const calls: TeleFile[][] = [];
+    let failOnce = true;
+    setCommitImplForTests(CHANNEL, async (state) => {
+      calls.push(state);
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("network timeout");
+      }
+    });
+
+    const saved = enqueueSave(CHANNEL, [A]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(1);
+
+    // The normal exponential timer would wait; the online event should wake it.
+    window.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(0);
+
+    await expect(saved).resolves.toBeUndefined();
+    expect(calls).toHaveLength(2);
+    expect(useFileStore.getState().indexQueueState).toBe("idle");
+  });
+
   it("flush commits the latest coalesced state", async () => {
     const calls: TeleFile[][] = [];
     setCommitImplForTests(CHANNEL, async (state) => {
