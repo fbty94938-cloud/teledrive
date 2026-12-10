@@ -10,6 +10,7 @@ pub mod biometrics;
 use biometrics::{authenticate_device_owner, check_biometrics_available};
 mod desktop_settings;
 mod proxy;
+mod winfsp_drive;
 
 #[tauri::command]
 async fn log_vault_state(app: tauri::AppHandle, state: String) {
@@ -2352,6 +2353,7 @@ pub fn run() {
             proxy::proxy_socket_connect,
             proxy::proxy_socket_write,
             proxy::proxy_socket_close,
+            winfsp_drive::get_winfsp_drive_status,
         ])
         .setup(|app| {
             #[cfg(not(mobile))]
