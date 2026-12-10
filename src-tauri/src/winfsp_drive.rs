@@ -47,8 +47,7 @@ mod windows_host {
     use std::sync::{mpsc, Arc, Mutex};
     use tauri::{AppHandle, Emitter};
     use windows::Win32::Foundation::{
-        STATUS_ACCESS_DENIED, STATUS_NOT_A_DIRECTORY,
-        STATUS_OBJECT_NAME_NOT_FOUND,
+        STATUS_ACCESS_DENIED, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND,
     };
     use winfsp::filesystem::{
         DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
