@@ -41,6 +41,7 @@ import {
 } from "./lib/storage/localIndexCache";
 import { listSavedAccounts } from "./lib/telegram/accounts";
 import { getStorageChannelId } from "./lib/telegram/channelManager";
+import { listenForWinFspRequests } from "./lib/winfspBridge";
 
 // Full-screen spinner fallback
 function LoadingFallback() {
@@ -124,6 +125,23 @@ function App() {
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
   const { t } = useTranslation("drive");
   const [status, setStatus] = useState(() => t("splash.connecting"));
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listenForWinFspRequests()
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch((error) => {
+        logger.warn("[WinFsp] Could not register filesystem request listener:", error);
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     useSupportStore.getState().initFirstLaunch();
