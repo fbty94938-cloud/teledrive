@@ -78,6 +78,7 @@ import { useBackupWatchStatus } from "@/lib/backup/watch";
 import { formatClock, formatRemaining, useNow } from "@/lib/backup/waitFormat";
 import { isWebRuntime } from "@/lib/runtime/bridge";
 import { isBackupRunning } from "@/lib/backup/controller";
+import { isWslNetworkPath } from "@/lib/backup/sourceFolders";
 import {
   hasAndroidBackupStoragePermission,
   requestAndroidBackupStoragePermission,
@@ -272,7 +273,7 @@ export default function BackupSection() {
   ];
 
   const isRunning = scheduleIsRunning || runnerIsRunning;
-  const hasWslHomeSource = paths.includes(WSL_HOME_SOURCE);
+  const hasWslHomeSource = paths.some(isWslNetworkPath);
 
   const currentPreset =
     INTERVAL_PRESETS.find((p) => p.minutes === intervalMinutes)?.value ?? "off";

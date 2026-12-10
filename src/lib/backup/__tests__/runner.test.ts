@@ -6,6 +6,7 @@ import {
   type MemoryBackend,
 } from "./helpers";
 import { runBackup } from "../runner";
+import { isWslNetworkPath } from "../sourceFolders";
 import { walkSourceFolders } from "../walker";
 import { uploadFileToTelegram } from "../../telegram/uploader";
 import { enqueueSave } from "../../storage/indexQueue";
@@ -153,6 +154,16 @@ beforeEach(() => {
 let uploadId = 0;
 beforeEach(() => {
   uploadId = 0;
+});
+
+describe("WSL source path safety", () => {
+  it("recognizes standard, legacy, and extended UNC paths without matching local paths", () => {
+    expect(isWslNetworkPath("\\\\wsl.localhost\\Ubuntu\\home\\user")).toBe(true);
+    expect(isWslNetworkPath("\\\\wsl$\\Ubuntu\\home\\user\\Documents")).toBe(true);
+    expect(isWslNetworkPath("\\\\?\\UNC\\wsl.localhost\\Ubuntu\\home\\user")).toBe(true);
+    expect(isWslNetworkPath("C:\\Users\\user\\Documents")).toBe(false);
+    expect(isWslNetworkPath("/mnt/c/Users/user/Documents")).toBe(false);
+  });
 });
 
 describe("backup runner", () => {
@@ -510,6 +521,23 @@ describe("backup runner", () => {
 
       expect(result.filesDeleted).toBe(0);
       expect(deleteCalls()).toHaveLength(0);
+    });
+
+    it("never deletes a WSL UNC source even if automatic deletion is enabled", async () => {
+      await seedBackedUp();
+      useLicenseStore.setState({
+        backupFolders: {
+          paths: ["\\\\wsl.localhost\\Ubuntu\\home\\user\\Projects"],
+          excludes: [],
+        },
+        autoDeleteAfterBackup: true,
+      });
+      h.liveIds = new Set([1, 2, 10, 11, 12]);
+
+      const result = await runBackup({ triggeredBy: "manual" });
+
+      expect(deleteCalls()).toHaveLength(0);
+      expect(result.filesDeleted).toBe(0);
     });
 
     it("deletes only files whose current content is confirmed in Telegram", async () => {

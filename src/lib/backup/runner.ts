@@ -65,6 +65,7 @@ import {
   type BackupRunSummary,
 } from "./manifest";
 import { sanitizeFolderSegment, walkSourceFolders, type WalkResult } from "./walker";
+import { isWslNetworkPath } from "./sourceFolders";
 import { detectOS, getDeviceName } from "../secure/deviceInfo";
 import { acquireWakeLock, releaseWakeLock } from "@/lib/runtime/wakeLock";
 import { logVaultState } from "@/lib/runtime/bridge";
@@ -907,6 +908,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
     flush.ok &&
     !cancelled &&
     !indexPaused &&
+    !folders.paths.some(isWslNetworkPath) &&
     useLicenseStore.getState().autoDeleteAfterBackup &&
     !isWebRuntime() &&
     !isMobilePlatform()
