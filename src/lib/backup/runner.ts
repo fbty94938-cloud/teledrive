@@ -816,7 +816,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       queueBackupIndexSave(channelId, healedFiles);
 
       filesUploaded++;
-      uploadRetryAttempts.delete(target.absPath);
+      uploadRetryAttempts.delete(file.absPath);
       opts.onProgress?.({
         uploaded: i + 1,
         total: totalToUpload,
@@ -863,8 +863,8 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       }
 
       if (isTransientError(err)) {
-        const attempt = (uploadRetryAttempts.get(target.absPath) ?? 0) + 1;
-        uploadRetryAttempts.set(target.absPath, attempt);
+        const attempt = (uploadRetryAttempts.get(file.absPath) ?? 0) + 1;
+        uploadRetryAttempts.set(file.absPath, attempt);
         const waitMs = backupRetryDelay(attempt);
         const until = Date.now() + waitMs;
         const msg = err instanceof Error ? err.message : String(err);
