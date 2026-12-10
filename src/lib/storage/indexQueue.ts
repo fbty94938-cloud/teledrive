@@ -840,7 +840,7 @@ class ChannelQueue {
     chunks: TeleFile[][]
   ): number[] {
     const changed: number[] = [];
-    for (let i = 0; i < totalChunks; i++) {
+    for (let i = 0; i < chunks.length; i++) {
       const text = cache.texts[i];
       if (!text || cache.ids[i] == null) {
         changed.push(i);
