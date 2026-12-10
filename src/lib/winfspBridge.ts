@@ -37,7 +37,7 @@ function catalogPath(relativePath: string): string {
 }
 
 function isFolder(file: TeleFile): boolean {
-  return file.mime === "inode/directory";
+  return file.mime === "inode/directory" || file.mime === "application/x-directory";
 }
 
 function pathKey(path: string): string {
