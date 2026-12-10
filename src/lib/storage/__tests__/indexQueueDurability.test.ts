@@ -3,6 +3,7 @@ import { useFileStore } from "../../../stores/fileStore";
 import {
   enqueueSave,
   retryQueue,
+  resumePendingIndexWrites,
   resetQueuesForTests,
   setCommitImplForTests,
   flushAllQueues,
@@ -148,7 +149,7 @@ describe("IndexQueue integrity", () => {
     expect(calls).toHaveLength(1);
 
     // The normal exponential timer would wait; the online event should wake it.
-    window.dispatchEvent(new Event("online"));
+    resumePendingIndexWrites();
     await vi.advanceTimersByTimeAsync(0);
 
     await expect(saved).resolves.toBeUndefined();
