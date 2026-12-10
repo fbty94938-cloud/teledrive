@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: winfsp-drive-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows-rust:
     name: Windows Rust tests
