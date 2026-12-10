@@ -138,8 +138,13 @@ export function chunkFilesStable(files: TeleFile[], existingCount: number): Tele
 /** Legacy constant kept for external imports if any. */
 export const CHUNK_SIZE = 25;
 
-/** Per-RPC edit/send timeout (ms). */
-const EDIT_TIMEOUT_MS = 5000;
+/**
+ * Telegram message sends can take longer than a short LAN-style RPC budget,
+ * especially while a channel is accepting a burst of file/catalog writes.
+ * Keep the catalog writer patient so a slow response is less likely to be
+ * mistaken for a failed send (and retried as a duplicate orphan message).
+ */
+const EDIT_TIMEOUT_MS = 20_000;
 /**
  * Telegram floods a channel after ~20 messages in a burst. A 460-file index
  * used to send 47 chunks back-to-back and immediately enter a 5-minute
