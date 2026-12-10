@@ -195,6 +195,30 @@ describe("IndexQueue integrity", () => {
     expect(committedStates(calls)[calls.length - 1]).toEqual(["a"]);
   });
 
+  it("resumes a failed logout flush automatically when network returns", async () => {
+    vi.useFakeTimers();
+    let fail = true;
+    const calls: TeleFile[][] = [];
+    setCommitImplForTests(CHANNEL, async (state) => {
+      calls.push(state);
+      if (fail) throw new Error("network timeout");
+    });
+
+    const pending = enqueueSave(CHANNEL, [A]).catch((err) => err as Error);
+    const flushed = await flushWithFakeTimers();
+    expect(flushed.status).toBe("failed");
+    await expect(pending).resolves.toBeInstanceOf(Error);
+
+    fail = false;
+    const before = calls.length;
+    resumePendingIndexWrites();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(calls.length).toBe(before + 1);
+    expect(committedStates(calls)[calls.length - 1]).toEqual(["a"]);
+    expect(useFileStore.getState().indexQueueState).toBe("idle");
+  });
+
   it("does not burn the transient counter for FLOOD_WAIT retries", async () => {
     vi.useFakeTimers();
     const calls: TeleFile[][] = [];

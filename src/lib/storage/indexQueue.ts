@@ -309,6 +309,15 @@ class ChannelQueue {
       clearInterval(this.retryCountdownTimer);
       this.retryCountdownTimer = null;
     }
+    // A failed explicit flush (for example during logout) moves its entry
+    // into stuckEntry. A later network-online event must revive that exact
+    // snapshot too; otherwise it only recovers through the manual Retry button.
+    if (this.stuckEntry && !this.pending && !this.retryingEntry) {
+      this.retryingEntry = this.stuckEntry;
+      this.stuckEntry = null;
+      this.retryAttempt = 0;
+      this.lastError = null;
+    }
     if (this.pending || this.retryingEntry) {
       this.updateStoreState();
       void this.drain();
