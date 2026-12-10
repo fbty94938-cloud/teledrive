@@ -51,6 +51,7 @@ export default function StorageSection() {
   const { t } = useTranslation("settings");
   const files = useFileStore((state) => state.files);
   const indexLoadState = useFileStore((state) => state.indexLoadState);
+  const bootstrapComplete = useFileStore((state) => state.bootstrapComplete);
   const setFiles = useFileStore((state) => state.setFiles);
   const indexQueueState = useFileStore((state) => state.indexQueueState);
   const indexQueueRetryInSec = useFileStore(
@@ -593,7 +594,7 @@ export default function StorageSection() {
             <Button
               variant="outline"
               size="sm"
-              disabled={winfspBusy || !winfspStatus.driverInstalled || !winfspStatus.runtimeInitialized || indexLoadState !== "ready"}
+              disabled={winfspBusy || !winfspStatus.driverInstalled || !winfspStatus.runtimeInitialized || indexLoadState !== "ready" || !bootstrapComplete}
               onClick={() => void (winfspStatus.mounted ? handleStopWinFspRemote() : handleMountWinFspRemote())}
               className="rounded-full text-xs font-medium h-8 px-3.5 shrink-0"
             >
@@ -607,7 +608,7 @@ export default function StorageSection() {
             </Button>
           </div>
           <p className="text-xs text-[#747775] dark:text-[#8E918F] leading-relaxed">
-            {indexLoadState === "ready" ? "This is a read-only cloud file drive backed by your existing TeleDrive catalog. Files are read on demand through your authenticated Telegram session. Upload and write support is not enabled yet." : "Waiting for the active Telegram account and initial catalog sync before mounting."} It is not a bootable Ubuntu disk.
+            {indexLoadState === "ready" && bootstrapComplete ? "This is a read-only cloud file drive backed by your existing TeleDrive catalog. Files are read on demand through your authenticated Telegram session. Upload and write support is not enabled yet." : "Waiting for the active Telegram account and initial catalog sync before mounting."} It is not a bootable Ubuntu disk.
           </p>
         </div>
       )}
