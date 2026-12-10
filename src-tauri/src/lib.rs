@@ -2303,6 +2303,7 @@ pub fn run() {
 
     builder
         .manage(proxy::ProxySocketState::default())
+        .manage(winfsp_drive::WinFspMountState::default())
         .invoke_handler(tauri::generate_handler![
             log_vault_state,
             get_vault_state,
@@ -2354,6 +2355,8 @@ pub fn run() {
             proxy::proxy_socket_write,
             proxy::proxy_socket_close,
             winfsp_drive::get_winfsp_drive_status,
+            winfsp_drive::start_winfsp_fixture_mount,
+            winfsp_drive::stop_winfsp_mount,
         ])
         .setup(|app| {
             #[cfg(not(mobile))]
