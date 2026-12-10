@@ -261,6 +261,7 @@ export default function BackupSection() {
   ];
 
   const isRunning = scheduleIsRunning || runnerIsRunning;
+  const hasWslHomeSource = paths.includes(WSL_HOME_SOURCE);
 
   const currentPreset =
     INTERVAL_PRESETS.find((p) => p.minutes === intervalMinutes)?.value ?? "off";
@@ -838,6 +839,7 @@ export default function BackupSection() {
                   role="switch"
                   aria-checked={autoDelete}
                   aria-labelledby="backup-auto-delete-label"
+                  disabled={hasWslHomeSource && !autoDelete}
                   onClick={() => (autoDelete ? setAutoDelete(false) : setAutoDeleteConfirmOpen(true))}
                   className={cn(
                     "relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0B57D0]",
@@ -855,6 +857,11 @@ export default function BackupSection() {
               <p className="text-xs text-[#444746] dark:text-[#C4C7C5] leading-relaxed">
                 {t("backup.autoDelete.description")}
               </p>
+              {hasWslHomeSource && (
+                <p role="status" className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  Automatic deletion is locked off while the Ubuntu WSL home source is configured. Remove that source first if you ever need to change this setting.
+                </p>
+              )}
               {autoDelete && (
                 <p role="status" className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
                   {t("backup.autoDelete.activeWarning")}
@@ -893,7 +900,12 @@ export default function BackupSection() {
                 <Button
                   size="sm"
                   onClick={() => {
-                    setAutoDelete(true);
+                    if (hasWslHomeSource) {
+                      setAutoDelete(false);
+                      toast.info("Automatic deletion remains disabled while Ubuntu WSL home is configured.");
+                    } else {
+                      setAutoDelete(true);
+                    }
                     setAutoDeleteConfirmOpen(false);
                   }}
                   className="rounded-full text-xs bg-rose-600 hover:bg-rose-700 text-white"
