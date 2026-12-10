@@ -27,7 +27,6 @@ mod windows_host {
     use super::{FIXTURE_DATA, FIXTURE_NAME};
     use std::ffi::OsStr;
     use std::sync::Mutex;
-    use winfsp::U16CStr;
     use windows::Win32::Foundation::{
         STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_NOT_A_DIRECTORY,
         STATUS_OBJECT_NAME_NOT_FOUND,
@@ -38,6 +37,7 @@ mod windows_host {
     };
     use winfsp::host::{CoarseGuard, FileSystemHost, VolumeParams};
     use winfsp::FspError;
+    use winfsp::U16CStr;
 
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
@@ -217,8 +217,9 @@ mod windows_host {
             .case_preserved_names(true)
             .case_sensitive_search(false);
 
-        let mut host = FileSystemHost::<PreviewFileSystem, CoarseGuard>::new(volume, PreviewFileSystem)
-            .map_err(|e| format!("Failed to create WinFsp host: {e}"))?;
+        let mut host =
+            FileSystemHost::<PreviewFileSystem, CoarseGuard>::new(volume, PreviewFileSystem)
+                .map_err(|e| format!("Failed to create WinFsp host: {e}"))?;
         host.mount(&mount_point)
             .map_err(|e| format!("Failed to mount {mount_point}: {e}"))?;
         if let Err(error) = host.start() {
