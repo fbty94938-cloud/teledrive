@@ -102,3 +102,22 @@ sudo umount /mnt/t
 This exposes the **TeleDrive file catalog** to Linux processes. It does not convert Telegram into a block device and does not move or replace the Ubuntu `ext4.vhdx`. Keep the active WSL distribution local. Do not delete the original WSL files just because the T: directory is visible; first verify that every required file can be opened and restored from Telegram.
 
 Microsoft's WSL documentation describes default Windows-drive mount points under `/mnt` and the manual `mount -t drvfs T: /mnt/t` form: https://learn.microsoft.com/windows/wsl/wsl2-mount-disk
+
+## Backing up Ubuntu WSL files to Telegram without duplicating them on C:
+
+The desktop Backup settings now include **Add Ubuntu WSL home**. It configures this source path:
+
+```text
+\\wsl.localhost\Ubuntu\home\user
+```
+
+The preset excludes credential/key directories (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`), environment/credential files, the TwinMind vault, and common build/cache folders. It also turns the app's global automatic source deletion setting **off**. Review the exclude list before running the backup.
+
+Important limits of the existing native backup scanner:
+- It caps each source root at 250,000 entries. The previously inventoried Ubuntu home had roughly 1.5 million files, so a single home-root scan will be truncated.
+- It skips symlinks and the default backup excludes include Git `.git` data and `node_modules`.
+- A truncated/unreadable scan is not a complete backup. Split the WSL home into smaller top-level source folders; rerun until each source reports complete.
+- Use **Run now** explicitly. Adding the preset does not start an upload.
+- Do not delete the originals based on the first run. Keep source data until the remote backup is complete and a restore test has opened representative files successfully.
+
+This path-based backup reads each source file in place through Windows/WSL filesystem access and streams it using TeleDrive's existing Telegram uploader; it does not first make a second full copy on C:. It is a file backup, not a WSL disk image and not a way to boot Ubuntu from Telegram.
