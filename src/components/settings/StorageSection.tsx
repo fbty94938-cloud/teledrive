@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { getErrorMessage } from "@/lib/utils";
 import { toast } from "sonner";
 import { isWebRuntime } from "@/lib/runtime/bridge";
+import { listenForWinFspRequests } from "@/lib/winfspBridge";
 
 
 interface WinFspDriveStatus {
@@ -91,6 +92,7 @@ export default function StorageSection() {
   const handleMountWinFspRemote = useCallback(async () => {
     setWinfspBusy(true);
     try {
+      await listenForWinFspRequests();
       const status = await invoke<WinFspDriveStatus>(
         "start_winfsp_remote_mount",
         { mountPoint: "T:" },
