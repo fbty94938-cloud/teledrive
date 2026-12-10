@@ -60,3 +60,46 @@ jobs:
 
       - name: Build frontend
         run: npm run build
+
+  windows-installer:
+    name: Build TeleDrive Windows installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install verified WinFsp 2.2 runtime and SDK
+        shell: pwsh
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP "winfsp-2.2.26323.msi"
+          $url = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
+          $expected = "36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19"
+          Invoke-WebRequest -Uri $url -OutFile $msi
+          $actual = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "WinFsp MSI SHA-256 mismatch." }
+          $proc = Start-Process msiexec.exe -ArgumentList @("/i", $msi, "/qn", "/norestart", "ADDLOCAL=ALL") -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "WinFsp installation failed: $($proc.ExitCode)" }
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Windows NSIS installer
+        shell: pwsh
+        run: npm run tauri -- build --bundles nsis
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: teledrive-winfsp-windows-x64
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 14
