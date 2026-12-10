@@ -352,21 +352,49 @@ describe("backup runner", () => {
     expect(uploadMock.mock.calls[0][4]).toBe("/TeleDrive Backups/Old Name (macos)/root");
   });
 
-  it("pauses on a long FLOOD_WAIT and retries the same file", async () => {
+  it("waits through more than three Telegram FLOOD_WAIT responses and retries the same file", async () => {
+    vi.useFakeTimers();
     walkMock.mockResolvedValue(walk([{ relPath: "a.txt" }, { relPath: "b.txt" }]));
     let calls = 0;
     uploadMock.mockImplementation(async () => {
       calls++;
-      if (calls === 1) throw new Error("[upload] Failed after 5 attempts: A wait of 1 seconds is required");
+      if (calls <= 5) {
+        throw new Error("[upload] Failed after 5 attempts: A wait of 1 seconds is required");
+      }
       return { id: 100 + calls } as any;
     });
 
-    const result = await runBackup({ triggeredBy: "manual" });
+    const run = runBackup({ triggeredBy: "manual" });
+    await vi.runAllTimersAsync();
+    const result = await run;
 
     expect(result.status).toBe("success");
     expect(result.filesUploaded).toBe(2);
     expect(result.filesFailed).toBe(0);
-    expect(uploadMock.mock.calls.map((c) => c[1])).toEqual(["a.txt", "a.txt", "b.txt"]);
+    expect(uploadMock.mock.calls.map((c) => c[1])).toEqual([
+      "a.txt", "a.txt", "a.txt", "a.txt", "a.txt", "a.txt", "b.txt",
+    ]);
+  }, 15_000);
+
+  it("keeps the same file queued through repeated transient network failures", async () => {
+    vi.useFakeTimers();
+    walkMock.mockResolvedValue(walk([{ relPath: "network-flaky.txt" }]));
+    let calls = 0;
+    uploadMock.mockImplementation(async () => {
+      calls++;
+      if (calls <= 7) throw new Error("Network timeout: connection reset");
+      return { id: 900 + calls } as any;
+    });
+
+    const run = runBackup({ triggeredBy: "manual" });
+    await vi.runAllTimersAsync();
+    const result = await run;
+
+    expect(result.status).toBe("success");
+    expect(result.filesUploaded).toBe(1);
+    expect(result.filesFailed).toBe(0);
+    expect(uploadMock).toHaveBeenCalledTimes(8);
+    expect(uploadMock.mock.calls.every((call) => call[1] === "network-flaky.txt")).toBe(true);
   }, 15_000);
 
   it("cancels between files and leaves old messages alone", async () => {
