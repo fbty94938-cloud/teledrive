@@ -733,7 +733,7 @@ class ChannelQueue {
     }
 
     const sameCount = cache.ids.length === totalChunks;
-    const changed = this.changedChunks(cache, chunks, totalChunks);
+    const changed = this.changedChunks(cache, chunks);
 
     // Nothing changed and a manifest is already present: no write needed.
     if (sameCount && changed.length === 0 && cache.hasManifest) return;
@@ -837,8 +837,7 @@ class ChannelQueue {
 
   private changedChunks(
     cache: KnownIndex,
-    chunks: TeleFile[][],
-    totalChunks: number
+    chunks: TeleFile[][]
   ): number[] {
     const changed: number[] = [];
     for (let i = 0; i < totalChunks; i++) {
@@ -851,7 +850,6 @@ class ChannelQueue {
       if (
         !parsed ||
         parsed.chunkIndex !== i ||
-        parsed.totalChunks !== totalChunks ||
         canonicalJson(parsed.files) !== canonicalJson(chunks[i]) ||
         (i === 0 &&
           canonicalJson(parsed.e2ee ?? null) !==
@@ -904,8 +902,7 @@ class ChannelQueue {
     }
 
     const totalChunks = chunks.length;
-    const sameCount = cache.ids.length === totalChunks;
-    const changed = this.changedChunks(cache, chunks, totalChunks);
+    const changed = this.changedChunks(cache, chunks);
 
     // Above the manifest bound a partial write would reintroduce mixed epochs.
     if (manifestOmitted) {
@@ -929,8 +926,11 @@ class ChannelQueue {
     const orphans: number[] = [];
 
     for (let i = 1; i < totalChunks; i++) {
+      // The chunk-0 manifest owns the current chunk count. Reuse any
+      // unchanged same-position payload even when tail chunks are added or
+      // removed; discovery validates the manifest's explicit ID list.
       const reuse =
-        sameCount && cache.ids[i] != null && !changed.includes(i);
+        cache.ids[i] != null && !changed.includes(i);
       if (reuse) {
         ids.push(cache.ids[i]);
         texts[i] = cache.texts[i];

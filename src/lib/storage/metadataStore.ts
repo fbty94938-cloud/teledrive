@@ -13,6 +13,7 @@ export { folderIdForPath } from "./folderIdentity";
 import { withTelegramRetry } from "../telegram/rateLimit";
 import {
   epochTimestamp,
+  isManifestChunkCompatible,
   isValidManifest,
   parseIndexMessage,
   type ParsedIndexChunk,
@@ -794,8 +795,7 @@ export async function discoverIndex(channelId: string): Promise<DiscoveryResult>
     for (let i = 0; i < candidate.ids.length; i++) {
       const chunk = byId.get(candidate.ids[i]);
       if (!chunk) return null;
-      if (chunk.chunkIndex !== i + 1) return null;
-      if (chunk.totalChunks !== total) return null;
+      if (!isManifestChunkCompatible(chunk, i + 1)) return null;
       ordered.push(chunk);
     }
     return ordered;

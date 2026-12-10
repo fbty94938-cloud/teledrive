@@ -7,6 +7,7 @@ import {
   encodeChunkIds,
   epochTimestamp,
   isValidManifest,
+  isManifestChunkCompatible,
   manifestBudget,
   packChunks,
   parseIndexMessage,
@@ -459,5 +460,34 @@ describe("layout-preserving append-stable packChunks", () => {
         initialChunks[i].map((f) => f.id)
       );
     }
+  });
+});
+
+describe("manifest-referenced chunk compatibility", () => {
+  it("accepts unchanged chunks written with an earlier totalChunks value", () => {
+    const text = serializeChunk({
+      teledrive_index: true,
+      version: 3,
+      chunkIndex: 4,
+      totalChunks: 5,
+      savedAt: 100,
+      files: [makeFile(1)],
+    });
+    const parsed = parseIndexMessage({ id: 123, text })!;
+    expect(isManifestChunkCompatible(parsed, 4)).toBe(true);
+  });
+
+  it("rejects a chunk at the wrong manifest position or beyond its own range", () => {
+    const text = serializeChunk({
+      teledrive_index: true,
+      version: 3,
+      chunkIndex: 4,
+      totalChunks: 5,
+      savedAt: 100,
+      files: [makeFile(1)],
+    });
+    const parsed = parseIndexMessage({ id: 123, text })!;
+    expect(isManifestChunkCompatible(parsed, 3)).toBe(false);
+    expect(isManifestChunkCompatible(parsed, 5)).toBe(false);
   });
 });
