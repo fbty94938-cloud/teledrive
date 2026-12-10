@@ -87,7 +87,10 @@ mod tests {
 
     #[test]
     fn normalizes_separators_and_dot_components() {
-        assert_eq!(normalize_catalog_path(r"Projects\./P101\src").unwrap(), "Projects/P101/src");
+        assert_eq!(
+            normalize_catalog_path(r"Projects\./P101\src").unwrap(),
+            "Projects/P101/src"
+        );
     }
 
     #[test]
