@@ -2355,8 +2355,9 @@ pub fn run() {
             proxy::proxy_socket_write,
             proxy::proxy_socket_close,
             winfsp_drive::get_winfsp_drive_status,
-            winfsp_drive::start_winfsp_fixture_mount,
+            winfsp_drive::start_winfsp_remote_mount,
             winfsp_drive::stop_winfsp_mount,
+            winfsp_drive::respond_winfsp_request,
         ])
         .setup(|app| {
             #[cfg(not(mobile))]
