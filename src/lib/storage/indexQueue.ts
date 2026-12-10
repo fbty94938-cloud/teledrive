@@ -11,8 +11,8 @@
  *   3. FLOOD_WAIT-aware: when Telegram asks us to wait X seconds, we wait
  *      (capped) and then retry, instead of failing and re-queueing.
  *   4. Hybrid rollback: transient errors (FLOOD_WAIT, timeout, network) keep
- *      the optimistic UI and retry indefinitely. Hard errors propagate so the
- *      caller can roll back the optimistic state.
+ *      the optimistic UI and retry indefinitely; reconnect events wake the queue.
+ *      Hard errors propagate so the caller can roll back the optimistic state.
  *   5. Observable: surfaces queue state (`idle|saving|retrying|failed`) plus a
  *      retry countdown to the fileStore so the topbar can show accurate
  *      "Syncing / Retrying in 12s / Failed — Retry" feedback.
@@ -294,6 +294,27 @@ class ChannelQueue {
     return this.retryTimer != null || this.stuckTimer != null;
   }
 
+  /**
+   * A browser/WebView "online" event is a strong signal to retry immediately.
+   * Do not bypass a Telegram FLOOD_WAIT deadline: that is a server-side limit,
+   * not a connectivity problem.
+   */
+  resumeAfterNetworkRestore(): void {
+    if (this.serverRetryAt > Date.now()) return;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    if (this.retryCountdownTimer) {
+      clearInterval(this.retryCountdownTimer);
+      this.retryCountdownTimer = null;
+    }
+    if (this.pending || this.retryingEntry) {
+      this.updateStoreState();
+      void this.drain();
+    }
+  }
+
   getKnownIndexMsgIds(): number[] | null {
     return this.known ? [...this.known.ids] : null;
   }
@@ -570,10 +591,8 @@ class ChannelQueue {
     }
 
     const floodSeconds = parseFloodWaitSeconds(err);
-    // Non-flood errors (timeouts, network drops) count against MAX_TRANSIENT_RETRIES.
-    // For FLOOD_WAIT, Telegram explicitly dictates the wait duration. Waiting out
-    // Telegram's cooldown should not burn through retries unless it repeatedly exceeds
-    // the max cap (FLOOD_WAIT_CAP_SECONDS).
+    // Telegram explicitly dictates FLOOD_WAIT duration; ordinary network
+    // failures use capped exponential backoff and remain queued until committed.
     if (floodSeconds == null || floodSeconds > FLOOD_WAIT_CAP_SECONDS) {
       this.retryAttempt++;
     }
@@ -1246,6 +1265,14 @@ async function resolvePeerWithTimeout(client: any, channelId: string): Promise<a
 }
 
 const queues: Map<string, ChannelQueue> = new Map();
+
+// Resume transient index writes as soon as the Tauri WebView reports that
+// connectivity has returned. The queue itself preserves Telegram FLOOD_WAIT.
+if (typeof window !== "undefined") {
+  window.addEventListener("online", () => {
+    for (const queue of queues.values()) queue.resumeAfterNetworkRestore();
+  });
+}
 
 /**
  * Returns the queue for the given channel, creating it on first use.
