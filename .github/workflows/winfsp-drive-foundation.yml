@@ -62,6 +62,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Run backup safety tests
+        run: npm test -- src/lib/backup/__tests__/runner.test.ts
+
       - name: Build frontend
         run: npm run build
 
