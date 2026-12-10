@@ -158,12 +158,6 @@ function sleep(ms: number): Promise<void> {
   return ms <= 0 ? Promise.resolve() : new Promise((r) => setTimeout(r, ms));
 }
 
-/**
- * Cap on transient (FLOOD_WAIT / timeout / network) retries before the
- * queue gives up and surfaces a hard error.
- */
-const MAX_TRANSIENT_RETRIES = 5;
-
 interface QueueEntry {
   state: TeleFile[];
   /** Resolve handler for the caller of `enqueue`. */
@@ -571,31 +565,9 @@ class ChannelQueue {
       this.retryAttempt++;
     }
 
-    if (this.retryAttempt > MAX_TRANSIENT_RETRIES) {
-      const wrapped = new IndexRetryExhaustedError(
-        `Index save failed after ${MAX_TRANSIENT_RETRIES} transient retries: ${
-          err?.message ?? String(err)
-        }`
-      );
-      void logVaultState(
-        `INDEX_QUEUE_GIVE_UP retries=${MAX_TRANSIENT_RETRIES} last_err=${
-          err?.message ?? String(err)
-        }`
-      );
-      if (this.retryingEntry) {
-        // Keep the newest state instead of dropping it. The caller is
-        // rejected so uploads/backups can pause, but the UI keeps the
-        // optimistic state and a 60s/manual retry can still commit it.
-        this.stuckEntry = this.retryingEntry;
-        this.retryingEntry = null;
-        this.stuckEntry.reject(wrapped);
-      }
-      this.retryAttempt = 0;
-      this.lastError = wrapped;
-      this.scheduleStuckRetry();
-      this.updateStoreState();
-      return;
-    }
+    // Network outages and RPC timeouts are recoverable. Keep the latest
+    // snapshot queued and retry indefinitely with capped exponential backoff.
+    // Only isHardError() failures are allowed to terminate the queue.
 
     const delayMs = computeRetryDelay(this.retryAttempt, err);
     if (floodSeconds !== null) {
