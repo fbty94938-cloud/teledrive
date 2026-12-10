@@ -7,8 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::{Mutex, Arc};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -44,8 +43,8 @@ mod windows_host {
     use serde_json::Value;
     use std::collections::HashMap;
     use std::ffi::OsStr;
-    use std::sync::{mpsc, Arc, Mutex};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
     use tauri::{AppHandle, Emitter};
     use winfsp::U16CStr;
     use windows::Win32::Foundation::{
@@ -265,9 +264,9 @@ mod windows_host {
             if max_len == 0 {
                 return Ok(0);
             }
-            let response = self
-                .broker
-                .request("read", &context.path, Some(offset), Some(max_len as u32))?;
+            let response =
+                self.broker
+                    .request("read", &context.path, Some(offset), Some(max_len as u32))?;
             let encoded = response
                 .get("dataBase64")
                 .and_then(Value::as_str)
@@ -304,18 +303,16 @@ mod windows_host {
                     .and_then(Value::as_array)
                     .ok_or_else(|| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
 
-                for (name, is_directory, size) in [
-                    (".", true, 0u64),
-                    ("..", true, 0u64),
-                ]
-                .into_iter()
-                .chain(entries.iter().filter_map(|entry| {
-                    Some((
-                        entry.get("name")?.as_str()?,
-                        entry.get("isDirectory")?.as_bool()?,
-                        entry.get("size").and_then(Value::as_u64).unwrap_or(0),
-                    ))
-                })) {
+                for (name, is_directory, size) in [(".", true, 0u64), ("..", true, 0u64)]
+                    .into_iter()
+                    .chain(entries.iter().filter_map(|entry| {
+                        Some((
+                            entry.get("name")?.as_str()?,
+                            entry.get("isDirectory")?.as_bool()?,
+                            entry.get("size").and_then(Value::as_u64).unwrap_or(0),
+                        ))
+                    }))
+                {
                     let mut info = DirInfo::<255>::new();
                     *info.file_info_mut() = FileInfo {
                         file_attributes: if is_directory {
@@ -392,14 +389,13 @@ mod windows_host {
             .case_preserved_names(true)
             .case_sensitive_search(false);
 
-        let mut host =
-            FileSystemHost::<TeleDriveFileSystem, CoarseGuard>::new(
-                volume,
-                TeleDriveFileSystem {
-                    broker: Arc::clone(&broker),
-                },
-            )
-            .map_err(|e| format!("Failed to create WinFsp host: {e}"))?;
+        let mut host = FileSystemHost::<TeleDriveFileSystem, CoarseGuard>::new(
+            volume,
+            TeleDriveFileSystem {
+                broker: Arc::clone(&broker),
+            },
+        )
+        .map_err(|e| format!("Failed to create WinFsp host: {e}"))?;
         host.mount(&mount_point)
             .map_err(|e| format!("Failed to mount {mount_point}: {e}"))?;
         if let Err(error) = host.start() {
