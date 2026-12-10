@@ -262,10 +262,13 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
   }
 }
 
-export async function listenForWinFspRequests(): Promise<() => void> {
-  if (isWebRuntime()) return () => undefined;
+let requestListenerPromise: Promise<() => void> | null = null;
 
-  return listen<WinFspRequest>("winfsp-request", (event) => {
+export function listenForWinFspRequests(): Promise<() => void> {
+  if (isWebRuntime()) return Promise.resolve(() => undefined);
+  if (requestListenerPromise) return requestListenerPromise;
+
+  requestListenerPromise = listen<WinFspRequest>("winfsp-request", (event) => {
     const request = event.payload;
     void (async () => {
       try {
@@ -287,5 +290,9 @@ export async function listenForWinFspRequests(): Promise<() => void> {
         });
       }
     })();
+  }).catch((error) => {
+    requestListenerPromise = null;
+    throw error;
   });
+  return requestListenerPromise;
 }
