@@ -233,7 +233,7 @@ mod windows_host {
             &self,
             file_name: &U16CStr,
             _create_options: u32,
-            _granted_access: windows::Win32::Storage::FileSystem::FILE_ACCESS_RIGHTS,
+            _granted_access: u32,
             file_info: &mut OpenFileInfo,
         ) -> winfsp::Result<Self::FileContext> {
             let path = Self::relative_path(file_name)?;
