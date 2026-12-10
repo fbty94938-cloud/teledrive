@@ -40,6 +40,10 @@ function isFolder(file: TeleFile): boolean {
   return file.mime === "inode/directory";
 }
 
+function pathKey(path: string): string {
+  return normalizeFolderPath(path).normalize("NFC").toLocaleLowerCase("en-US");
+}
+
 function activeFiles(): TeleFile[] {
   const state = useFileStore.getState();
   if (state.indexLoadState !== "ready" || !state.bootstrapComplete) {
@@ -52,8 +56,9 @@ function findEntry(relativePath: string): TeleFile | undefined {
   const fullPath = catalogPath(relativePath);
   if (fullPath === "/") return undefined;
 
+  const targetKey = pathKey(fullPath);
   const candidates = activeFiles().filter(
-    (file) => normalizeFolderFullPath(file.folderPath, file.name) === fullPath,
+    (file) => pathKey(normalizeFolderFullPath(file.folderPath, file.name)) === targetKey,
   );
   if (candidates.length <= 1) return candidates[0];
   return candidates.sort((a, b) => (b.uploadedAt ?? 0) - (a.uploadedAt ?? 0))[0];
@@ -81,8 +86,9 @@ function listDirectory(relativePath: string): { entries: WinFspEntry[] } {
   }
 
   const files = activeFiles();
+  const parentKey = pathKey(parent);
   const entries = files
-    .filter((file) => normalizeFolderPath(file.folderPath) === parent)
+    .filter((file) => pathKey(file.folderPath) === parentKey)
     .map((file) => ({
       name: file.name,
       isDirectory: isFolder(file),
@@ -90,12 +96,14 @@ function listDirectory(relativePath: string): { entries: WinFspEntry[] } {
     }));
 
   const seen = new Set<string>();
-  const unique = entries.filter((entry) => {
-    const key = entry.name.normalize("NFC").toLocaleLowerCase("en-US");
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  const unique = entries
+    .filter((entry) => {
+      const key = entry.name.normalize("NFC").toLocaleLowerCase("en-US");
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .sort((a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base" }));
   return { entries: unique };
 }
 
