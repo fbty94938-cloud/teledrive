@@ -29,12 +29,12 @@ mod windows_host {
     use std::sync::Mutex;
     use widestring::U16CStr;
     use windows::Win32::Foundation::{
-        STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_OBJECT_NAME_NOT_FOUND,
-        STATUS_NOT_A_DIRECTORY,
+        STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_NOT_A_DIRECTORY,
+        STATUS_OBJECT_NAME_NOT_FOUND,
     };
     use winfsp::filesystem::{
-        DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext,
-        OpenFileInfo, VolumeInfo, WideNameInfo,
+        DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
+        VolumeInfo, WideNameInfo,
     };
     use winfsp::host::{FileSystemHost, VolumeParams};
     use winfsp::FspError;
@@ -130,8 +130,8 @@ mod windows_host {
             if context.path != FIXTURE_NAME {
                 return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED_I32));
             }
-            let start = usize::try_from(offset)
-                .map_err(|_| FspError::NTSTATUS(STATUS_END_OF_FILE.0))?;
+            let start =
+                usize::try_from(offset).map_err(|_| FspError::NTSTATUS(STATUS_END_OF_FILE.0))?;
             if start >= FIXTURE_DATA.len() {
                 return Ok(0);
             }
@@ -151,13 +151,11 @@ mod windows_host {
                 return Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY.0));
             }
 
-            let lock = context.directory_buffer.acquire(marker.is_none(), Some(3))?;
+            let lock = context
+                .directory_buffer
+                .acquire(marker.is_none(), Some(3))?;
             if marker.is_none() {
-                for (name, path) in [
-                    (".", ""),
-                    ("..", ""),
-                    (FIXTURE_NAME, FIXTURE_NAME),
-                ] {
+                for (name, path) in [(".", ""), ("..", ""), (FIXTURE_NAME, FIXTURE_NAME)] {
                     let mut entry = DirInfo::<255>::new();
                     *entry.file_info_mut() = Self::file_info(path)?;
                     entry.set_name(name)?;
@@ -190,18 +188,27 @@ mod windows_host {
         }
     }
 
-    pub fn start_mount(state: &Mutex<MountState>, requested: Option<String>) -> Result<String, String> {
+    pub fn start_mount(
+        state: &Mutex<MountState>,
+        requested: Option<String>,
+    ) -> Result<String, String> {
         let mount_point = requested.unwrap_or_else(|| "T:".to_string());
-        if mount_point.len() != 2 || !mount_point.ends_with(':') || !mount_point.as_bytes()[0].is_ascii_alphabetic() {
+        if mount_point.len() != 2
+            || !mount_point.ends_with(':')
+            || !mount_point.as_bytes()[0].is_ascii_alphabetic()
+        {
             return Err("Mount point must be a drive letter such as T:".to_string());
         }
 
-        let mut guard = state.lock().map_err(|_| "WinFsp mount state lock poisoned".to_string())?;
+        let mut guard = state
+            .lock()
+            .map_err(|_| "WinFsp mount state lock poisoned".to_string())?;
         if guard.host.is_some() {
             return Err("A TeleDrive WinFsp mount is already running".to_string());
         }
 
-        let _init = winfsp::winfsp_init().map_err(|e| format!("WinFsp initialization failed: {e}"))?;
+        let _init =
+            winfsp::winfsp_init().map_err(|e| format!("WinFsp initialization failed: {e}"))?;
         let mut volume = VolumeParams::new();
         volume
             .filesystem_name("TeleDrive")
@@ -235,7 +242,10 @@ mod windows_host {
     }
 
     pub fn mount_point(state: &Mutex<MountState>) -> Option<String> {
-        state.lock().ok().and_then(|guard| guard.mount_point.clone())
+        state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.mount_point.clone())
     }
 }
 
