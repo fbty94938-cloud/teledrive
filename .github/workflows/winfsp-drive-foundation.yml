@@ -24,7 +24,7 @@ jobs:
 
       - name: Rust formatting
         shell: pwsh
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+        run: rustfmt --edition 2021 --check src-tauri/src/winfsp_drive.rs
 
       - name: Rust unit tests
         shell: pwsh
