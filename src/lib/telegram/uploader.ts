@@ -381,14 +381,14 @@ async function sendBackupDocumentWithStableRandomId(params: {
   advanced?: UploadAdvancedOptions;
 }): Promise<any> {
   const client = await getReadyClient() as any;
-  const peer = await withTelegramUploadRequestPermit(
+  const peer: any = await withTelegramUploadRequestPermit<any>(
     params.advanced,
     () => client.getInputEntity(canonicalChannelId(params.channelId)),
   );
-  const uploadedThumb = params.thumbFile
-    ? await withTelegramUploadRequestPermit(
+  const uploadedThumb: Api.TypeInputFile | undefined = params.thumbFile
+    ? await withTelegramUploadRequestPermit<Api.TypeInputFile>(
         params.advanced,
-        () => client.uploadFile({ file: params.thumbFile, workers: 1 }),
+        () => client.uploadFile({ file: params.thumbFile, workers: 1 }) as Promise<Api.TypeInputFile>,
       )
     : undefined;
   const request = new Api.messages.SendMedia({
