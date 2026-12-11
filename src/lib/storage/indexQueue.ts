@@ -1234,12 +1234,14 @@ function chunkPayload(
 async function resolvePeerWithTimeout(client: any, channelId: string): Promise<any> {
   const id = canonicalChannelId(channelId);
   try {
-    return await client.getInputEntity(id);
+    return await withTelegramRequestPriority("interactive", () => client.getInputEntity(id));
   } catch {
-    return await withTimeout(
-      client.getEntity(id),
-      5000,
-      "client.getEntity"
+    return await withTelegramRequestPriority("interactive", () =>
+      withTimeout(
+        client.getEntity(id),
+        5000,
+        "client.getEntity"
+      ),
     );
   }
 }
