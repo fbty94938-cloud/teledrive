@@ -634,6 +634,7 @@ export async function disconnectClient(): Promise<void> {
   clientLifecycleEpoch += 1;
   transportRecoveryInFlight = null;
   routeOptimizationInFlight = null;
+  clientInitializationInFlight = null;
   lastRouteOptimizationAt = 0;
   const client = clientInstance;
   clientInstance = null;
@@ -652,6 +653,7 @@ export function resetClient(): void {
   clientLifecycleEpoch += 1;
   transportRecoveryInFlight = null;
   routeOptimizationInFlight = null;
+  clientInitializationInFlight = null;
   lastRouteOptimizationAt = 0;
   clientInstance = null;
   isConnectedStatus = false;
