@@ -166,7 +166,9 @@ export function validateUploadSizeForAccount(
  * Queries Telegram for the signed-in account's Premium status (cached 5 min).
  * Returns `null` if offline or if the mocked client lacks `getMe()`.
  */
-export async function detectAccountIsPremium(): Promise<boolean | null> {
+export async function detectAccountIsPremium(
+  advanced?: UploadAdvancedOptions,
+): Promise<boolean | null> {
   const now = Date.now();
   if (cachedPremium && now - cachedPremium.checkedAt < PREMIUM_CACHE_TTL_MS) {
     return cachedPremium.isPremium;
@@ -176,7 +178,9 @@ export async function detectAccountIsPremium(): Promise<boolean | null> {
     if (typeof client?.getMe !== "function") {
       return null;
     }
-    const me = await withTelegramRequestPriority<any>("interactive", () => client.getMe());
+    const me = advanced?.backupUploadId
+      ? await withTelegramUploadRequestPermit<any>(advanced, () => client.getMe())
+      : await withTelegramRequestPriority<any>("interactive", () => client.getMe());
     const isPremium = typeof me?.premium === "boolean" ? me.premium : null;
     cachedPremium = { isPremium, checkedAt: now };
     return isPremium;
@@ -446,16 +450,15 @@ async function findCommittedBackupSegment(
   channelId: string,
   backupUploadId: string,
   segmentIndex: number,
-  signal?: AbortSignal,
+  advanced?: UploadAdvancedOptions,
 ): Promise<any | null> {
   const messages = await withTimeout(
-    withTelegramRequestPriority(
-      "background",
+    withTelegramUploadRequestPermit(
+      advanced,
       () => getReadyClient().then((client) => client.getMessages(canonicalChannelId(channelId), {
         search: backupUploadId,
         limit: 20,
       })),
-      signal,
     ),
     BACKUP_UPLOAD_LOOKUP_TIMEOUT_MS,
     "client.getMessages(backup upload reconciliation)",
@@ -519,7 +522,7 @@ async function uploadFileToTelegramAttempt(
       );
     }
     if (rawValidation.totalParts > FREE_MAX_FILE_PARTS) {
-      const isPremium = await detectAccountIsPremium();
+      const isPremium = await detectAccountIsPremium(advanced);
       const accountValidation = validateUploadSizeForAccount(effectiveWireTotalEstimate, isPremium);
       if (!accountValidation.ok) {
         throw new Error(
@@ -965,7 +968,7 @@ async function uploadFileToTelegramAttempt(
               channelId,
               advanced.backupUploadId,
               i,
-              advanced.signal,
+              advanced,
             );
             if (committed) return committed;
           }
