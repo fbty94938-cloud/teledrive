@@ -304,20 +304,27 @@ export async function resolveChannelInputPeer(
   priority: "interactive" | "background" = "interactive",
 ) {
   const id = canonicalChannelId(channelId);
+  const scheduledWithTimeout = <T>(operation: () => Promise<T>, label: string) => {
+    const controller = new AbortController();
+    // Abort requests that are still waiting in the scheduler after the lookup
+    // deadline. Once granted, the scheduler slot remains held until the RPC settles.
+    const abortTimer = setTimeout(() => controller.abort(), 5000);
+    return withTimeout(
+      withTelegramRequestPriority(priority, operation, controller.signal),
+      5000,
+      label,
+    ).finally(() => clearTimeout(abortTimer));
+  };
   try {
-    // Peer resolution is a real Telegram RPC on cache misses. Keep it inside
-    // the shared scheduler rather than letting metadata lookups bypass the budget.
-    return await withTelegramRequestPriority(priority, () =>
-      withTimeout(
-        client.getInputEntity(id),
-        5000,
-        "client.getInputEntity"
-      ),
+    return await scheduledWithTimeout(
+      () => client.getInputEntity(id),
+      "client.getInputEntity",
     );
   } catch (err) {
     logger.warn("[metadataStore] getInputEntity failed, falling back to getEntity with timeout:", err);
-    return withTelegramRequestPriority(priority, () =>
-      withTimeout(client.getEntity(id), 5000, "client.getEntity"),
+    return scheduledWithTimeout(
+      () => client.getEntity(id),
+      "client.getEntity",
     );
   }
 }
