@@ -101,6 +101,7 @@ describe("IndexQueue integrity", () => {
     await vi.advanceTimersByTimeAsync(2_500);
     expect(retryStarted).toHaveBeenCalledTimes(1);
     expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+    expect(useFileStore.getState().indexQueueState).toBe("retrying");
 
     finishRetry();
     await vi.advanceTimersByTimeAsync(0);
