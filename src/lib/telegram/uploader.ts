@@ -249,6 +249,8 @@ export interface UploadAdvancedOptions {
   encryptionKey?: CryptoKey | null;
   /** Abort queued or future RPCs when the owning upload/backup is cancelled. */
   signal?: AbortSignal;
+  /** Wait before issuing another Telegram file-part/finalize request (backup FloodWait gate). */
+  waitForTelegramUploadPermit?: () => Promise<void>;
   /** Public PBKDF2 KDF salt base64 embedded into `TeleFile.enc.s`. */
   encryptionSaltB64?: string | null;
   /** Optional anonymized Telegram document filename when encrypting (e.g., `<id>.tde`). */
@@ -647,6 +649,10 @@ async function uploadFileToTelegramAttempt(
                 if (advanced?.signal?.aborted) {
                   throw new DOMException("Upload aborted", "AbortError");
                 }
+                await advanced?.waitForTelegramUploadPermit?.();
+                if (advanced?.signal?.aborted) {
+                  throw new DOMException("Upload aborted", "AbortError");
+                }
                 partStartedAt = Date.now();
                 return await withTimeout(
                   isBigSeg
@@ -901,6 +907,10 @@ async function uploadFileToTelegramAttempt(
       let finalizeAttempts = 0;
       const sentMsg = await withTelegramRetry(
         async () => {
+          await advanced?.waitForTelegramUploadPermit?.();
+          if (advanced?.signal?.aborted) {
+            throw new DOMException("Upload aborted", "AbortError");
+          }
           finalizeAttempts += 1;
           if (
             advanced?.backupUploadId &&
