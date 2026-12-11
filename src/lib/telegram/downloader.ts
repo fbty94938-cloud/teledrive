@@ -423,6 +423,8 @@ export async function resolveDownloadSegments(
  * preview prefix reads, ZIP bundling, and memory buffer fallbacks.
  */
 export async function* iterateTelegramPlainChunks(params: {
+  /** Storage channel scope for shared Telegram FloodWait coordination. */
+  channelId?: string;
   peer: any;
   segments: ResolvedDownloadSegment[];
   enc?: TeleFileEncryption;
