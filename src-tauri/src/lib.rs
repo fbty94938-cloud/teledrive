@@ -1128,6 +1128,7 @@ fn walk_recursive(root: &Path, current: &Path, run_id: &str, state: &mut WalkSta
     }
 }
 
+#[cfg(target_os = "android")]
 #[allow(dead_code)]
 fn is_allowed_android_storage_path(candidate: &Path, data_dir: &Path) -> bool {
     if candidate
@@ -2531,6 +2532,7 @@ mod tests {
         assert_eq!(sanitize_preview_cache_filename("..."), "preview.bin");
     }
 
+    #[cfg(target_os = "android")]
     #[test]
     fn android_storage_path_allows_shared_storage_and_blocks_private_paths() {
         let data_dir = Path::new("/data/user/0/com.teledrive.app/files");
