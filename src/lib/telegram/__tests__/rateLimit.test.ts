@@ -4,6 +4,7 @@ vi.mock("../client", () => ({
   reconnectAfterTransportError: vi.fn(),
 }));
 
+import { reconnectAfterTransportError } from "../client";
 import { isHardError, withTelegramRetry } from "../rateLimit";
 
 describe("Telegram retry cancellation", () => {
@@ -17,6 +18,19 @@ describe("Telegram retry cancellation", () => {
 
     expect(isHardError(abortError)).toBe(true);
     expect(operation).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not start a reconnect or another retry after cancellation", async () => {
+    const controller = new AbortController();
+    const operation = vi.fn().mockRejectedValue(new Error("network timeout"));
+    const onRetry = vi.fn(() => controller.abort());
+
+    await expect(
+      withTelegramRetry(operation, "cancelled retry", 5, onRetry, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    expect(operation).toHaveBeenCalledTimes(1);
+    expect(reconnectAfterTransportError).not.toHaveBeenCalled();
   });
 
   it("treats Node-style ABORT_ERR as terminal too", () => {
