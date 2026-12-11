@@ -11,18 +11,13 @@ import { reconnectAfterTransportError } from "./client";
  *   - As an explicit error class name like FLOOD_WAIT_30
  *   - Sometimes embedded in `err.seconds` (GramJS error object)
  *
- * Per the user's chosen policy: block-and-wait with the indicated time,
- * capped at FLOOD_WAIT_CAP_SECONDS so we never freeze the UI on a 300s wait.
+ * Telegram's requested duration is authoritative. Never shorten it locally:
+ * retries that occur before the server deadline create another FLOOD_WAIT
+ * response and can trap the application in a repeated cooldown cycle.
+ *
+ * Waiting happens asynchronously in background retry queues, so a long
+ * server deadline does not freeze the UI.
  */
-
-/**
- * Cap on a single FLOOD_WAIT backoff. Telegram can demand 300s+; we
- * refuse to block the UI for that long. With the cap, a retry cycle
- * stays under FLOOD_WAIT_CAP_SECONDS × maxAttempts (worst case 30s × 5
- * stays within reasonable bounds, while respecting Telegram's cooldown
- * timers so retries do not fail prematurely before the limit expires.
- */
-export const FLOOD_WAIT_CAP_SECONDS = 300;
 
 /**
  * Collect every useful error field. GramJS errors can expose a generic
@@ -75,13 +70,12 @@ export function parseFloodWaitSeconds(err: any): number | null {
 }
 
 /**
- * Cap the wait at FLOOD_WAIT_CAP_SECONDS so we never block for hours.
- * Telegram flood waits for user actions or index saves are typically 10s - 180s.
- * Capping at 30s was causing premature retries that violated Telegram's wait timer
- * and burned through all retry attempts before the cooldown elapsed.
+ * Legacy helper name retained for callers. This now only normalizes the
+ * parsed value; it deliberately does not cap Telegram's server-mandated wait.
  */
 export function clampFloodWait(seconds: number): number {
-  return Math.min(seconds, FLOOD_WAIT_CAP_SECONDS);
+  if (!Number.isFinite(seconds) || seconds <= 0) return 1;
+  return Math.ceil(seconds);
 }
 
 const TRANSIENT_PATTERNS: RegExp[] = [
