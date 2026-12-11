@@ -48,9 +48,9 @@ jobs:
         shell: pwsh
         run: cargo check --manifest-path src-tauri/Cargo.toml --lib
 
-      - name: WinFsp path-safety unit tests
+      - name: Run all Windows Rust library tests
         shell: pwsh
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib winfsp_drive::tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
   frontend:
     name: Frontend build
@@ -68,19 +68,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run backup, index, and Telegram transport recovery tests
-        run: >-
-          npm test --
-          src/lib/backup/__tests__/runner.test.ts
-          src/lib/storage/__tests__/indexQueueCommit.test.ts
-          src/lib/storage/__tests__/indexQueueDurability.test.ts
-          src/stores/__tests__/fileStore.test.ts
-          src/lib/telegram/__tests__/clientFallback.test.ts
-          src/lib/telegram/__tests__/channelManager.test.ts
-          src/lib/telegram/__tests__/networkTuning.test.ts
-          src/lib/telegram/__tests__/pipelinedDownload.test.ts
-          src/lib/telegram/__tests__/rateLimit.test.ts
-          src/lib/telegram/__tests__/uploaderEnhancements.test.ts
+      - name: Run full frontend test suite
+        run: npm test
 
       - name: Build frontend
         run: npm run build
