@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { withTelegramChannelRequest } from "../channelRequest";
+import { stableTelegramRandomId, withTelegramChannelRequest } from "../channelRequest";
 import {
   getTelegramFloodWaitUntil,
   recordTelegramFloodWait,
@@ -46,6 +46,15 @@ afterEach(() => {
 });
 
 describe("per-channel Telegram request permit", () => {
+  it("derives stable positive IDs scoped to channel and payload", () => {
+    const first = stableTelegramRandomId(CHANNEL, "catalog-chunk").toString();
+    expect(first).toBe(stableTelegramRandomId(CHANNEL, "catalog-chunk").toString());
+    expect(first).not.toBe(stableTelegramRandomId("-100456", "catalog-chunk").toString());
+    expect(first).not.toBe(stableTelegramRandomId(CHANNEL, "different-chunk").toString());
+    expect(BigInt(first)).toBeGreaterThan(0n);
+    expect(BigInt(first)).toBeLessThan(2n ** 63n);
+  });
+
   it("does not start an RPC before an existing FloodWait deadline", async () => {
     recordTelegramFloodWait(CHANNEL, 3);
     const operation = vi.fn(async () => "done");

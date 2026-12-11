@@ -26,8 +26,7 @@
  */
 
 import { Api } from "telegram";
-import bigInt from "big-integer";
-import { withTelegramChannelRequest } from "../telegram/channelRequest";
+import { stableTelegramRandomId, withTelegramChannelRequest } from "../telegram/channelRequest";
 import { getReadyClient } from "../telegram/client";
 import { canonicalChannelId } from "../telegram/peerId";
 import { withTimeout, discoverIndex } from "./metadataStore";
@@ -57,21 +56,6 @@ import {
 
 export { IndexNotReadyError } from "../telegram/indexReadiness";
 
-function stableIndexRandomId(channelId: string, text: string): ReturnType<typeof bigInt> {
-  const input = `${canonicalChannelId(channelId)}\\0${text}`;
-  let high = 0x811c9dc5;
-  let low = 0x9e3779b9;
-  for (let i = 0; i < input.length; i++) {
-    const code = input.charCodeAt(i);
-    high = Math.imul(high ^ code, 0x01000193) >>> 0;
-    low = Math.imul(low ^ code, 0x85ebca6b) >>> 0;
-  }
-  // A positive signed 63-bit ID, deterministic for this channel/payload pair.
-  const highHex = (high & 0x7fffffff).toString(16).padStart(8, "0");
-  const lowHex = low.toString(16).padStart(8, "0");
-  const id = bigInt(highHex + lowHex, 16);
-  return id.isZero() ? bigInt.one : id;
-}
 
 export class IndexRetryExhaustedError extends Error {
   readonly code = "INDEX_RETRY_EXHAUSTED";
@@ -1337,7 +1321,7 @@ class ChannelQueue {
     const request = new Api.messages.SendMessage({
       peer,
       message: text,
-      randomId: stableIndexRandomId(this.channelId, text),
+      randomId: stableTelegramRandomId(this.channelId, text),
       noWebpage: true,
     });
     const updates = await this.rpc(

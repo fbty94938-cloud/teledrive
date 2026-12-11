@@ -28,6 +28,7 @@ import type { TeleFile } from "../types";
 import { invoke } from "@tauri-apps/api/core";
 import { filterDeletedMessages, getDeletedMessageIds } from "./tombstones";
 import { getFileMessageIds } from "../files/segmentHelpers";
+import { withTelegramChannelRequest } from "../telegram/channelRequest";
 
 const MAX_SCAN_CHUNKS = 5000;
 const MAX_SCAN_MS = 60_000;
@@ -112,6 +113,7 @@ function groupLegacyWindows(
 }
 
 async function fetchMessagesByIds(
+  channelId: string,
   client: any,
   peer: any,
   ids: number[],
@@ -121,11 +123,11 @@ async function fetchMessagesByIds(
   for (let i = 0; i < ids.length; i += PAGE_SIZE) {
     if (signal?.aborted) return found;
     const batch = ids.slice(i, i + PAGE_SIZE);
-    const messages = await withTimeout(
+    const messages = await withTelegramChannelRequest(channelId, "background", () => withTimeout(
       client.getMessages(peer, { ids: batch }),
       10_000,
       "recovery.getMessages(ids)"
-    );
+    ), signal);
     for (const msg of Array.isArray(messages) ? messages : []) {
       const id = Number(msg?.id);
       if (Number.isFinite(id) && id > 0) found.set(id, msg);
@@ -209,7 +211,7 @@ async function scanChannelFileMessages(
 
     let page: any[] = [];
     try {
-      page = await withTimeout(
+      page = await withTelegramChannelRequest(channelId, "background", () => withTimeout(
         client.getMessages(peer, {
           filter: new Api.InputMessagesFilterDocument(),
           limit: PAGE_SIZE,
@@ -217,7 +219,7 @@ async function scanChannelFileMessages(
         }),
         10_000,
         "recovery.channelFiles"
-      );
+      ), signal);
     } catch {
       break;
     }
@@ -290,14 +292,14 @@ export async function scanIndexHistory(
 
   // 1. Pinned messages often hold chunk 0 or older epochs regardless of server search.
   try {
-    const pinned = await withTimeout(
+    const pinned = await withTelegramChannelRequest(channelId, "background", () => withTimeout(
       client.getMessages(peer, {
         filter: new Api.InputMessagesFilterPinned(),
         limit: PAGE_SIZE,
       }),
       10_000,
       "recovery.pinned"
-    );
+    ), signal);
     if (Array.isArray(pinned)) collectFromMessages(pinned);
   } catch (err) {
     logger.warn("[recovery] Pinned index check failed (continuing):", err);
@@ -312,7 +314,7 @@ export async function scanIndexHistory(
     }
     let page: any = [];
     try {
-      page = await withTimeout(
+      page = await withTelegramChannelRequest(channelId, "background", () => withTimeout(
         client.getMessages(peer, {
           search: "teledrive_index",
           limit: PAGE_SIZE,
@@ -320,7 +322,7 @@ export async function scanIndexHistory(
         }),
         10_000,
         "recovery.scan"
-      );
+      ), signal);
     } catch (err) {
       logger.warn("[recovery] Search scan page failed (continuing to fallback):", err);
       break;
@@ -350,14 +352,14 @@ export async function scanIndexHistory(
       }
       let page: any = [];
       try {
-        page = await withTimeout(
+        page = await withTelegramChannelRequest(channelId, "background", () => withTimeout(
           client.getMessages(peer, {
             limit: PAGE_SIZE,
             ...(historyOffset > 0 ? { offsetId: historyOffset } : {}),
           }),
           10_000,
           "recovery.historyFallback"
-        );
+        ), signal);
       } catch {
         break;
       }
@@ -385,7 +387,7 @@ export async function scanIndexHistory(
         cancelled = true;
         break;
       }
-      extra = await fetchMessagesByIds(client, peer, missing, signal);
+      extra = await fetchMessagesByIds(channelId, client, peer, missing, signal);
     }
     const chunks: ParsedIndexChunk[] = [];
     for (const id of ids) {
@@ -516,7 +518,7 @@ export async function verifyExistingMessages(
   const client = getClient();
   const peer = await resolveChannelInputPeer(channelId);
   const ids = [...new Set(files.flatMap((f) => getFileMessageIds(f)))];
-  const found = await fetchMessagesByIds(client, peer, ids);
+  const found = await fetchMessagesByIds(channelId, client, peer, ids);
   const live: TeleFile[] = [];
   const missing: TeleFile[] = [];
   for (const file of files) {

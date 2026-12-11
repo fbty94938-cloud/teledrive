@@ -23,6 +23,7 @@ import { logger } from "@/lib/logger";
 import { getClient } from "../telegram/client";
 import { resolveChannelInputPeer, withTimeout } from "../storage/metadataStore";
 import { withTelegramRetry } from "../telegram/rateLimit";
+import { withTelegramChannelRequest } from "../telegram/channelRequest";
 
 /** Single parsed snapshot row, ready for the UI. */
 export interface SnapshotHistoryEntry {
@@ -106,14 +107,14 @@ export async function loadSnapshotHistory(
 
       let allMsgs: any[] = [];
       try {
-        const pinned = await withTimeout(
+        const pinned = await withTelegramChannelRequest(channelId, "background", () => withTimeout(
           client.getMessages(peer, {
             filter: new Api.InputMessagesFilterPinned(),
             limit: 100,
           }),
           5000,
           "loadSnapshotHistory.getMessages(pinned)",
-        );
+        ));
         allMsgs = allMsgs.concat(pinned);
       } catch (err) {
         logger.warn(
@@ -123,11 +124,11 @@ export async function loadSnapshotHistory(
       }
 
       try {
-        const recent = await withTimeout(
+        const recent = await withTelegramChannelRequest(channelId, "background", () => withTimeout(
           client.getMessages(peer, { limit: 200 }),
           5000,
           "loadSnapshotHistory.getMessages(recent)",
-        );
+        ));
         allMsgs = allMsgs.concat(recent);
       } catch (err) {
         logger.warn(

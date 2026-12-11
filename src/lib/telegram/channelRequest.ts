@@ -1,3 +1,4 @@
+import bigInt from "big-integer";
 import { parseFloodWaitSeconds } from "./rateLimit";
 import {
   isTelegramFloodWaitActive,
@@ -6,6 +7,7 @@ import {
 } from "./floodWaitGate";
 import {
   withTelegramRequestPriority,
+  withTelegramTransferSlot,
 } from "./networkTuning";
 
 export type TelegramChannelPriority = "interactive" | "background";
@@ -49,4 +51,63 @@ export async function withTelegramChannelRequest<T>(
   }
 
   throw new DOMException("Telegram request cancelled", "AbortError");
+}
+
+
+/** Deterministic positive 63-bit Telegram random_id for idempotent sends. */
+export function stableTelegramRandomId(
+  channelId: string,
+  payload: string,
+): ReturnType<typeof bigInt> {
+  const input = `${channelId}\\0${payload}`;
+  let high = 0x811c9dc5;
+  let low = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    high = Math.imul(high ^ code, 0x01000193) >>> 0;
+    low = Math.imul(low ^ code, 0x85ebca6b) >>> 0;
+  }
+  const highHex = (high & 0x7fffffff).toString(16).padStart(8, "0");
+  const lowHex = low.toString(16).padStart(8, "0");
+  const id = bigInt(highHex + lowHex, 16);
+  return id.isZero() ? bigInt.one : id;
+}
+
+/**
+ * Channel-aware transfer permit. Wait without holding a scheduler slot,
+ * recheck after it is acquired, and persist a FLOOD_WAIT before propagating it.
+ */
+export async function withTelegramChannelTransfer<T>(
+  channelId: string,
+  direction: "upload" | "download",
+  operation: () => Promise<T>,
+  signal?: AbortSignal,
+  priority: "foreground" | "background" = "foreground",
+): Promise<T> {
+  while (!signal?.aborted) {
+    const ready = await waitForTelegramFloodWait(channelId, signal);
+    if (!ready) break;
+    let deferred = false;
+    try {
+      const result = await withTelegramTransferSlot(direction, async () => {
+        if (isTelegramFloodWaitActive(channelId)) {
+          deferred = true;
+          return undefined as T;
+        }
+        try {
+          return await operation();
+        } catch (error) {
+          const seconds = parseFloodWaitSeconds(error);
+          if (seconds !== null) recordTelegramFloodWait(channelId, seconds);
+          throw error;
+        }
+      }, signal, priority);
+      if (!deferred) return result;
+    } catch (error) {
+      const seconds = parseFloodWaitSeconds(error);
+      if (seconds !== null) recordTelegramFloodWait(channelId, seconds);
+      throw error;
+    }
+  }
+  throw new DOMException("Telegram transfer cancelled", "AbortError");
 }

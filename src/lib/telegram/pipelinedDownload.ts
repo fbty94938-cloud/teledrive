@@ -2,6 +2,12 @@ import bigInt from "big-integer";
 import { Api, errors, utils } from "telegram";
 import { parseFloodWaitSeconds } from "./rateLimit";
 import {
+  isTelegramFloodWaitActive,
+  recordTelegramFloodWait,
+  waitForTelegramFloodWait,
+} from "./floodWaitGate";
+import { withTelegramChannelRequest } from "./channelRequest";
+import {
   observeTelegramRequestLatency,
   telegramNetworkTuner,
   withTelegramRequestPriority,
@@ -17,6 +23,7 @@ export interface PipelinedDownloadOptions {
   media: any;
   peer?: any;
   messageId?: number;
+  channelId?: string;
   /** Wire size of this single Telegram document/segment if already known. */
   fileSize?: number;
   /** Inclusive start byte offset within this segment (default 0). */
@@ -149,13 +156,16 @@ export async function* iteratePipelinedDownloadParts(
       msgData: peer && messageId ? [peer, messageId] : undefined,
     });
     let offset = startAlignedPart * requestSize;
-    for await (const raw of iterator) {
-      if (signal?.aborted) {
+    const sequential = iterator[Symbol.asyncIterator]();
+    while (true) {
+      if (signal?.aborted) throw new DOMException("Download aborted", "AbortError");
+      if (waitWhilePaused && !(await waitWhilePaused())) return;
+      if (opts.channelId && !(await waitForTelegramFloodWait(opts.channelId, signal))) {
         throw new DOMException("Download aborted", "AbortError");
       }
-      if (waitWhilePaused && !(await waitWhilePaused())) {
-        return;
-      }
+      const next = await sequential.next();
+      if (next.done) break;
+      const raw = next.value;
       const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
       const sliced = slicePartToRequestedRange(
         bytes,
@@ -197,11 +207,10 @@ export async function* iteratePipelinedDownloadParts(
     if (!refreshPromise) {
       refreshPromise = (async () => {
         try {
-          const msgs = await withTelegramRequestPriority(
-            "interactive",
-            () => activeClient.getMessages(peer, { ids: [messageId] }),
-            signal,
-          );
+          const request = () => activeClient.getMessages(peer, { ids: [messageId] });
+          const msgs = opts.channelId
+            ? await withTelegramChannelRequest(opts.channelId, "interactive", request, signal)
+            : await withTelegramRequestPriority("interactive", request, signal);
           const refreshedMsg = Array.isArray(msgs) ? msgs[0] : null;
           if (refreshedMsg?.media) {
             const nextInfo = utils.getFileInfo(refreshedMsg.media);
@@ -233,7 +242,15 @@ export async function* iteratePipelinedDownloadParts(
 
       let releaseSlot: (() => void) | undefined;
       try {
+        if (opts.channelId && !(await waitForTelegramFloodWait(opts.channelId, signal))) {
+          throw new DOMException("Download aborted", "AbortError");
+        }
         releaseSlot = await telegramNetworkTuner.acquire("download", signal);
+        if (opts.channelId && isTelegramFloodWaitActive(opts.channelId)) {
+          releaseSlot();
+          releaseSlot = undefined;
+          continue;
+        }
         const requestStartedAt = Date.now();
         // Resolve sender and invoke against the current client inside the
         // retry boundary. A transport rebuild replaces TelegramClient; a
@@ -278,6 +295,7 @@ export async function* iteratePipelinedDownloadParts(
         }
         const floodSecs = parseFloodWaitSeconds(err);
         if (floodSecs !== null) {
+          if (opts.channelId) recordTelegramFloodWait(opts.channelId, floodSecs);
           activeConcurrency = telegramNetworkTuner.recordCongestion(
             "download",
             concurrencyCeiling,
@@ -287,8 +305,8 @@ export async function* iteratePipelinedDownloadParts(
           // server cooldown. Other channels' interactive traffic must proceed.
           releaseSlot?.();
           releaseSlot = undefined;
-          const waitMs = floodSecs * 1000;
-          await sleep(waitMs);
+          if (opts.channelId) await waitForTelegramFloodWait(opts.channelId, signal);
+          else await sleep(floodSecs * 1000);
           continue;
         }
         if (err?.errorMessage === "FILEREF_UPGRADE_NEEDED" && !refreshedRef) {

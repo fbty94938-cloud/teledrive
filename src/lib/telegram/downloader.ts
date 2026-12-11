@@ -1,6 +1,9 @@
 import { ensureConnected, getClient } from "./client";
 import { withTelegramRetry } from "./rateLimit";
-import { withTelegramRequestPriority, withTelegramTransferSlot } from "./networkTuning";
+import {
+  withTelegramChannelRequest,
+  withTelegramChannelTransfer,
+} from "./channelRequest";
 import { logger } from "@/lib/logger";
 import { canonicalChannelId } from "./peerId";
 import { getPlatform } from "../platform";
@@ -174,6 +177,7 @@ async function runDownload(job: DownloadJob): Promise<void> {
 
       const iterator = iteratePipelinedDownloadParts({
         client,
+        channelId: job.channelId,
         media: seg.media,
         peer: job.peer,
         messageId: seg.messageId,
@@ -346,10 +350,10 @@ function toNumber(val: any): number {
 async function resolvePeer(channelId: string, client = getClient()): Promise<any> {
   const id = canonicalChannelId(channelId);
   try {
-    return await withTelegramRequestPriority("interactive", () => client.getInputEntity(id));
+    return await withTelegramChannelRequest(channelId, "interactive", () => client.getInputEntity(id));
   } catch (err) {
     logger.warn(`[downloader] getInputEntity failed for ${id}, trying getEntity:`, err);
-    return await withTelegramRequestPriority("interactive", () => client.getEntity(id));
+    return await withTelegramChannelRequest(channelId, "interactive", () => client.getEntity(id));
   }
 }
 
@@ -372,7 +376,7 @@ export async function resolveDownloadSegments(
       // lookups through the stale object captured before reconnection.
       client = await ensureConnected();
       peer = await resolvePeer(channelId, client);
-      return withTelegramRequestPriority("interactive", () =>
+      return withTelegramChannelRequest(channelId, "interactive", () =>
         client.getMessages(peer, { ids: segSpecs.map((s) => s.messageId) }),
       );
     },
@@ -442,6 +446,7 @@ export async function* iterateTelegramPlainChunks(params: {
       }
       const iterator = iteratePipelinedDownloadParts({
         client,
+        channelId: params.channelId,
         media: seg.media,
         peer: params.peer,
         messageId: seg.messageId,
@@ -918,7 +923,7 @@ export async function downloadFileToBuffer(
 
     onProgress?.(15);
     const peer = await resolvePeer(channelId);
-    const messages = await withTelegramRequestPriority("interactive", () =>
+    const messages = await withTelegramChannelRequest(channelId, "interactive", () =>
       client.getMessages(peer, { ids: [messageId] }),
     );
 
@@ -929,8 +934,10 @@ export async function downloadFileToBuffer(
     }
 
     onProgress?.(25);
-    const buffer = (await withTelegramTransferSlot(
+    const buffer = (await withTelegramChannelTransfer(
+      channelId,
       "download",
+      () =>
       () => client.downloadMedia(media, {
         progressCallback: (downloadedBytes: any, totalBytes: any) => {
           if (signal?.aborted) return;
