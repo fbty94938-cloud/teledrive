@@ -54,13 +54,19 @@ beforeEach(() => {
 afterEach(() => {
   vi.clearAllTimers();
   vi.useRealTimers();
-  localStorage.removeItem(`teledrive_index_flood_until:${CHANNEL}`);
+  vi.unstubAllGlobals();
   resetQueuesForTests();
 });
 
 describe("IndexQueue integrity", () => {
   it("keeps the catalog cooldown active after recreating a queue from its persisted deadline", () => {
     vi.useFakeTimers();
+    const stored = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, String(value)),
+      removeItem: (key: string) => { stored.delete(key); },
+    });
     const retryAt = Date.now() + 4_000;
     localStorage.setItem(`teledrive_index_flood_until:${CHANNEL}`, String(retryAt));
 
