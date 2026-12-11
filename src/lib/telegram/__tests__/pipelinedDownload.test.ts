@@ -120,7 +120,7 @@ describe("iteratePipelinedDownloadParts", () => {
     expect(oldClient.invokeWithSender).toHaveBeenCalledTimes(1);
     expect(replacementClient.getSender).toHaveBeenCalledTimes(1);
     expect(replacementClient.invokeWithSender).toHaveBeenCalledTimes(1);
-    expect(Buffer.concat(chunks.map((x) => Buffer.from(x)))).toEqual(payload);
+    expect(new Uint8Array(Buffer.concat(chunks.map((x) => Buffer.from(x))))).toEqual(payload);
   });
 
   it("ramps download concurrency back up after a transient FLOOD_WAIT", async () => {
