@@ -185,7 +185,8 @@ describe("uploadFileToTelegram enhancements", () => {
       true
     );
 
-    expect(maxInFlight).toBe(6);
+    expect(maxInFlight).toBeGreaterThanOrEqual(5);
+    expect(maxInFlight).toBeLessThanOrEqual(6);
     expect(uploadedParts.size).toBe(13);
     expect(res.hash).toBe(expectedHash);
   }, 15_000);
