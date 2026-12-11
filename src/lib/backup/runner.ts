@@ -46,7 +46,7 @@ import { useAuthStore } from "@/stores/authStore";
 import { useBackupProgressStore } from "@/stores/backupProgressStore";
 import { getReadyClient } from "../telegram/client";
 import { restoreSession } from "../telegram/restoreSession";
-import { withTelegramRequestPriority } from "../telegram/networkTuning";
+import { telegramNetworkTuner } from "../telegram/networkTuning";
 import { getSecret, VAULT_KEY_CHANNEL_ID, channelIdKey } from "../secure/vault";
 import { logEvent } from "../events";
 import {
@@ -138,6 +138,53 @@ function getBackupFloodWaitUntil(channelId: string): number {
 
   backupFloodWaitDeadlines.set(channelId, deadline);
   return deadline;
+}
+
+function isBackupTelegramPaused(channelId: string): boolean {
+  return isChannelQueueRateLimited(channelId) ||
+    getBackupFloodWaitUntil(channelId) > Date.now();
+}
+
+/** Wait without owning a Telegram scheduler slot until persisted cooldowns clear. */
+async function waitForBackupTelegramCooldown(
+  channelId: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  while (!signal?.aborted && isBackupTelegramPaused(channelId)) {
+    await interruptibleSleep(250, signal, true);
+  }
+  return !signal?.aborted;
+}
+
+/**
+ * Schedule an early backup metadata lookup only after both cooldown sources
+ * clear. Recheck after acquiring the global background slot so a newly
+ * started FloodWait cannot race the queued request.
+ */
+async function withBackupTelegramRequest<T>(
+  channelId: string,
+  signal: AbortSignal | undefined,
+  operation: () => Promise<T>,
+): Promise<T> {
+  while (true) {
+    if (!(await waitForBackupTelegramCooldown(channelId, signal))) {
+      throw new DOMException("Backup cancelled", "AbortError");
+    }
+    const release = await telegramNetworkTuner.acquireBackground(signal);
+    if (signal?.aborted) {
+      release();
+      throw new DOMException("Backup cancelled", "AbortError");
+    }
+    if (isBackupTelegramPaused(channelId)) {
+      release();
+      continue;
+    }
+    try {
+      return await operation();
+    } finally {
+      release();
+    }
+  }
 }
 
 function recordBackupFloodWait(channelId: string, seconds: number): number {
@@ -534,6 +581,18 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
     };
   }
 
+  // Rehydrate the persisted catalog/upload cooldown before any Telegram
+  // bootstrap, manifest-verification, or upload request is allowed to start.
+  if (!(await waitForBackupTelegramCooldown(channelId, opts.signal))) {
+    return {
+      ...baseResult,
+      status: "cancelled",
+      error: i18n.t("messages:backup.errors.cancelled"),
+      durationMs: Date.now() - startedAt,
+      finishedAt: Date.now(),
+    };
+  }
+
   try {
     const connected = await waitForBackupConnection(opts.signal);
     if (!connected) {
@@ -593,11 +652,13 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
     );
 
   const verifyMessageIds = async (ids: number[]): Promise<Set<number>> => {
-    const client = await getReadyClient();
-    const messages = await withTelegramRequestPriority(
-      "background",
-      () => client.getMessages(channelId, { ids }),
+    const messages = await withBackupTelegramRequest(
+      channelId,
       opts.signal,
+      async () => {
+        const client = await getReadyClient();
+        return client.getMessages(channelId, { ids });
+      },
     );
     const live = new Set<number>();
     for (const message of messages ?? []) {
@@ -607,7 +668,63 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
     return live;
   };
 
-  let manifest: BackupManifestV2 = await ensureManifest(channelId, verifyMessageIds);
+  let manifest: BackupManifestV2;
+  let manifestRetryAttempt = 0;
+  while (true) {
+    try {
+      manifest = await ensureManifest(channelId, verifyMessageIds);
+      break;
+    } catch (err) {
+      if (opts.signal?.aborted || (err as any)?.name === "AbortError") {
+        return {
+          ...baseResult,
+          totalFound: walk.files.length,
+          missingFolders,
+          status: "cancelled",
+          error: i18n.t("messages:backup.errors.cancelled"),
+          durationMs: Date.now() - startedAt,
+          finishedAt: Date.now(),
+        };
+      }
+
+      const floodSeconds = parseFloodWaitSeconds(err);
+      if (floodSeconds !== null) {
+        const until = recordBackupFloodWait(channelId, floodSeconds);
+        logger.warn(
+          `[backup.runner] Telegram asked to wait ${floodSeconds}s while verifying the backup manifest; retrying after ${new Date(until).toISOString()}`,
+        );
+        useBackupProgressStore.getState().setWaitingUntil(until);
+        await interruptibleSleep(until - Date.now(), opts.signal);
+        useBackupProgressStore.getState().setWaitingUntil(null);
+        continue;
+      }
+
+      if (isTransientError(err)) {
+        manifestRetryAttempt++;
+        const waitMs = backupRetryDelay(manifestRetryAttempt);
+        const until = Date.now() + waitMs;
+        logger.warn(
+          `[backup.runner] manifest verification unavailable; retrying in ${Math.ceil(waitMs / 1000)}s`,
+          err,
+        );
+        useBackupProgressStore.getState().setWaitingUntil(until);
+        await interruptibleSleep(waitMs, opts.signal, true);
+        useBackupProgressStore.getState().setWaitingUntil(null);
+        continue;
+      }
+
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ...baseResult,
+        totalFound: walk.files.length,
+        missingFolders,
+        error: `Backup paused because its existing manifest could not be verified: ${message}`,
+        status: "failed",
+        durationMs: Date.now() - startedAt,
+        finishedAt: Date.now(),
+      };
+    }
+  }
   if (isManifestCorrupt(channelId)) {
     return {
       ...baseResult,
@@ -850,13 +967,9 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   // Recheck at the actual file-send boundary as well as before workers claim
   // work. A worker may spend time hashing/comparing a file while another
   // worker's catalog commit enters FLOOD_WAIT.
-  const isBackupTelegramPaused = (): boolean =>
-    isChannelQueueRateLimited(channelId) ||
-    getBackupFloodWaitUntil(channelId) > Date.now();
-
   const waitForCatalogQueue = async (): Promise<boolean> => {
     while (
-      isBackupTelegramPaused() &&
+      isBackupTelegramPaused(channelId) &&
       !opts.signal?.aborted &&
       !stopSchedulingFiles
     ) {
@@ -868,7 +981,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   // Gate every MTProto part/finalize request from files that were already
   // running when either the catalog or an upload part received FLOOD_WAIT.
   const waitForCatalogTelegramRequest = async (): Promise<void> => {
-    while (isBackupTelegramPaused() && !opts.signal?.aborted) {
+    while (isBackupTelegramPaused(channelId) && !opts.signal?.aborted) {
       await interruptibleSleep(250, opts.signal, true);
     }
     if (opts.signal?.aborted) {
@@ -987,7 +1100,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
             retainCheckpoint: true,
             signal: opts.signal,
             waitForTelegramUploadPermit: waitForCatalogTelegramRequest,
-            isTelegramUploadPermitted: () => !isBackupTelegramPaused(),
+            isTelegramUploadPermitted: () => !isBackupTelegramPaused(channelId),
           },
         );
         const wrapped = isHashedUploadResult(upload) ? upload : null;
