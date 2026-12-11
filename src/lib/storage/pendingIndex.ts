@@ -85,7 +85,7 @@ export function readPendingMarker(channelId: string): PendingIndexMarker | null 
         (!Number.isSafeInteger(parsed.snapshotCount) ||
           parsed.snapshotCount < 0 ||
           typeof parsed.snapshotFingerprint !== "string" ||
-          !/^\\d+:[0-9a-f]{16}$/.test(parsed.snapshotFingerprint))
+          !/^[0-9]+:[0-9a-f]{16}$/.test(parsed.snapshotFingerprint))
       ) {
         continue;
       }
