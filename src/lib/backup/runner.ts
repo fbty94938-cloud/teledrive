@@ -1062,10 +1062,14 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
 
         if (floodSeconds !== null) {
           backupPacer.noteFloodWait(floodSeconds);
-          const until = Date.now() + (floodSeconds + 2) * 1000;
-          logger.warn(`[backup.runner] Telegram asked to wait ${floodSeconds}s; pausing this file until ${new Date(until).toISOString()}`);
+          // Also publish this deadline to every sibling worker. The uploader's
+          // onRetry callback normally records FloodWaits, but its last exhausted
+          // retry does not call onRetry before throwing; this catch is the
+          // authoritative fallback for that path.
+          const until = recordBackupFloodWait(channelId, floodSeconds);
+          logger.warn(`[backup.runner] Telegram asked to wait ${floodSeconds}s; pausing all backup traffic until ${new Date(until).toISOString()}`);
           useBackupProgressStore.getState().setWaitingUntil(until);
-          await interruptibleSleep(until - Date.now(), opts.signal);
+          await interruptibleSleep(until - Date.now(), opts.signal, true);
           useBackupProgressStore.getState().setWaitingUntil(null);
           if (opts.signal?.aborted) return;
           continue;
