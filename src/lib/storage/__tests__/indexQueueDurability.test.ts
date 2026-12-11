@@ -335,6 +335,34 @@ describe("IndexQueue integrity", () => {
     expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
   });
 
+  it("persists a server deadline when the explicit catalog flush itself receives FloodWait", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    setCommitImplForTests(CHANNEL, async () => {
+      calls++;
+      if (calls === 1) throw new Error("network timeout");
+      if (calls === 2) throw new Error("A wait of 596 seconds is required");
+    });
+
+    const saved = enqueueSave(CHANNEL, [A]).catch((error) => error as Error);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+
+    const results = await flushAllQueues();
+    expect(results[0].status).toBe("failed");
+    expect(calls).toBe(2);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+    await expect(saved).resolves.toBeInstanceOf(Error);
+
+    // The flush path must schedule a durable, non-early retry, not leave a
+    // manual-only stuck entry with no Telegram deadline.
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(297_000);
+    expect(calls).toBe(3);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
   it("flush failure keeps the latest state for a later retry", async () => {
     vi.useFakeTimers();
     let fail = true;
