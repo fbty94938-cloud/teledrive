@@ -3,7 +3,10 @@
  * short batch boundary pause; Telegram FLOOD_WAIT responses increase the
  * penalty, which then decays after a sustained clean run.
  */
-export const BACKUP_BATCH_SIZE = 3;
+// A short healthy-network pause after eight completed files avoids
+// thousands of tiny sleeps during a large device backup. Congestion/FloodWait
+// dynamically increases the pause through AdaptiveBackupPacer below.
+export const BACKUP_BATCH_SIZE = 8;
 export const BACKUP_BASE_BREATHER_MS = 150;
 export const BACKUP_MAX_BREATHER_PENALTY_MS = 5_000;
 
