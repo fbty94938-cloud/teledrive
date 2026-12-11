@@ -72,7 +72,7 @@ vi.mock("telegram", () => {
   };
 });
 
-import { initClient, isClientConnected, resetClient } from "../client";
+import { initClient, isClientConnected, reconnectAfterTransportError, resetClient } from "../client";
 import { clearProxySettings, saveProxySettings } from "../proxy";
 
 describe("initClient silent automatic route fallback", () => {
@@ -97,6 +97,21 @@ describe("initClient silent automatic route fallback", () => {
     await initClient(12345, "hash", "");
     expect(isClientConnected()).toBe(true);
     expect(connectAttempts).toEqual([{ useWSS: true, hasSocket: false, hasProxy: false }]);
+  });
+
+  it("rebuilds a connected-but-stale transport once for parallel upload failures", async () => {
+    await initClient(12345, "hash", "");
+    expect(isClientConnected()).toBe(true);
+    expect(connectAttempts).toHaveLength(1);
+
+    const [first, second] = await Promise.all([
+      reconnectAfterTransportError(),
+      reconnectAfterTransportError(),
+    ]);
+
+    expect(first).toBe(second);
+    expect(connectAttempts).toHaveLength(2);
+    expect(isClientConnected()).toBe(true);
   });
 
   it("falls back automatically to Direct Native TCP when WSS is blocked", async () => {

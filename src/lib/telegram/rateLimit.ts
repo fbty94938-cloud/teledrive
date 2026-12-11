@@ -1,4 +1,5 @@
 import { logger } from "@/lib/logger";
+import { reconnectAfterTransportError } from "./client";
 /**
  * Telegram rate-limit (FLOOD_WAIT_X) and transient-error helpers.
  *
@@ -210,10 +211,9 @@ export async function withTelegramRetry<T>(
       });
       if (/disconnect|socket|network|fetch|timeout|reset/i.test(err?.message || String(err))) {
         try {
-          const { ensureConnected } = await import("./client");
-          await ensureConnected();
+          await reconnectAfterTransportError();
         } catch {
-          // ignore reconnection error during retry
+          logger.warn("[TelegramRetry] Forced transport rebuild failed; the next retry will try again.");
         }
       }
       await new Promise((r) => setTimeout(r, delay));

@@ -25,6 +25,8 @@ let activeSessionString: string | null = null;
 let activeRouteSignature: string | null = null;
 /** Remembers the last working native route in this session so subsequent connects avoid probing delay. */
 let sessionPreferredRoute: ProxySettings | null | undefined = undefined;
+/** Shared transport rebuild so parallel upload-part failures don't race client replacement. */
+let transportRecoveryInFlight: Promise<TelegramClient> | null = null;
 
 subscribeProxySettings(() => {
   sessionPreferredRoute = undefined;
@@ -289,6 +291,41 @@ export function getClient(): TelegramClient {
  * Ensures the client instance is connected. If the connection was dropped or the network changed,
  * attempts to reconnect — falling back across transports automatically if direct reconnect fails.
  */
+/**
+ * Rebuild the active Telegram transport after an RPC-level network failure.
+ *
+ * GramJS can leave client.connected === true after Wi-Fi drops while its
+ * underlying socket is unusable. ensureConnected() cannot detect that case.
+ * This path deliberately creates a fresh client from the current session and
+ * shares one in-flight rebuild across concurrent upload-part failures.
+ */
+export async function reconnectAfterTransportError(): Promise<TelegramClient> {
+  if (transportRecoveryInFlight) return transportRecoveryInFlight;
+
+  const recovery = (async () => {
+    const restored = await reconnectActiveClient();
+    if (!restored) {
+      throw new Error("Telegram transport recovery unavailable: no active session credentials");
+    }
+    const next = getClient();
+    if (!next.connected) {
+      throw new Error("Telegram transport recovery did not establish a connected client");
+    }
+    isConnectedStatus = true;
+    logger.info("[TelegramClient] Rebuilt Telegram transport after a transient RPC failure.");
+    return next;
+  })();
+
+  transportRecoveryInFlight = recovery;
+  try {
+    return await recovery;
+  } finally {
+    if (transportRecoveryInFlight === recovery) {
+      transportRecoveryInFlight = null;
+    }
+  }
+}
+
 export async function ensureConnected(): Promise<TelegramClient> {
   const client = getClient();
   if (!client.connected) {

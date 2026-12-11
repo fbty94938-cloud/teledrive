@@ -349,7 +349,8 @@ export async function uploadFileToTelegram(
   const plannedSegments = planFileSegments(fileSize, maxPlainSegmentBytes);
   const totalSegs = plannedSegments.length;
   const isPathInput = typeof filePathOrFile === "string";
-  const client = getClient();
+  // Get the current client during each RPC attempt. A network recovery
+  // rebuild replaces the TelegramClient object while an upload is in flight.
 
   let hasher: ReturnType<typeof sha256.create> | null = null;
   if (hash) {
@@ -492,7 +493,7 @@ export async function uploadFileToTelegram(
             () =>
               withTimeout(
                 isBigSeg
-                  ? client.invoke(
+                  ? getClient().invoke(
                       new Api.upload.SaveBigFilePart({
                         fileId: segFileId,
                         filePart: partIndex,
@@ -500,7 +501,7 @@ export async function uploadFileToTelegram(
                         bytes: Buffer.from(wireBytes),
                       })
                     )
-                  : client.invoke(
+                  : getClient().invoke(
                       new Api.upload.SaveFilePart({
                         fileId: segFileId,
                         filePart: partIndex,
@@ -680,7 +681,7 @@ export async function uploadFileToTelegram(
       const sentMsg = await withTelegramRetry(
         () =>
           withTimeout(
-            client.sendFile(canonicalChannelId(channelId), {
+            getClient().sendFile(canonicalChannelId(channelId), {
               file: inputFile,
               forceDocument: true,
               caption,
