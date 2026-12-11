@@ -68,11 +68,12 @@ describe("IndexQueue integrity", () => {
     });
     const retryAt = Date.now() + 596_000;
     localStorage.setItem(`teledrive_index_flood_until:${CHANNEL}`, String(retryAt));
-    const commit = vi.fn(async () => {});
 
-    // Simulate a fresh app process and a pending optimistic catalog replay.
-    setCommitImplForTests(CHANNEL, commit);
+    // Simulate a fresh app process: the queue does not exist in memory yet.
+    // The status query itself must rehydrate the persisted server deadline.
     expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+    const commit = vi.fn(async () => {});
+    setCommitImplForTests(CHANNEL, commit);
     const saved = enqueueSave(CHANNEL, [A]);
 
     await vi.advanceTimersByTimeAsync(300_000);
