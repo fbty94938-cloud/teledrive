@@ -112,6 +112,50 @@ describe("uploadFileToTelegram enhancements", () => {
     expect(sendFileMock).not.toHaveBeenCalled();
   });
 
+  it("holds backup part and finalize requests until the catalog cooldown clears", async () => {
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    const fakeFile = new File([payload], "catalog-paused.txt", { type: "text/plain" });
+    let releasePermit!: () => void;
+    let markWaiting!: () => void;
+    let released = false;
+    const blocked = new Promise<void>((resolve) => { releasePermit = resolve; });
+    const waiting = new Promise<void>((resolve) => { markWaiting = resolve; });
+    const waitForTelegramUploadPermit = vi.fn(async () => {
+      if (released) return;
+      markWaiting();
+      await blocked;
+    });
+
+    const run = uploadFileToTelegram(
+      "-100123",
+      "catalog-paused.txt",
+      payload.length,
+      fakeFile,
+      "/Backup",
+      undefined,
+      undefined,
+      false,
+      null,
+      {
+        backupUploadId: "tdb_catalog_pause",
+        checkpointKey: "backup-catalog-pause",
+        waitForTelegramUploadPermit,
+      },
+    );
+
+    await waiting;
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(sendFileMock).not.toHaveBeenCalled();
+
+    released = true;
+    releasePermit();
+    await run;
+
+    // One file-part request and one final message request both use the gate.
+    expect(waitForTelegramUploadPermit).toHaveBeenCalledTimes(2);
+    expect(invokeMock).toHaveBeenCalled();
+  });
+
   it("pipelines big-file chunks (>10 MB), keeps SHA-256 deterministic, and passes thumb to sendFile", async () => {
     // 10.5 MiB -> 21 chunks (SaveBigFilePart)
     const size = 10 * 1024 * 1024 + 512 * 1024;
