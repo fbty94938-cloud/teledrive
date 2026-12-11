@@ -220,6 +220,49 @@ describe("backup runner", () => {
     expect(finalManifest.activeRunId).toBeNull();
   });
 
+  it("continues uploading later files after a file-specific Telegram error", async () => {
+    walkMock.mockResolvedValue(
+      walk([
+        { relPath: "bad-large-file.bin" },
+        { relPath: "good-after-error.txt" },
+      ]),
+    );
+    uploadMock
+      .mockRejectedValueOnce(new Error("FILE_PARTS_INVALID"))
+      .mockResolvedValueOnce({ id: 8802 } as any);
+
+    const result = await runBackup({ triggeredBy: "manual" });
+
+    expect(uploadMock).toHaveBeenCalledTimes(2);
+    expect(uploadMock.mock.calls.map((call) => call[1])).toEqual([
+      "bad-large-file.bin",
+      "good-after-error.txt",
+    ]);
+    expect(result.filesUploaded).toBe(1);
+    expect(result.filesFailed).toBe(1);
+    expect(result.status).toBe("partial");
+    expect(result.error).toContain("bad-large-file.bin");
+    expect(result.error).toContain("FILE_PARTS_INVALID");
+  });
+
+  it("stops the remaining batch when the Telegram session is invalid", async () => {
+    walkMock.mockResolvedValue(
+      walk([
+        { relPath: "first.txt" },
+        { relPath: "second.txt" },
+        { relPath: "third.txt" },
+      ]),
+    );
+    uploadMock.mockRejectedValueOnce(new Error("AUTH_KEY_UNREGISTERED"));
+
+    const result = await runBackup({ triggeredBy: "manual" });
+
+    expect(uploadMock).toHaveBeenCalledTimes(1);
+    expect(result.filesUploaded).toBe(0);
+    expect(result.filesFailed).toBe(3);
+    expect(result.status).toBe("failed");
+  });
+
   it("keeps going when one file's folder path is too long", async () => {
     walkMock.mockResolvedValue(
       walk([
