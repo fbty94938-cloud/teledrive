@@ -779,6 +779,20 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   let stopSchedulingFiles = false;
   let fatalRunError = false;
 
+  // Recheck at the actual file-send boundary as well as before workers claim
+  // work. A worker may spend time hashing/comparing a file while another
+  // worker's catalog commit enters FLOOD_WAIT.
+  const waitForCatalogQueue = async (): Promise<boolean> => {
+    while (
+      isChannelQueueRateLimited(channelId) &&
+      !opts.signal?.aborted &&
+      !stopSchedulingFiles
+    ) {
+      await interruptibleSleep(1_000, opts.signal, true);
+    }
+    return !opts.signal?.aborted && !stopSchedulingFiles;
+  };
+
   const processBackupFile = async (
     file: (typeof walk.files)[number],
     index: number,
@@ -860,6 +874,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
     });
 
     while (!opts.signal?.aborted) {
+      if (!(await waitForCatalogQueue())) return;
       try {
         opts.onProgress?.({ uploaded: filesUploaded + filesSkipped, total: totalToUpload, currentFile: target.fileName });
         const upload = await uploadFileToTelegram(
@@ -1018,14 +1033,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       // starting more document sends during that server-mandated cooldown.
       // Let the serialized index queue retry its latest coalesced snapshot;
       // once it commits and clears its retry state, file workers resume.
-      while (
-        isChannelQueueRateLimited(channelId) &&
-        !opts.signal?.aborted &&
-        !stopSchedulingFiles
-      ) {
-        await interruptibleSleep(1_000, opts.signal, true);
-      }
-      if (opts.signal?.aborted || stopSchedulingFiles) return;
+      if (!(await waitForCatalogQueue())) return;
 
       const index = nextFileIndex++;
       if (index >= totalToUpload) return;
