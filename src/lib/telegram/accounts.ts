@@ -611,7 +611,7 @@ export async function reconnectActiveAccountIfNeeded(): Promise<void> {
   if (!auth.isAuthenticated || !auth.sessionString) return;
   try {
     const client = getClient();
-    if (client?.connected && (await client.isUserAuthorized())) {
+    if (client?.connected && (await withTelegramRequestPriority("interactive", () => client.isUserAuthorized()))) {
       return;
     }
   } catch {
