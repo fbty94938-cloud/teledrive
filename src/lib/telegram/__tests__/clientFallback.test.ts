@@ -147,6 +147,30 @@ describe("initClient silent automatic route fallback", () => {
     expect(isClientConnected()).toBe(false);
   });
 
+  it("switches from failed direct WSS to the verified native route during recovery", async () => {
+    await initClient(12345, "hash", "");
+    const staleClient = getClient() as any;
+    staleClient.simulateDeadTransport();
+    discoveredRoute = {
+      enabled: true,
+      proxyType: "direct",
+      host: "",
+      port: 443,
+      secret: "",
+      username: "",
+      password: "",
+    };
+
+    const replacement = await reconnectAfterTransportError();
+
+    expect(replacement).not.toBe(staleClient);
+    expect(replacement.connected).toBe(true);
+    expect(connectAttempts).toHaveLength(2);
+    expect(connectAttempts[0].useWSS).toBe(true);
+    expect(connectAttempts[1].useWSS).toBe(false);
+    expect(connectAttempts[1].hasSocket).toBe(true);
+  });
+
   it("retries failed RPCs through one replacement client when connected is true but the socket is dead", async () => {
     await initClient(12345, "hash", "");
     const staleClient = getClient() as any;

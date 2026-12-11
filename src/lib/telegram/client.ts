@@ -8,6 +8,7 @@ import {
   discoverTelegramRoute,
   getProxySettings,
   isProxySupported,
+  isProxySupported,
   normalizeMtproxySecretForGramJs,
   normalizeStringSessionTransport,
   resolveTelegramDcEndpoint,
@@ -397,6 +398,26 @@ export async function reconnectAfterTransportError(): Promise<TelegramClient> {
     if (recoveryEpoch !== clientLifecycleEpoch) {
       throw new Error("Telegram transport recovery superseded by a newer session lifecycle");
     }
+
+    // A direct WSS connection can remain technically connected yet be
+    // unreliable or throttled on some networks. On an RPC-level transport
+    // failure, measure native routes with a real Telegram handshake and
+    // prefer the fastest reachable route for the rebuild. Respect any
+    // explicitly selected proxy/native route by only doing this from WSS.
+    if (activeRouteSignature === "wss-direct" && isProxySupported()) {
+      try {
+        const fastestNativeRoute = await discoverTelegramRoute();
+        if (fastestNativeRoute) {
+          sessionPreferredRoute = fastestNativeRoute;
+          logger.warn(
+            `[TelegramClient] WSS transport failed; recovering over fastest verified native route: ${fastestNativeRoute.proxyType}`,
+          );
+        }
+      } catch (routeProbeError) {
+        logger.warn("[TelegramClient] Native route benchmark failed; retaining current route:", routeProbeError);
+      }
+    }
+
     const restored = await reconnectActiveClient(undefined, recoveryEpoch);
     if (recoveryEpoch !== clientLifecycleEpoch) {
       throw new Error("Telegram transport recovery superseded by a newer session lifecycle");

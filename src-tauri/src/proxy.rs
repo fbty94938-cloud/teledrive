@@ -1644,8 +1644,9 @@ fn collect_auto_route_candidates(saved: &ProxySettings) -> Vec<ProxySettings> {
     ordered
 }
 
-async fn probe_route_fast(settings: &ProxySettings) -> bool {
+async fn probe_route_fast(settings: &ProxySettings) -> Option<Duration> {
     const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+    let started = Instant::now();
     let Ok((mut reader, mut writer, mtproxy_secret)) = connect_through_proxy_with_timeout(
         settings,
         TELEGRAM_TEST_DC_IP,
@@ -1655,7 +1656,7 @@ async fn probe_route_fast(settings: &ProxySettings) -> bool {
     )
     .await
     else {
-        return false;
+        return None;
     };
 
     let res = timeout(
@@ -1664,23 +1665,47 @@ async fn probe_route_fast(settings: &ProxySettings) -> bool {
     )
     .await;
     writer.shutdown().await;
-    matches!(res, Ok(Ok(())))
+    if matches!(res, Ok(Ok(()))) {
+        Some(started.elapsed())
+    } else {
+        None
+    }
 }
 
-/// Silently discovers the first working native Telegram transport (saved proxy -> direct TCP -> OS SOCKS5/HTTP).
+fn fastest_successful_route(
+    candidates: impl IntoIterator<Item = (ProxySettings, Duration)>,
+) -> Option<ProxySettings> {
+    candidates
+        .into_iter()
+        .min_by_key(|(_, latency)| *latency)
+        .map(|(settings, _)| settings)
+}
+
+/// Silently probes all supported native Telegram routes in parallel and
+/// returns the route with the fastest successful end-to-end MTProto handshake.
 #[tauri::command]
 pub async fn discover_telegram_route(app: AppHandle) -> Option<ProxySettings> {
     let saved = settings_path(&app)
         .map(|p| load_from_path(&p))
         .unwrap_or_default();
     let candidates = collect_auto_route_candidates(&saved);
+    let mut probes = tokio::task::JoinSet::new();
 
     for candidate in candidates {
-        if probe_route_fast(&candidate).await {
-            return Some(candidate);
+        probes.spawn(async move {
+            let latency = probe_route_fast(&candidate).await?;
+            Some((candidate, latency))
+        });
+    }
+
+    let mut successful = Vec::new();
+    while let Some(result) = probes.join_next().await {
+        if let Ok(Some(candidate)) = result {
+            successful.push(candidate);
         }
     }
-    None
+
+    fastest_successful_route(successful)
 }
 
 /// Opens a managed TCP/proxy tunnel for GramJS and streams incoming bytes over a raw Tauri Channel.
@@ -1986,6 +2011,31 @@ mod tests {
         assert_eq!(win_list[0].port, 1080);
         assert_eq!(win_list[1].proxy_type, ProxyType::Http);
         assert_eq!(win_list[1].port, 8080);
+    }
+
+    #[test]
+    fn fastest_successful_route_selects_lowest_measured_handshake_latency() {
+        let make_route = |proxy_type, host: &str| ProxySettings {
+            enabled: true,
+            proxy_type,
+            host: host.to_string(),
+            port: 443,
+            secret: String::new(),
+            username: String::new(),
+            password: String::new(),
+        };
+        let slow = make_route(ProxyType::Socks5, "slow.example");
+        let fast = make_route(ProxyType::Direct, "");
+        let medium = make_route(ProxyType::Http, "medium.example");
+
+        let selected = fastest_successful_route(vec![
+            (slow, Duration::from_millis(180)),
+            (medium, Duration::from_millis(95)),
+            (fast.clone(), Duration::from_millis(42)),
+        ]);
+
+        assert_eq!(selected, Some(fast));
+        assert_eq!(fastest_successful_route(Vec::new()), None);
     }
 
     #[test]
