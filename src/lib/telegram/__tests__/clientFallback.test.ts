@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const connectAttempts: Array<{ useWSS: boolean; hasSocket: boolean; hasProxy: boolean }> = [];
+let holdNextConnect = false;
+let blockedConnectGate: Promise<void> | null = null;
+let connectStartedCallback: (() => void) | null = null;
 let failWss = false;
 let failDirectTcp = false;
 let discoveredRoute: any = null;
@@ -37,6 +40,7 @@ vi.mock("telegram", () => {
   class MockTelegramClient {
     connected = false;
     private params: Record<string, any>;
+    private transportUsable = true;
     session: any;
 
     constructor(session: any, _apiId: number, _apiHash: string, params: Record<string, any>) {
@@ -58,7 +62,23 @@ vi.mock("telegram", () => {
       if (!useWSS && hasSocket && !hasProxy && failDirectTcp) {
         throw new Error("Direct TCP connect failed");
       }
+      if (holdNextConnect) {
+        holdNextConnect = false;
+        connectStartedCallback?.();
+        await blockedConnectGate;
+      }
       this.connected = true;
+      this.transportUsable = true;
+    }
+
+    async invoke(_request: any) {
+      if (!this.transportUsable) throw new Error("socket hang up");
+      return "ok";
+    }
+
+    simulateDeadTransport() {
+      // GramJS can still report connected=true after the underlying socket is dead.
+      this.transportUsable = false;
     }
 
     async disconnect() {
@@ -72,13 +92,25 @@ vi.mock("telegram", () => {
   };
 });
 
-import { initClient, isClientConnected, reconnectAfterTransportError, resetClient } from "../client";
+import { Api } from "telegram";
+import {
+  disconnectClient,
+  getClient,
+  initClient,
+  isClientConnected,
+  reconnectAfterTransportError,
+  resetClient,
+} from "../client";
+import { withTelegramRetry } from "../rateLimit";
 import { clearProxySettings, saveProxySettings } from "../proxy";
 
 describe("initClient silent automatic route fallback", () => {
   beforeEach(() => {
     resetClient();
     connectAttempts.length = 0;
+    holdNextConnect = false;
+    blockedConnectGate = null;
+    connectStartedCallback = null;
     failWss = false;
     failDirectTcp = false;
     discoveredRoute = null;
@@ -99,19 +131,56 @@ describe("initClient silent automatic route fallback", () => {
     expect(connectAttempts).toEqual([{ useWSS: true, hasSocket: false, hasProxy: false }]);
   });
 
-  it("rebuilds a connected-but-stale transport once for parallel upload failures", async () => {
+  it("retries failed RPCs through one replacement client when connected is true but the socket is dead", async () => {
     await initClient(12345, "hash", "");
-    expect(isClientConnected()).toBe(true);
-    expect(connectAttempts).toHaveLength(1);
+    const staleClient = getClient() as any;
+    expect(staleClient.connected).toBe(true);
+    staleClient.simulateDeadTransport();
 
     const [first, second] = await Promise.all([
-      reconnectAfterTransportError(),
-      reconnectAfterTransportError(),
+      withTelegramRetry(
+        () => getClient().invoke(new Api.help.GetConfig()),
+        "parallel upload part A",
+        2
+      ),
+      withTelegramRetry(
+        () => getClient().invoke(new Api.help.GetConfig()),
+        "parallel upload part B",
+        2
+      ),
     ]);
 
-    expect(first).toBe(second);
+    expect(first).toBe("ok");
+    expect(second).toBe("ok");
+    expect(getClient()).not.toBe(staleClient);
+    expect(staleClient.connected).toBe(false);
+    // One initial connection plus exactly one shared reconstruction.
     expect(connectAttempts).toHaveLength(2);
     expect(isClientConnected()).toBe(true);
+  });
+
+  it("does not resurrect a Telegram client when logout races with transport recovery", async () => {
+    await initClient(12345, "hash", "");
+
+    let announceConnectStarted!: () => void;
+    const connectStarted = new Promise<void>((resolve) => {
+      announceConnectStarted = resolve;
+    });
+    let releaseConnect!: () => void;
+    blockedConnectGate = new Promise<void>((resolve) => {
+      releaseConnect = resolve;
+    });
+    connectStartedCallback = announceConnectStarted;
+    holdNextConnect = true;
+
+    const recovery = reconnectAfterTransportError();
+    await connectStarted;
+    await disconnectClient();
+    releaseConnect();
+
+    await expect(recovery).rejects.toThrow(/superseded by a newer session lifecycle/);
+    expect(isClientConnected()).toBe(false);
+    expect(() => getClient()).toThrow(/not initialized/);
   });
 
   it("falls back automatically to Direct Native TCP when WSS is blocked", async () => {

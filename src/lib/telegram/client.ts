@@ -27,6 +27,8 @@ let activeRouteSignature: string | null = null;
 let sessionPreferredRoute: ProxySettings | null | undefined = undefined;
 /** Shared transport rebuild so parallel upload-part failures don't race client replacement. */
 let transportRecoveryInFlight: Promise<TelegramClient> | null = null;
+/** Invalidates reconnects that finish after logout, reset, or a newer login. */
+let clientLifecycleEpoch = 0;
 
 subscribeProxySettings(() => {
   sessionPreferredRoute = undefined;
@@ -148,9 +150,25 @@ export async function initClient(
   apiId: number,
   apiHash: string,
   sessionString: string = "",
-  forceNew: boolean = false
+  forceNew: boolean = false,
+  expectedLifecycleEpoch?: number
 ): Promise<void> {
+  if (expectedLifecycleEpoch !== undefined && expectedLifecycleEpoch !== clientLifecycleEpoch) {
+    throw new Error("Telegram client initialization superseded by a newer session lifecycle");
+  }
+  const lifecycleEpoch = expectedLifecycleEpoch ?? ++clientLifecycleEpoch;
+  // A new explicit login supersedes any recovery started for the previous session.
+  if (expectedLifecycleEpoch === undefined) {
+    transportRecoveryInFlight = null;
+  }
+  const assertCurrentLifecycle = () => {
+    if (lifecycleEpoch !== clientLifecycleEpoch) {
+      throw new Error("Telegram client initialization superseded by a newer session lifecycle");
+    }
+  };
+
   const initialRoute = await resolveInitialRoute();
+  assertCurrentLifecycle();
   const initialSig = routeSignature(initialRoute);
 
   // If already instantiated with the SAME credentials, session, route, and no force-new requested, reuse or reconnect
@@ -165,6 +183,7 @@ export async function initClient(
     if (!clientInstance.connected) {
       try {
         await clientInstance.connect();
+        assertCurrentLifecycle();
         isConnectedStatus = true;
       } catch (err) {
         logger.warn("Reconnection failed, creating fresh client with automatic fallback:", err);
@@ -182,6 +201,7 @@ export async function initClient(
     } catch {
       /* ignore */
     }
+    assertCurrentLifecycle();
     clientInstance = null;
     isConnectedStatus = false;
     activeApiId = null;
@@ -216,6 +236,7 @@ export async function initClient(
 
     // 1. Discover any reachable native route in Rust (saved proxy -> Direct TCP -> OS SOCKS5 -> OS HTTP)
     const discovered = await discoverTelegramRoute();
+    assertCurrentLifecycle();
     if (discovered && routeSignature(discovered) !== initialSig) {
       try {
         connectedClient = await connectWithRoute(apiId, apiHash, sessionString, discovered, true);
@@ -248,6 +269,15 @@ export async function initClient(
     sessionPreferredRoute = usedRoute;
   }
 
+  if (lifecycleEpoch !== clientLifecycleEpoch) {
+    try {
+      await connectedClient?.disconnect();
+    } catch {
+      /* ignore stale candidate cleanup errors */
+    }
+    throw new Error("Telegram client initialization superseded by a newer session lifecycle");
+  }
+
   clientInstance = connectedClient;
   isConnectedStatus = true;
   activeApiId = apiId;
@@ -261,8 +291,12 @@ export async function initClient(
  * while preserving the current API credentials and session authKey.
  */
 export async function reconnectActiveClient(
-  fallbackCredentials?: { apiId: number; apiHash: string; sessionString?: string }
+  fallbackCredentials?: { apiId: number; apiHash: string; sessionString?: string },
+  expectedLifecycleEpoch: number = clientLifecycleEpoch
 ): Promise<boolean> {
+  if (expectedLifecycleEpoch !== clientLifecycleEpoch) {
+    throw new Error("Telegram reconnect superseded by a newer session lifecycle");
+  }
   const apiId = activeApiId ?? fallbackCredentials?.apiId ?? null;
   const apiHash = activeApiHash ?? fallbackCredentials?.apiHash ?? null;
   if (!apiId || !apiHash) {
@@ -276,7 +310,7 @@ export async function reconnectActiveClient(
     fallbackCredentials?.sessionString ||
     "";
 
-  await initClient(apiId, apiHash, savedSession, true);
+  await initClient(apiId, apiHash, savedSession, true, expectedLifecycleEpoch);
   return true;
 }
 
@@ -300,10 +334,17 @@ export function getClient(): TelegramClient {
  * shares one in-flight rebuild across concurrent upload-part failures.
  */
 export async function reconnectAfterTransportError(): Promise<TelegramClient> {
+  const recoveryEpoch = clientLifecycleEpoch;
   if (transportRecoveryInFlight) return transportRecoveryInFlight;
 
   const recovery = (async () => {
-    const restored = await reconnectActiveClient();
+    if (recoveryEpoch !== clientLifecycleEpoch) {
+      throw new Error("Telegram transport recovery superseded by a newer session lifecycle");
+    }
+    const restored = await reconnectActiveClient(undefined, recoveryEpoch);
+    if (recoveryEpoch !== clientLifecycleEpoch) {
+      throw new Error("Telegram transport recovery superseded by a newer session lifecycle");
+    }
     if (!restored) {
       throw new Error("Telegram transport recovery unavailable: no active session credentials");
     }
@@ -347,6 +388,8 @@ export async function ensureConnected(): Promise<TelegramClient> {
 }
 
 export async function disconnectClient(): Promise<void> {
+  clientLifecycleEpoch += 1;
+  transportRecoveryInFlight = null;
   const client = clientInstance;
   clientInstance = null;
   isConnectedStatus = false;
@@ -365,6 +408,8 @@ export async function disconnectClient(): Promise<void> {
 
 /** Alias used during logout to ensure the next initClient creates a fresh client */
 export function resetClient(): void {
+  clientLifecycleEpoch += 1;
+  transportRecoveryInFlight = null;
   clientInstance = null;
   isConnectedStatus = false;
   activeApiId = null;

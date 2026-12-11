@@ -12,8 +12,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: winfsp-drive-${{ github.ref }}
-  cancel-in-progress: true
+  # Keep each commit's verification independent; a newer push must not cancel Windows packaging.
+  group: winfsp-drive-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   windows-rust:
