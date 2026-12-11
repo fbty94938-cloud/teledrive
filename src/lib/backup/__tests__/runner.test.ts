@@ -22,6 +22,7 @@ import {
 import { useFileStore } from "@/stores/fileStore";
 import { useLicenseStore } from "@/stores/licenseStore";
 import { useAuthStore } from "@/stores/authStore";
+import { restoreSession } from "../../telegram/restoreSession";
 
 const h = vi.hoisted(() => ({
   backend: null as MemoryBackend | null,
@@ -29,6 +30,7 @@ const h = vi.hoisted(() => ({
   liveIds: null as Set<number> | null,
   platform: "desktop" as "desktop" | "android" | "ios",
   connectionStates: [] as boolean[],
+  connectionErrors: [] as Error[],
   connectionCalls: 0,
 }));
 
@@ -47,6 +49,8 @@ vi.mock("../../telegram/uploader", () => ({
 vi.mock("../../telegram/client", () => ({
   ensureConnected: vi.fn(async () => {
     h.connectionCalls += 1;
+    const error = h.connectionErrors.shift();
+    if (error) throw error;
     return { connected: h.connectionStates.shift() ?? true };
   }),
   getClient: () => ({
@@ -57,6 +61,9 @@ vi.mock("../../telegram/client", () => ({
     ),
     deleteMessages: vi.fn(async () => {}),
   }),
+}));
+vi.mock("../../telegram/restoreSession", () => ({
+  restoreSession: vi.fn(async () => true),
 }));
 vi.mock("../../secure/vault", () => ({
   getSecret: vi.fn(async (key: string) =>
@@ -137,7 +144,10 @@ beforeEach(() => {
   h.liveIds = null;
   h.platform = "desktop";
   h.connectionStates = [];
+  h.connectionErrors = [];
   h.connectionCalls = 0;
+  vi.mocked(restoreSession).mockReset();
+  vi.mocked(restoreSession).mockResolvedValue(true);
   vi.unstubAllGlobals();
   h.backend = createMemoryBackend();
   walkMock.mockReset();
@@ -181,6 +191,19 @@ describe("WSL source path safety", () => {
 });
 
 describe("backup runner", () => {
+  it("restores the saved Telegram session when backup starts before the client is initialized", async () => {
+    h.connectionErrors.push(
+      new Error("TelegramClient not initialized. Call initClient first."),
+    );
+    walkMock.mockResolvedValue(walk([]));
+
+    const result = await runBackup({ triggeredBy: "manual" });
+
+    expect(restoreSession).toHaveBeenCalledOnce();
+    expect(h.connectionCalls).toBe(2);
+    expect(result.status).toBe("success");
+  });
+
   it("persists an active-run marker before upload and clears it on completion", async () => {
     walkMock.mockResolvedValue(walk([{ relPath: "restart-safe.txt" }]));
     let markerDuringUpload: string | null = null;
