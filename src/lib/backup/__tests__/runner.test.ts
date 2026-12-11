@@ -5,7 +5,7 @@ import {
   resetBackupTestState,
   type MemoryBackend,
 } from "./helpers";
-import { runBackup } from "../runner";
+import { runBackup, resetBackupFloodWaitStateForTests } from "../runner";
 import { isWslNetworkPath } from "../sourceFolders";
 import { walkSourceFolders } from "../walker";
 import { uploadFileToTelegram } from "../../telegram/uploader";
@@ -150,6 +150,7 @@ beforeEach(() => {
   // Restore real timers before starting a new worker-pool/backup run.
   vi.useRealTimers();
   resetBackupTestState();
+  resetBackupFloodWaitStateForTests();
   h.liveIds = null;
   h.platform = "desktop";
   h.connectionStates = [];
