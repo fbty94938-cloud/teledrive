@@ -59,6 +59,14 @@ describe("Telegram retry cancellation", () => {
 });
 
 describe("Telegram nested RPC error classification", () => {
+  it("treats temporary Windows file-sharing locks as retryable", () => {
+    const error = new Error(
+      "open(C:\\Backup\\active.db) failed: The process cannot access the file because it is being used by another process",
+    );
+
+    expect(isTransientError(error)).toBe(true);
+  });
+
   it("recognizes a transient network reason in errorMessage when message is generic", () => {
     const error = Object.assign(new Error("RPC_CALL_FAIL"), {
       errorMessage: "network blip: connection reset",
