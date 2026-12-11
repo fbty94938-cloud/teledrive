@@ -152,3 +152,20 @@ export function directoryShouldBeExcluded(
   if (!relDirPath) return false;
   return pathMatchesExclude(relDirPath, excludes).matches;
 }
+
+/**
+ * WSL filesystems are remote to the Windows host. Never enable automatic
+ * source deletion for any WSL UNC source: preserve the Ubuntu originals even
+ * if a stale preference or non-UI caller enables the global setting.
+ */
+export function isWslNetworkPath(path: string): boolean {
+  const normalized = path
+    .trim()
+    .replace(/\//g, "\\")
+    .replace(/^\\\\\?\\UNC\\/i, "\\\\")
+    .toLocaleLowerCase("en-US");
+  return (
+    normalized.startsWith("\\\\wsl.localhost\\") ||
+    normalized.startsWith("\\\\wsl$\\")
+  );
+}

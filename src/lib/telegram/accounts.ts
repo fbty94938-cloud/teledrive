@@ -12,6 +12,7 @@ import {
 } from "@/lib/secure/vault";
 import { DEFAULT_API_HASH, DEFAULT_API_ID } from "@/lib/telegram/config";
 import { disconnectClient, getClient, initClient } from "@/lib/telegram/client";
+import { withTelegramRequestPriority } from "@/lib/telegram/networkTuning";
 import {
   getStorageChannelId,
   setCustomStorageChannel,
@@ -318,7 +319,7 @@ export async function syncActiveAccountProfile(
   try {
     const client = getClient() as any;
     if (!client?.connected || typeof client.getMe !== "function") return null;
-    const me = await client.getMe();
+    const me = await withTelegramRequestPriority("interactive", () => client.getMe());
     const profile = extractAccountProfile(
       me,
       phoneHint ?? useAuthStore.getState().phoneNumber ?? "",
@@ -395,7 +396,7 @@ export async function switchToAccount(
     useAuthStore.getState().setCredentials(apiId, apiHash);
     await initClient(apiId, apiHash, target.session, true);
     const client = getClient();
-    const isAuthorized = await client.isUserAuthorized();
+    const isAuthorized = await withTelegramRequestPriority("interactive", () => client.isUserAuthorized());
     if (!isAuthorized) {
       throw new Error("Account session has expired. Please sign in again.");
     }
@@ -408,7 +409,7 @@ export async function switchToAccount(
       isPremium: Boolean(target.isPremium),
     };
     try {
-      const me = await (client as any).getMe();
+      const me = await withTelegramRequestPriority("interactive", () => (client as any).getMe());
       resolvedProfile = extractAccountProfile(me, target.phone);
     } catch {
       // Keep stored profile if offline/transient
@@ -610,7 +611,7 @@ export async function reconnectActiveAccountIfNeeded(): Promise<void> {
   if (!auth.isAuthenticated || !auth.sessionString) return;
   try {
     const client = getClient();
-    if (client?.connected && (await client.isUserAuthorized())) {
+    if (client?.connected && (await withTelegramRequestPriority("interactive", () => client.isUserAuthorized()))) {
       return;
     }
   } catch {

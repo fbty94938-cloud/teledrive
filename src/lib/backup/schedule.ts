@@ -7,12 +7,16 @@ export interface BackupDueInput {
   lastResult: BackupRunSummary | null;
   scheduleEnabledAt: number | null;
   intervalMinutes: number | null;
+  activeRunId?: string | null;
 }
 
 const FAILURE_GUARD_MS = 30 * 60 * 1000;
 export const PARTIAL_RETRY_MS = 60 * 60 * 1000;
 
 export function isBackupDue(input: BackupDueInput): boolean {
+  // An interrupted run is resumed as soon as the app is ready, even when
+  // scheduled backups have since been disabled.
+  if (input.activeRunId) return true;
   const { intervalMinutes } = input;
   if (!intervalMinutes || intervalMinutes <= 0) return false;
   // A run that left failed files is retried after an hour instead of waiting
@@ -47,11 +51,13 @@ export async function loadDueState(channelId: string): Promise<{
   lastSuccessAt: number | null;
   lastAttemptAt: number | null;
   lastResult: BackupRunSummary | null;
+  activeRunId: string | null;
 }> {
   const manifest = await loadManifest(channelId);
   return {
     lastSuccessAt: manifest.lastSuccessAt,
     lastAttemptAt: manifest.lastAttemptAt,
     lastResult: manifest.lastResult,
+    activeRunId: manifest.activeRunId ?? null,
   };
 }

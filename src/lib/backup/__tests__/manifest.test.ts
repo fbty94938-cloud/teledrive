@@ -59,6 +59,17 @@ describe("manifest v2", () => {
     expect(loaded.entries["/b.txt"].messageId).toBe(101);
   });
 
+  it("persists and reloads the active-run marker", async () => {
+    const manifest = {
+      ...emptyManifest(CHANNEL),
+      activeRunId: "backup-resume-me",
+    };
+    manifest.generation = await saveManifest(CHANNEL, manifest);
+
+    const loaded = await loadManifest(CHANNEL);
+    expect(loaded.activeRunId).toBe("backup-resume-me");
+  });
+
   it("last journal line wins and stale generations are ignored", async () => {
     let manifest = emptyManifest(CHANNEL);
     manifest.generation = await saveManifest(CHANNEL, manifest);
@@ -106,6 +117,18 @@ describe("manifest v2", () => {
     expect(loaded.entries["/a.txt"]).toBeUndefined();
     expect(loaded.entries["/b.txt"]).toBeUndefined();
     expect(loaded.entries["/c.txt"].messageId).toBe(102);
+  });
+
+  it("fails closed when the durable manifest cannot be read", async () => {
+    vi.mocked(h.backend!.invoke).mockImplementation(async (command: string) => {
+      if (command === "load_backup_manifest") throw new Error("disk temporarily unavailable");
+      return null;
+    });
+
+    await expect(ensureManifest(CHANNEL)).rejects.toThrow(
+      /paused to prevent duplicate uploads/i,
+    );
+    expect(isManifestCorrupt(CHANNEL)).toBe(false);
   });
 
   it("quarantines a corrupt base and gates that channel", async () => {

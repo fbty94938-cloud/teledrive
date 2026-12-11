@@ -78,6 +78,7 @@ import { useBackupWatchStatus } from "@/lib/backup/watch";
 import { formatClock, formatRemaining, useNow } from "@/lib/backup/waitFormat";
 import { isWebRuntime } from "@/lib/runtime/bridge";
 import { isBackupRunning } from "@/lib/backup/controller";
+import { isWslNetworkPath } from "@/lib/backup/sourceFolders";
 import {
   hasAndroidBackupStoragePermission,
   requestAndroidBackupStoragePermission,
@@ -101,8 +102,44 @@ const INTERVAL_PRESETS: Array<{
   { value: "24h", labelKey: "backup.cadence.every24h", minutes: 1440 },
 ];
 
-const MAX_FOLDERS = 5;
-const MAX_EXCLUDES = 20;
+const MAX_FOLDERS = 10;
+const MAX_EXCLUDES = 64;
+
+const WSL_HOME_SOURCE = "\\\\wsl.localhost\\Ubuntu\\home\\user";
+const WSL_HOME_SAFE_EXCLUDES = [
+  // Prune sensitive directory trees at their root.
+  "**/.ssh",
+  "**/.gnupg",
+  "**/.aws",
+  "**/.azure",
+  "**/.kube",
+  "**/.docker",
+  "**/.local/share/twinmind/vault",
+  // Exclude secret/credential files anywhere under the home.
+  "**/.env*",
+  "**/.netrc",
+  "**/.git-credentials",
+  "**/id_rsa*",
+  "**/id_ed25519*",
+  "**/*.pem",
+  "**/*.key",
+  "**/*.p12",
+  "**/*.pfx",
+  // Exclude bulky generated caches and build outputs.
+  "**/.cache",
+  "**/.venv",
+  "**/venv",
+  "**/__pycache__",
+  "**/.pytest_cache",
+  "**/.mypy_cache",
+  "**/.ruff_cache",
+  "**/target",
+  "**/.tox",
+  "**/.npm/_cacache",
+  "**/.cargo/registry",
+  "**/.nvm",
+  "**/.deno",
+];
 
 export default function BackupSection() {
   const { t } = useTranslation("settings");
@@ -123,6 +160,7 @@ export default function BackupSection() {
     removeFolder,
     addExclude,
     removeExclude,
+    applyPreset,
   } = useBackupFolders();
   const {
     isRunning: runnerIsRunning,
@@ -235,6 +273,7 @@ export default function BackupSection() {
   ];
 
   const isRunning = scheduleIsRunning || runnerIsRunning;
+  const hasWslHomeSource = paths.some(isWslNetworkPath);
 
   const currentPreset =
     INTERVAL_PRESETS.find((p) => p.minutes === intervalMinutes)?.value ?? "off";
@@ -291,6 +330,24 @@ export default function BackupSection() {
     addFolder(target);
     setManualFolderInput("");
     setFolderDialogOpen(false);
+  }
+
+  function handleAddWslHomePreset() {
+    const isWindows = typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent);
+    if (isWebRuntime() || !isWindows) {
+      toast.error("The Ubuntu WSL home preset is available in the Windows desktop app only.");
+      return;
+    }
+    if (!paths.includes(WSL_HOME_SOURCE) && paths.length >= MAX_FOLDERS) {
+      toast.warning(t("backup.toasts.maxFolders", { count: MAX_FOLDERS }));
+      return;
+    }
+
+    applyPreset(WSL_HOME_SOURCE, WSL_HOME_SAFE_EXCLUDES);
+    // Do not let an existing global auto-delete preference remove WSL source files.
+    setAutoDelete(false);
+    toast.success("Ubuntu WSL home added as a backup source. Automatic source deletion is off.");
+    toast.info("A single source scan is capped at 250,000 entries. Your WSL home is larger, so split it into smaller top-level sources if the first run reports truncation. Nothing is deleted.");
   }
 
   function handleAddExclude() {
@@ -525,6 +582,20 @@ export default function BackupSection() {
                 <FolderPlus className="h-3.5 w-3.5 mr-1.5 text-[#0B57D0] dark:text-[#8ab4f8]" />
                 {t("backup.folders.add")}
               </Button>
+
+              {typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent) && !isWebRuntime() && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleAddWslHomePreset}
+                  disabled={paths.includes(WSL_HOME_SOURCE) || paths.length >= MAX_FOLDERS || isSaving}
+                  className="rounded-full text-xs font-medium border-slate-300 dark:border-white/[0.08] hover:bg-slate-100 dark:hover:bg-white/[0.06] text-slate-700 dark:text-slate-200 cursor-pointer h-9 px-4"
+                >
+                  <FolderPlus className="h-3.5 w-3.5 mr-1.5 text-[#0B57D0] dark:text-[#8ab4f8]" />
+                  {paths.includes(WSL_HOME_SOURCE) ? "Ubuntu home added" : "Add Ubuntu WSL home"}
+                </Button>
+              )}
               {!isMobilePlatform() && (
                 <button
                   type="button"
@@ -780,6 +851,7 @@ export default function BackupSection() {
                   role="switch"
                   aria-checked={autoDelete}
                   aria-labelledby="backup-auto-delete-label"
+                  disabled={hasWslHomeSource && !autoDelete}
                   onClick={() => (autoDelete ? setAutoDelete(false) : setAutoDeleteConfirmOpen(true))}
                   className={cn(
                     "relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0B57D0]",
@@ -797,6 +869,11 @@ export default function BackupSection() {
               <p className="text-xs text-[#444746] dark:text-[#C4C7C5] leading-relaxed">
                 {t("backup.autoDelete.description")}
               </p>
+              {hasWslHomeSource && (
+                <p role="status" className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  Automatic deletion is locked off while the Ubuntu WSL home source is configured. Remove that source first if you ever need to change this setting.
+                </p>
+              )}
               {autoDelete && (
                 <p role="status" className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
                   {t("backup.autoDelete.activeWarning")}
@@ -835,7 +912,12 @@ export default function BackupSection() {
                 <Button
                   size="sm"
                   onClick={() => {
-                    setAutoDelete(true);
+                    if (hasWslHomeSource) {
+                      setAutoDelete(false);
+                      toast.info("Automatic deletion remains disabled while Ubuntu WSL home is configured.");
+                    } else {
+                      setAutoDelete(true);
+                    }
                     setAutoDeleteConfirmOpen(false);
                   }}
                   className="rounded-full text-xs bg-rose-600 hover:bg-rose-700 text-white"

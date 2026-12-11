@@ -1,10 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
+import { Api } from "telegram";
+import { telegramNetworkTuner } from "../networkTuning";
 
-const { invokeMock, sendFileMock, getMeMock } = vi.hoisted(() => ({
+const {
+  invokeMock,
+  sendFileMock,
+  getMeMock,
+  getMessagesMock,
+  getInputEntityMock,
+  uploadFileMock,
+  getResponseMessageMock,
+} = vi.hoisted(() => ({
   invokeMock: vi.fn(),
   sendFileMock: vi.fn(),
   getMeMock: vi.fn(),
+  getMessagesMock: vi.fn(),
+  getInputEntityMock: vi.fn(),
+  uploadFileMock: vi.fn(),
+  getResponseMessageMock: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -17,6 +31,10 @@ vi.mock("../client", () => ({
     invoke: invokeMock,
     sendFile: sendFileMock,
     getMe: getMeMock,
+    getMessages: getMessagesMock,
+    getInputEntity: getInputEntityMock,
+    uploadFile: uploadFileMock,
+    _getResponseMessage: getResponseMessageMock,
   }),
 }));
 
@@ -34,10 +52,15 @@ import {
 } from "../uploader";
 
 beforeEach(() => {
+  telegramNetworkTuner.reset("upload");
   resetCachedPremiumStatus();
   invokeMock.mockReset().mockResolvedValue(true);
   sendFileMock.mockReset().mockResolvedValue({ id: 500 });
   getMeMock.mockReset().mockResolvedValue({ premium: false });
+  getMessagesMock.mockReset().mockResolvedValue([]);
+  getInputEntityMock.mockReset().mockResolvedValue({ id: "peer" });
+  uploadFileMock.mockReset().mockResolvedValue(undefined);
+  getResponseMessageMock.mockReset().mockImplementation((_request: any) => ({ id: 500 }));
 });
 
 describe("validateUploadSizeForAccount", () => {
@@ -166,6 +189,89 @@ describe("uploadFileToTelegram enhancements", () => {
     expect(uploadedParts.size).toBe(5);
     expect(res.hash).toBe(expectedHash);
   }, 15_000);
+
+  it("adopts a Telegram message after a lost acknowledgement", async () => {
+    vi.useFakeTimers();
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    const fakeFile = new File([payload], "ambiguous.txt", { type: "text/plain" });
+    let committed: any[] = [];
+    const requests: any[] = [];
+    invokeMock.mockImplementation(async (request: any) => {
+      if (request instanceof Api.messages.SendMedia) {
+        requests.push(request);
+        expect(request.message).toContain('"backupId":"tdb_test"');
+        committed = [{ id: 777, message: request.message }];
+        throw new Error("Network timeout: connection reset");
+      }
+      return true;
+    });
+    getMessagesMock.mockImplementation(async (_peer: unknown, params: any) => {
+      expect(params.search).toBe("tdb_test");
+      return committed;
+    });
+
+    const run = uploadFileToTelegram(
+      "-100123",
+      "ambiguous.txt",
+      payload.length,
+      fakeFile,
+      "/Backup",
+      undefined,
+      undefined,
+      false,
+      null,
+      { backupUploadId: "tdb_test", checkpointKey: "backup-checkpoint" },
+    );
+    await vi.runAllTimersAsync();
+    const result = await run;
+
+    expect(result.id).toBe(777);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].randomId).toBeDefined();
+    expect(sendFileMock).not.toHaveBeenCalled();
+    expect(getMessagesMock).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
+  it("reuses the same Telegram randomId when search has not indexed the accepted message yet", async () => {
+    vi.useFakeTimers();
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    const fakeFile = new File([payload], "delayed-search.txt", { type: "text/plain" });
+    const requests: any[] = [];
+    let sendAttempts = 0;
+    invokeMock.mockImplementation(async (request: any) => {
+      if (request instanceof Api.messages.SendMedia) {
+        requests.push(request);
+        sendAttempts += 1;
+        if (sendAttempts === 1) {
+          throw new Error("Network timeout: connection reset");
+        }
+      }
+      return true;
+    });
+    getMessagesMock.mockResolvedValue([]);
+
+    const run = uploadFileToTelegram(
+      "-100123",
+      "delayed-search.txt",
+      payload.length,
+      fakeFile,
+      "/Backup",
+      undefined,
+      undefined,
+      false,
+      null,
+      { backupUploadId: "tdb_delayed", checkpointKey: "backup-checkpoint-delayed" },
+    );
+    await vi.runAllTimersAsync();
+    const result = await run;
+
+    expect(result.id).toBe(500);
+    expect(requests).toHaveLength(2);
+    expect(requests[0].randomId.toString()).toBe(requests[1].randomId.toString());
+    expect(getMessagesMock).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
 
   it("disables GramJS markdown parsing on teledrive_file captions so punctuation like ** and __ is preserved", async () => {
     const payload = new Uint8Array([1, 2, 3, 4]);

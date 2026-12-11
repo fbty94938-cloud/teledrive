@@ -37,6 +37,7 @@ import { useAppLockStore } from "@/stores/appLockStore";
 
 import { cn, safeDecodeURIComponent } from "@/lib/utils";
 import { bootstrapTeleDrive, retryIndexNow } from "@/lib/telegram/bootstrap";
+import { retryQueue } from "@/lib/storage/indexQueue";
 import { isBackupItem } from "@/lib/backup/visibility";
 import { triggerFilePicker, triggerFolderPicker } from "@/lib/upload/fileSelector";
 import { collectDroppedFilesAndFolders } from "@/lib/upload/droppedFiles";
@@ -122,6 +123,7 @@ const IndexLoadBanner = React.memo(function IndexLoadBanner() {
 
 const IndexQueuePill = React.memo(function IndexQueuePill() {
   const isSyncing = useFileStore((state) => state.isSyncing);
+  const [retryingIndexSave, setRetryingIndexSave] = useState(false);
   const indexQueueState = useFileStore((state) => state.indexQueueState);
   const indexQueueRetryInSec = useFileStore((state) => state.indexQueueRetryInSec);
   const indexQueueError = useFileStore((state) => state.indexQueueError);
@@ -184,21 +186,32 @@ const IndexQueuePill = React.memo(function IndexQueuePill() {
       {indexQueueState === "failed" && (
         <button
           type="button"
-          onClick={() => {
-            const fn = (window as any).__teledriveRetryIndex;
+          disabled={retryingIndexSave}
+          onClick={async () => {
             const phone = useAuthStore.getState().phoneNumber;
-            if (typeof fn === "function" && phone) {
-              import("@/lib/secure/vault").then(({ getSecret, channelIdKey, VAULT_KEY_CHANNEL_ID }) =>
-                getSecret(channelIdKey(phone))
-                  .then((cid) => cid || getSecret(VAULT_KEY_CHANNEL_ID))
-                  .then((cid) => cid && fn(cid))
-                  .catch(() => fn(phone))
-              );
+            if (!phone || retryingIndexSave) return;
+            setRetryingIndexSave(true);
+            try {
+              const { getSecret, channelIdKey, VAULT_KEY_CHANNEL_ID } =
+                await import("@/lib/secure/vault");
+              const channelId =
+                (await getSecret(channelIdKey(phone))) ||
+                (await getSecret(VAULT_KEY_CHANNEL_ID));
+              if (!channelId) {
+                throw new Error("No Telegram storage channel is saved for this account.");
+              }
+              // Retry the actual per-channel index queue. This queue retains
+              // the newest failed snapshot and uses the normal copy-on-write commit.
+              retryQueue(channelId);
+            } catch (err) {
+              logger.warn("[IndexQueuePill] Manual index retry could not start:", err);
+            } finally {
+              window.setTimeout(() => setRetryingIndexSave(false), 1_500);
             }
           }}
-          className="ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-200/80 dark:bg-amber-900/40 text-amber-900 dark:text-amber-100 text-[10px] font-semibold uppercase tracking-wide cursor-pointer"
+          className="ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-200/80 dark:bg-amber-900/40 text-amber-900 dark:text-amber-100 text-[10px] font-semibold uppercase tracking-wide cursor-pointer disabled:opacity-60"
         >
-          <RefreshCw className="h-3 w-3" />
+          <RefreshCw className={cn("h-3 w-3", retryingIndexSave && "animate-spin")} />
           {t("indexQueue.retry")}
         </button>
       )}

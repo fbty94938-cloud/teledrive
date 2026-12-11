@@ -1,6 +1,11 @@
 import bigInt from "big-integer";
 import { Api, errors, utils } from "telegram";
 import { parseFloodWaitSeconds, FLOOD_WAIT_CAP_SECONDS } from "./rateLimit";
+import {
+  observeTelegramRequestLatency,
+  telegramNetworkTuner,
+  withTelegramRequestPriority,
+} from "./networkTuning";
 
 export const DEFAULT_DOWNLOAD_CHUNK_SIZE = 512 * 1024;
 export const DEFAULT_DOWNLOAD_CONCURRENCY = 4;
@@ -20,8 +25,10 @@ export interface PipelinedDownloadOptions {
   endOffset?: number;
   /** Aligned MTProto request size (default 512 KiB). */
   requestSize?: number;
-  /** Maximum concurrent in-flight upload.GetFile RPCs (default 3). */
+  /** Initial concurrent in-flight upload.GetFile RPCs (default 4). */
   concurrency?: number;
+  /** Adaptive ceiling. Omit to keep the concurrency value as a hard cap. */
+  maxConcurrency?: number;
   signal?: AbortSignal;
   /** Optional pause hook awaited before scheduling or emitting parts; returns false if cancelled. */
   waitWhilePaused?: () => Promise<boolean>;
@@ -87,7 +94,8 @@ function slicePartToRequestedRange(
 export async function* iteratePipelinedDownloadParts(
   opts: PipelinedDownloadOptions
 ): AsyncGenerator<Uint8Array> {
-  const { client, peer, messageId, signal, waitWhilePaused } = opts;
+  let activeClient = opts.client;
+  const { peer, messageId, signal, waitWhilePaused } = opts;
   const requestSize = normalizeRequestSize(opts.requestSize);
 
   let info: { dcId?: number; location: any; size?: any };
@@ -121,7 +129,7 @@ export async function* iteratePipelinedDownloadParts(
   // are unavailable (e.g. non-document/legacy inline inputs).
   if (!activeLocation || activeDcId === undefined || resolvedSize <= 0) {
     const startAlignedPart = Math.floor(rangeStart / requestSize);
-    const iterator = client.iterDownload({
+    const iterator = activeClient.iterDownload({
       file: opts.media,
       offset: bigInt(startAlignedPart * requestSize),
       requestSize,
@@ -155,9 +163,18 @@ export async function* iteratePipelinedDownloadParts(
       ? Math.floor(effectiveEnd / requestSize)
       : Math.floor(Math.max(0, resolvedSize - 1) / requestSize);
 
-  let activeConcurrency = Math.max(
+  const requestedConcurrency = Math.max(
     1,
     Math.min(opts.concurrency ?? DEFAULT_DOWNLOAD_CONCURRENCY, MAX_DOWNLOAD_CONCURRENCY)
+  );
+  const concurrencyCeiling = Math.max(
+    requestedConcurrency,
+    Math.min(opts.maxConcurrency ?? opts.concurrency ?? MAX_DOWNLOAD_CONCURRENCY, MAX_DOWNLOAD_CONCURRENCY),
+  );
+  let activeConcurrency = telegramNetworkTuner.getConcurrency(
+    "download",
+    requestedConcurrency,
+    concurrencyCeiling,
   );
 
   // Serialize DC switches & fileRef upgrades across concurrent workers.
@@ -167,7 +184,11 @@ export async function* iteratePipelinedDownloadParts(
     if (!refreshPromise) {
       refreshPromise = (async () => {
         try {
-          const msgs = await client.getMessages(peer, { ids: [messageId] });
+          const msgs = await withTelegramRequestPriority(
+            "interactive",
+            () => activeClient.getMessages(peer, { ids: [messageId] }),
+            signal,
+          );
           const refreshedMsg = Array.isArray(msgs) ? msgs[0] : null;
           if (refreshedMsg?.media) {
             const nextInfo = utils.getFileInfo(refreshedMsg.media);
@@ -197,23 +218,39 @@ export async function* iteratePipelinedDownloadParts(
         throw new DOMException("Download cancelled", "AbortError");
       }
 
-      const sender = await client.getSender(activeDcId);
-      const req = new Api.upload.GetFile({
-        location: activeLocation,
-        offset: bigInt(offset),
-        limit: requestSize,
-      });
-
+      let releaseSlot: (() => void) | undefined;
       try {
-        const result = await client.invokeWithSender(req, sender);
+        releaseSlot = await telegramNetworkTuner.acquire("download", signal);
+        const requestStartedAt = Date.now();
+        // Resolve sender and invoke against the current client inside the
+        // retry boundary. A transport rebuild replaces TelegramClient; a
+        // closure over the original instance would keep using the dead socket.
+        const requestClient = activeClient;
+        const sender = await requestClient.getSender(activeDcId);
+        const req = new Api.upload.GetFile({
+          location: activeLocation,
+          offset: bigInt(offset),
+          limit: requestSize,
+        });
+        const result = await requestClient.invokeWithSender(req, sender);
         timedOutOnce = false;
+        disconnectRetries = 0;
         if (result instanceof Api.upload.FileCdnRedirect) {
           throw new Error("CDN file redirects are not supported.");
         }
         const rawBytes = result?.bytes;
-        return rawBytes instanceof Uint8Array
+        const bytes = rawBytes instanceof Uint8Array
           ? rawBytes
           : new Uint8Array(rawBytes ?? []);
+        const requestLatencyMs = Date.now() - requestStartedAt;
+        activeConcurrency = telegramNetworkTuner.recordSuccess(
+          "download",
+          bytes.length,
+          requestLatencyMs,
+          concurrencyCeiling,
+        );
+        void observeTelegramRequestLatency(requestLatencyMs);
+        return bytes;
       } catch (err: any) {
         if (signal?.aborted) {
           throw new DOMException("Download aborted", "AbortError");
@@ -227,7 +264,11 @@ export async function* iteratePipelinedDownloadParts(
         }
         const floodSecs = parseFloodWaitSeconds(err);
         if (floodSecs !== null) {
-          activeConcurrency = 1;
+          activeConcurrency = telegramNetworkTuner.recordCongestion(
+            "download",
+            concurrencyCeiling,
+            Math.min(floodSecs, FLOOD_WAIT_CAP_SECONDS) * 1000,
+          );
           const waitMs = Math.min(floodSecs, FLOOD_WAIT_CAP_SECONDS) * 1000;
           await sleep(waitMs);
           continue;
@@ -242,22 +283,30 @@ export async function* iteratePipelinedDownloadParts(
           continue;
         }
         if (
-          disconnectRetries < 3 &&
-          /disconnect|socket|network|fetch|timeout|reset|handshake/i.test(
+          disconnectRetries < 5 &&
+          /disconnect|socket|network|fetch|timeout|reset|handshake|econn/i.test(
             err?.message || err?.errorMessage || String(err)
           )
         ) {
           disconnectRetries++;
+          activeConcurrency = telegramNetworkTuner.recordCongestion(
+            "download",
+            concurrencyCeiling,
+          );
           try {
-            const { ensureConnected } = await import("./client");
-            await ensureConnected();
-          } catch {
-            // ignore reconnection failure during retry
+            // Force reconstruction: ensureConnected can return a half-dead
+            // client when GramJS still reports connected=true.
+            const { reconnectAfterTransportError } = await import("./client");
+            activeClient = await reconnectAfterTransportError();
+          } catch (reconnectError) {
+            if (disconnectRetries >= 5) throw reconnectError;
           }
-          await sleep(1000 * disconnectRetries);
+          await sleep(Math.min(8_000, 500 * 2 ** (disconnectRetries - 1)));
           continue;
         }
         throw err;
+      } finally {
+        releaseSlot?.();
       }
     }
   };

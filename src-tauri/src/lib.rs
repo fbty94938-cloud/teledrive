@@ -10,6 +10,7 @@ pub mod biometrics;
 use biometrics::{authenticate_device_owner, check_biometrics_available};
 mod desktop_settings;
 mod proxy;
+mod winfsp_drive;
 
 #[tauri::command]
 async fn log_vault_state(app: tauri::AppHandle, state: String) {
@@ -1127,6 +1128,7 @@ fn walk_recursive(root: &Path, current: &Path, run_id: &str, state: &mut WalkSta
     }
 }
 
+#[cfg(target_os = "android")]
 #[allow(dead_code)]
 fn is_allowed_android_storage_path(candidate: &Path, data_dir: &Path) -> bool {
     if candidate
@@ -2302,6 +2304,7 @@ pub fn run() {
 
     builder
         .manage(proxy::ProxySocketState::default())
+        .manage(winfsp_drive::WinFspMountState::default())
         .invoke_handler(tauri::generate_handler![
             log_vault_state,
             get_vault_state,
@@ -2352,6 +2355,10 @@ pub fn run() {
             proxy::proxy_socket_connect,
             proxy::proxy_socket_write,
             proxy::proxy_socket_close,
+            winfsp_drive::get_winfsp_drive_status,
+            winfsp_drive::start_winfsp_remote_mount,
+            winfsp_drive::stop_winfsp_mount,
+            winfsp_drive::respond_winfsp_request,
         ])
         .setup(|app| {
             #[cfg(not(mobile))]
@@ -2525,6 +2532,7 @@ mod tests {
         assert_eq!(sanitize_preview_cache_filename("..."), "preview.bin");
     }
 
+    #[cfg(target_os = "android")]
     #[test]
     fn android_storage_path_allows_shared_storage_and_blocks_private_paths() {
         let data_dir = Path::new("/data/user/0/com.teledrive.app/files");

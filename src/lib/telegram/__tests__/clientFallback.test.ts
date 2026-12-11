@@ -1,9 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const connectAttempts: Array<{ useWSS: boolean; hasSocket: boolean; hasProxy: boolean }> = [];
+let holdNextConnect = false;
+let hangDisconnect = false;
+let blockedConnectGate: Promise<void> | null = null;
+let connectStartedCallback: (() => void) | null = null;
 let failWss = false;
 let failDirectTcp = false;
 let discoveredRoute: any = null;
+let discoveredRouteLatencyMs = 100;
 let savedProxy: any = {
   enabled: false,
   proxyType: "mtproxy",
@@ -25,6 +30,9 @@ vi.mock("@tauri-apps/api/core", () => ({
       return savedProxy;
     }
     if (cmd === "discover_telegram_route") return discoveredRoute;
+    if (cmd === "test_proxy_connection") {
+      return { ok: true, latencyMs: discoveredRouteLatencyMs, message: "ok" };
+    }
     return undefined;
   }),
 }));
@@ -37,6 +45,7 @@ vi.mock("telegram", () => {
   class MockTelegramClient {
     connected = false;
     private params: Record<string, any>;
+    private transportUsable = true;
     session: any;
 
     constructor(session: any, _apiId: number, _apiHash: string, params: Record<string, any>) {
@@ -58,10 +67,29 @@ vi.mock("telegram", () => {
       if (!useWSS && hasSocket && !hasProxy && failDirectTcp) {
         throw new Error("Direct TCP connect failed");
       }
+      if (holdNextConnect) {
+        holdNextConnect = false;
+        connectStartedCallback?.();
+        await blockedConnectGate;
+      }
       this.connected = true;
+      this.transportUsable = true;
+    }
+
+    async invoke(_request: any) {
+      if (!this.transportUsable) throw new Error("socket hang up");
+      return "ok";
+    }
+
+    simulateDeadTransport() {
+      // GramJS can still report connected=true after the underlying socket is dead.
+      this.transportUsable = false;
     }
 
     async disconnect() {
+      if (hangDisconnect) {
+        await new Promise<void>(() => {});
+      }
       this.connected = false;
     }
   }
@@ -72,16 +100,31 @@ vi.mock("telegram", () => {
   };
 });
 
-import { initClient, isClientConnected, resetClient } from "../client";
+import { Api } from "telegram";
+import {
+  disconnectClient,
+  ensureConnected,
+  getClient,
+  initClient,
+  isClientConnected,
+  reconnectAfterTransportError,
+  resetClient,
+} from "../client";
+import { withTelegramRetry } from "../rateLimit";
 import { clearProxySettings, saveProxySettings } from "../proxy";
 
 describe("initClient silent automatic route fallback", () => {
   beforeEach(() => {
     resetClient();
     connectAttempts.length = 0;
+    holdNextConnect = false;
+    hangDisconnect = false;
+    blockedConnectGate = null;
+    connectStartedCallback = null;
     failWss = false;
     failDirectTcp = false;
     discoveredRoute = null;
+    discoveredRouteLatencyMs = 100;
     savedProxy = {
       enabled: false,
       proxyType: "mtproxy",
@@ -97,6 +140,146 @@ describe("initClient silent automatic route fallback", () => {
     await initClient(12345, "hash", "");
     expect(isClientConnected()).toBe(true);
     expect(connectAttempts).toEqual([{ useWSS: true, hasSocket: false, hasProxy: false }]);
+  });
+
+  it("surfaces a failed reconnect instead of returning a disconnected client", async () => {
+    await initClient(12345, "hash", "");
+    const client = getClient() as any;
+    client.connected = false;
+    failWss = true;
+
+    await expect(ensureConnected()).rejects.toThrow(/WebSocket connect failed/);
+    expect(isClientConnected()).toBe(false);
+  });
+
+  it("proactively moves off slow WSS only when native route is materially faster", async () => {
+    await initClient(12345, "hash", "");
+    const staleClient = getClient() as any;
+    discoveredRoute = {
+      enabled: true, proxyType: "direct", host: "", port: 443,
+      secret: "", username: "", password: "",
+    };
+
+    const switched = await (await import("../client")).maybeOptimizeActiveTransport(2_000);
+
+    expect(switched).toBe(true);
+    expect(connectAttempts).toHaveLength(2);
+    expect(connectAttempts[0].useWSS).toBe(true);
+    expect(connectAttempts[1].useWSS).toBe(false);
+    expect(getClient()).not.toBe(staleClient);
+  });
+
+  it("keeps WSS when native route is not materially faster", async () => {
+    await initClient(12345, "hash", "");
+    discoveredRoute = {
+      enabled: true, proxyType: "direct", host: "", port: 443,
+      secret: "", username: "", password: "",
+    };
+    discoveredRouteLatencyMs = 1_750;
+
+    const switched = await (await import("../client")).maybeOptimizeActiveTransport(2_000);
+
+    expect(switched).toBe(false);
+    expect(connectAttempts).toHaveLength(1);
+    expect(getClient().connected).toBe(true);
+  });
+
+  it("switches from failed direct WSS to the verified native route during recovery", async () => {
+    await initClient(12345, "hash", "");
+    const staleClient = getClient() as any;
+    staleClient.simulateDeadTransport();
+    discoveredRoute = {
+      enabled: true,
+      proxyType: "direct",
+      host: "",
+      port: 443,
+      secret: "",
+      username: "",
+      password: "",
+    };
+
+    const replacement = await reconnectAfterTransportError();
+
+    expect(replacement).not.toBe(staleClient);
+    expect(replacement.connected).toBe(true);
+    expect(connectAttempts).toHaveLength(2);
+    expect(connectAttempts[0].useWSS).toBe(true);
+    expect(connectAttempts[1].useWSS).toBe(false);
+    expect(connectAttempts[1].hasSocket).toBe(true);
+  });
+
+  it("retries failed RPCs through one replacement client when connected is true but the socket is dead", async () => {
+    await initClient(12345, "hash", "");
+    const staleClient = getClient() as any;
+    expect(staleClient.connected).toBe(true);
+    staleClient.simulateDeadTransport();
+
+    const [first, second] = await Promise.all([
+      withTelegramRetry(
+        () => getClient().invoke(new Api.help.GetConfig()),
+        "parallel upload part A",
+        2
+      ),
+      withTelegramRetry(
+        () => getClient().invoke(new Api.help.GetConfig()),
+        "parallel upload part B",
+        2
+      ),
+    ]);
+
+    expect(first).toBe("ok");
+    expect(second).toBe("ok");
+    expect(getClient()).not.toBe(staleClient);
+    expect(staleClient.connected).toBe(false);
+    // One initial connection plus exactly one shared reconstruction.
+    expect(connectAttempts).toHaveLength(2);
+    expect(isClientConnected()).toBe(true);
+  });
+
+  it("rebuilds the Telegram transport when the stale socket never finishes disconnecting", async () => {
+    await initClient(12345, "hash", "");
+    const staleClient = getClient() as any;
+    staleClient.simulateDeadTransport();
+    hangDisconnect = true;
+    vi.useFakeTimers();
+
+    try {
+      const recovery = reconnectAfterTransportError();
+      await vi.advanceTimersByTimeAsync(1_500);
+      const replacement = await recovery;
+
+      expect(replacement).not.toBe(staleClient);
+      expect(replacement.connected).toBe(true);
+      expect(connectAttempts).toHaveLength(2);
+      expect(getClient()).toBe(replacement);
+    } finally {
+      hangDisconnect = false;
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not resurrect a Telegram client when logout races with transport recovery", async () => {
+    await initClient(12345, "hash", "");
+
+    let announceConnectStarted!: () => void;
+    const connectStarted = new Promise<void>((resolve) => {
+      announceConnectStarted = resolve;
+    });
+    let releaseConnect!: () => void;
+    blockedConnectGate = new Promise<void>((resolve) => {
+      releaseConnect = resolve;
+    });
+    connectStartedCallback = announceConnectStarted;
+    holdNextConnect = true;
+
+    const recovery = reconnectAfterTransportError();
+    await connectStarted;
+    await disconnectClient();
+    releaseConnect();
+
+    await expect(recovery).rejects.toThrow(/superseded by a newer session lifecycle/);
+    expect(isClientConnected()).toBe(false);
+    expect(() => getClient()).toThrow(/not initialized/);
   });
 
   it("falls back automatically to Direct Native TCP when WSS is blocked", async () => {

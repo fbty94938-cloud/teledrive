@@ -23,7 +23,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install verified WinFsp 2.2 runtime and SDK
         shell: pwsh
@@ -48,19 +48,19 @@ jobs:
         shell: pwsh
         run: cargo check --manifest-path src-tauri/Cargo.toml --lib
 
-      - name: WinFsp path-safety unit tests
+      - name: Run all Windows Rust library tests
         shell: pwsh
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib winfsp_drive::tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
   frontend:
     name: Frontend build
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -68,14 +68,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run backup, index, and Telegram transport recovery tests
-        run: >-
-          npm test --
-          src/lib/backup/__tests__/runner.test.ts
-          src/lib/storage/__tests__/indexQueueCommit.test.ts
-          src/lib/storage/__tests__/indexQueueDurability.test.ts
-          src/stores/__tests__/fileStore.test.ts
-          src/lib/telegram/__tests__/clientFallback.test.ts
+      - name: Run full frontend test suite
+        run: npm test
 
       - name: Build frontend
         run: npm run build
@@ -85,10 +79,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -116,7 +110,7 @@ jobs:
         run: npm run tauri -- build --bundles nsis
 
       - name: Upload Windows installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: teledrive-winfsp-windows-x64
           path: src-tauri/target/release/bundle/nsis/*.exe

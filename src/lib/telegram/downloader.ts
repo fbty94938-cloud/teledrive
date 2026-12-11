@@ -1,4 +1,6 @@
-import { getClient } from "./client";
+import { ensureConnected, getClient } from "./client";
+import { withTelegramRetry } from "./rateLimit";
+import { withTelegramRequestPriority, withTelegramTransferSlot } from "./networkTuning";
 import { logger } from "@/lib/logger";
 import { canonicalChannelId } from "./peerId";
 import { getPlatform } from "../platform";
@@ -26,6 +28,7 @@ import {
 } from "../secure/e2ee";
 import {
   DEFAULT_DOWNLOAD_CONCURRENCY,
+  MAX_DOWNLOAD_CONCURRENCY,
   iteratePipelinedDownloadParts,
 } from "./pipelinedDownload";
 import { isWebRuntime, triggerBrowserBlobDownload } from "../runtime/bridge";
@@ -340,14 +343,13 @@ function toNumber(val: any): number {
 /**
  * Safely resolves a channel ID string to a peer entity for GramJS client queries.
  */
-async function resolvePeer(channelId: string): Promise<any> {
-  const client = getClient();
+async function resolvePeer(channelId: string, client = getClient()): Promise<any> {
   const id = canonicalChannelId(channelId);
   try {
-    return await client.getInputEntity(id);
+    return await withTelegramRequestPriority("interactive", () => client.getInputEntity(id));
   } catch (err) {
     logger.warn(`[downloader] getInputEntity failed for ${id}, trying getEntity:`, err);
-    return await client.getEntity(id);
+    return await withTelegramRequestPriority("interactive", () => client.getEntity(id));
   }
 }
 
@@ -356,20 +358,27 @@ export async function resolveDownloadSegments(
   messageId: number,
   options?: DownloadFileOptions
 ): Promise<{ peer: any; segments: ResolvedDownloadSegment[]; totalSize: number }> {
-  const client = getClient();
-  if (!client.connected) {
-    await client.connect();
-  }
-
-  const peer = await resolvePeer(channelId);
+  let client = await ensureConnected();
+  let peer = await resolvePeer(channelId, client);
   const segSpecs =
     options?.segments && options.segments.length > 0
       ? options.segments
       : [{ messageId, size: 0 }];
 
-  const messages = await client.getMessages(peer, {
-    ids: segSpecs.map((s) => s.messageId),
-  });
+  const messages = await withTelegramRetry(
+    async () => {
+      // A network failure can replace TelegramClient. Reacquire both the
+      // current client and its peer on every attempt; never retry metadata
+      // lookups through the stale object captured before reconnection.
+      client = await ensureConnected();
+      peer = await resolvePeer(channelId, client);
+      return withTelegramRequestPriority("interactive", () =>
+        client.getMessages(peer, { ids: segSpecs.map((s) => s.messageId) }),
+      );
+    },
+    "resolve download segment metadata",
+    5,
+  );
   const byId = new Map<number, any>();
   for (const m of Array.isArray(messages) ? messages : []) {
     if (m?.id) byId.set(Number(m.id), m);
@@ -439,6 +448,7 @@ export async function* iterateTelegramPlainChunks(params: {
         fileSize: seg.size,
         requestSize: params.requestSize ?? DOWNLOAD_CHUNK_SIZE,
         concurrency: DEFAULT_DOWNLOAD_CONCURRENCY,
+        maxConcurrency: MAX_DOWNLOAD_CONCURRENCY,
         signal: params.signal,
       });
 
@@ -900,38 +910,40 @@ export async function downloadFileToBuffer(
     return concatChunks(chunks, received);
   }
 
-  const client = getClient();
+  const client = await ensureConnected();
   try {
-    if (!client.connected) {
-      await client.connect();
-    }
     if (signal?.aborted) {
       throw new DOMException("Download aborted", "AbortError");
     }
 
     onProgress?.(15);
     const peer = await resolvePeer(channelId);
-    const messages = await client.getMessages(peer, {
-      ids: [messageId],
-    });
+    const messages = await withTelegramRequestPriority("interactive", () =>
+      client.getMessages(peer, { ids: [messageId] }),
+    );
 
     const message = messages[0];
-    if (!message || !message.media) {
+    const media = message?.media;
+    if (!media) {
       throw new Error(i18n.t("messages:download.errors.mediaNotFound"));
     }
 
     onProgress?.(25);
-    const buffer = (await client.downloadMedia(message.media, {
-      progressCallback: (downloadedBytes: any, totalBytes: any) => {
-        if (signal?.aborted) return;
-        const downloaded = toNumber(downloadedBytes);
-        const total = toNumber(totalBytes);
-        if (total > 0) {
-          const scaledPct = Math.min(99, 25 + Math.round((downloaded / total) * 74));
-          onProgress?.(scaledPct);
-        }
-      },
-    })) as any;
+    const buffer = (await withTelegramTransferSlot(
+      "download",
+      () => client.downloadMedia(media, {
+        progressCallback: (downloadedBytes: any, totalBytes: any) => {
+          if (signal?.aborted) return;
+          const downloaded = toNumber(downloadedBytes);
+          const total = toNumber(totalBytes);
+          if (total > 0) {
+            const scaledPct = Math.min(99, 25 + Math.round((downloaded / total) * 74));
+            onProgress?.(scaledPct);
+          }
+        },
+      }),
+      signal,
+    )) as any;
 
     if (signal?.aborted) {
       throw new DOMException("Download aborted", "AbortError");

@@ -29,10 +29,9 @@
  * Two layers:
  *   - The Promise-chain mutex (T3.1) serializes concurrent `runBackup`
  *     invocations so they cannot race on file uploads.
- *   - The AbortSignal exposed via `useBackupRunner` lets the user cancel
- *     cleanly between uploads. Aborting mid-upload lets the current
- *     upload finish (can't safely kill a Telegram upload mid-stream)
- *     and then bails.
+ *   - The AbortSignal exposed via `useBackupRunner` stops new upload parts
+ *     from being scheduled, drains requests already accepted by Telegram,
+ *     persists resumable checkpoints, then exits without starting another file.
  */
 
 import { invoke } from "@tauri-apps/api/core";
@@ -45,7 +44,8 @@ import { useFileStore } from "@/stores/fileStore";
 import { useLicenseStore } from "@/stores/licenseStore";
 import { useAuthStore } from "@/stores/authStore";
 import { useBackupProgressStore } from "@/stores/backupProgressStore";
-import { getClient } from "../telegram/client";
+import { ensureConnected, getClient } from "../telegram/client";
+import { withTelegramRequestPriority } from "../telegram/networkTuning";
 import { getSecret, VAULT_KEY_CHANNEL_ID, channelIdKey } from "../secure/vault";
 import { logEvent } from "../events";
 import {
@@ -65,10 +65,11 @@ import {
   type BackupRunSummary,
 } from "./manifest";
 import { sanitizeFolderSegment, walkSourceFolders, type WalkResult } from "./walker";
+import { isWslNetworkPath } from "./sourceFolders";
 import { detectOS, getDeviceName } from "../secure/deviceInfo";
 import { acquireWakeLock, releaseWakeLock } from "@/lib/runtime/wakeLock";
 import { logVaultState } from "@/lib/runtime/bridge";
-import { isHardError, parseFloodWaitSeconds } from "../telegram/rateLimit";
+import { isHardError, isTransientError, parseFloodWaitSeconds } from "../telegram/rateLimit";
 import { isIndexReady, waitForIndexReady } from "../telegram/indexReadiness";
 import { folderIdForPath, reconstructMissingFolders } from "../storage/metadataStore";
 import { isChannelQueueRateLimited } from "../storage/indexQueue";
@@ -78,27 +79,18 @@ import { isWebRuntime } from "../runtime/bridge";
 import { getPlatform, isMobilePlatform } from "@/lib/platform";
 import { hasAndroidBackupStoragePermission } from "./androidStorage";
 import type { TeleFile } from "../types";
-import { buildUploadCheckpointKey } from "../upload/uploadCheckpoints";
+import { buildUploadCheckpointKey, clearUploadCheckpoint } from "../upload/uploadCheckpoints";
+import { AdaptiveBackupPacer, BACKUP_BATCH_SIZE } from "./pacing";
 import i18n from "@/i18n";
 
 /**
- * Breather between batches. After every BACKUP_BATCH_SIZE successful
- * uploads, the runner pauses for BACKUP_BREATHER_MS to let Telegram's
- * per-second flood counter reset. Without this, a 218-file backup
- * hits FLOOD_WAIT on the ~17th file (the user has been seeing this
- * exact pattern). The values are tuned for Telegram's published rate
- * window (a few seconds wide). 3 files / 2s gives a comfortable margin
- * for SaveFilePart + SaveBigFilePart + sendFile RPC triplets.
+ * Backup retries use a longer, capped exponential backoff than individual
+ * MTProto part retries. Once uploadFileToTelegram has exhausted its short
+ * per-RPC retries, the runner keeps the same file/checkpoint queued and waits
+ * for connectivity instead of marking it failed and skipping the rest.
  */
-const BACKUP_BATCH_SIZE = 3;
-/**
- * A FLOOD_WAIT that outlasts the uploader's own retries pauses the whole run
- * until Telegram's deadline, then retries the same file. Moving on would only
- * hit the same limit on every remaining file. After this many pauses in a row
- * without a successful upload, the run stops.
- */
-const MAX_FLOOD_PAUSES = 3;
-const BACKUP_BREATHER_MS = 2_000;
+const BACKUP_RETRY_BASE_MS = 1_000;
+const BACKUP_RETRY_MAX_MS = 300_000;
 
 /**
  * Hard cap on the channel-side folderPath string. Telegram documents
@@ -125,20 +117,107 @@ async function hashLocalFile(absPath: string): Promise<string> {
   return invoke<string>("hash_file", { path: absPath });
 }
 
+/** Stable 64-bit marker for reconciling an ambiguous Telegram send acknowledgement. */
+function buildBackupUploadId(params: {
+  channelId: string;
+  folderPath: string;
+  fileName: string;
+  absPath: string;
+  size: number;
+  mtimeMs: number;
+}): string {
+  const source = [
+    params.channelId,
+    params.folderPath,
+    params.fileName,
+    backupPathKey(params.absPath),
+    params.size,
+    Math.trunc(params.mtimeMs),
+  ].join("\u0000");
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let i = 0; i < source.length; i++) {
+    const code = source.charCodeAt(i);
+    first = Math.imul(first ^ code, 0x01000193);
+    second = Math.imul(second ^ (code + i), 0x85ebca6b);
+  }
+  return `tdb${(first >>> 0).toString(36)}${(second >>> 0).toString(36)}`;
+}
+
 /**
  * Sleep that can be cancelled by an AbortSignal. Used by the
  * per-batch breather so a user-initiated cancel doesn't wait up
- * to BACKUP_BREATHER_MS for the breather to finish.
+ * to adaptive breather for the breather to finish.
  */
-function interruptibleSleep(ms: number, signal?: AbortSignal): Promise<void> {
+function interruptibleSleep(
+  ms: number,
+  signal?: AbortSignal,
+  wakeOnOnline = false,
+): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve();
-    const t = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => {
-      clearTimeout(t);
+    let timer: ReturnType<typeof setTimeout>;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      if (wakeOnOnline && typeof window !== "undefined") {
+        window.removeEventListener("online", finish);
+      }
       resolve();
-    }, { once: true });
+    };
+    timer = setTimeout(finish, ms);
+    signal?.addEventListener("abort", finish, { once: true });
+    if (wakeOnOnline && typeof window !== "undefined") {
+      window.addEventListener("online", finish, { once: true });
+    }
   });
+}
+
+function backupRetryDelay(attempt: number): number {
+  const exponent = Math.min(20, Math.max(0, attempt - 1));
+  const base = Math.min(BACKUP_RETRY_MAX_MS, BACKUP_RETRY_BASE_MS * 2 ** exponent);
+  const jitter = Math.floor(Math.random() * Math.min(15_000, Math.max(250, base * 0.2)));
+  return base + jitter;
+}
+
+/**
+ * The backup should survive the network being offline before it starts.
+ * Keep waiting with capped backoff; an "online" event wakes the wait early.
+ * Hard authentication/channel failures still stop immediately.
+ */
+async function waitForBackupConnection(signal?: AbortSignal): Promise<boolean> {
+  let attempt = 0;
+  while (!signal?.aborted) {
+    try {
+      const client = await ensureConnected();
+      if (client.connected) {
+        useBackupProgressStore.getState().setWaitingUntil(null);
+        return true;
+      }
+      throw new Error("Telegram connection is not yet available");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const retryable =
+        isTransientError(err) ||
+        /telegram connection is not yet available/i.test(message);
+      if (isHardError(err) || !retryable) throw err;
+
+      attempt += 1;
+      const floodSeconds = parseFloodWaitSeconds(err);
+      const waitMs =
+        floodSeconds !== null
+          ? (floodSeconds + 2) * 1000
+          : backupRetryDelay(attempt);
+      const until = Date.now() + waitMs;
+      useBackupProgressStore.getState().setWaitingUntil(until);
+      await interruptibleSleep(waitMs, signal, true);
+      useBackupProgressStore.getState().setWaitingUntil(null);
+    }
+  }
+  return false;
 }
 
 
@@ -332,19 +411,15 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   }
 
   try {
-    const client = getClient();
-    if (!client.connected) {
-      let timeout: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          client.connect(),
-          new Promise<never>((_, reject) => {
-            timeout = setTimeout(() => reject(new Error("Telegram connection timed out")), 15_000);
-          }),
-        ]);
-      } finally {
-        clearTimeout(timeout);
-      }
+    const connected = await waitForBackupConnection(opts.signal);
+    if (!connected) {
+      return {
+        ...baseResult,
+        status: "cancelled",
+        error: i18n.t("messages:backup.errors.cancelled"),
+        durationMs: Date.now() - startedAt,
+        finishedAt: Date.now(),
+      };
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -395,7 +470,11 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
 
   const verifyMessageIds = async (ids: number[]): Promise<Set<number>> => {
     const client = getClient();
-    const messages = await client.getMessages(channelId, { ids });
+    const messages = await withTelegramRequestPriority(
+      "background",
+      () => client.getMessages(channelId, { ids }),
+      opts.signal,
+    );
     const live = new Set<number>();
     for (const message of messages ?? []) {
       const id = Number((message as { id?: unknown })?.id);
@@ -428,6 +507,33 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   const deviceRoot = resolveDeviceRoot(manifest);
   if (manifest.deviceRoot !== deviceRoot) manifest = { ...manifest, deviceRoot };
 
+  // Record an active-run marker before the first upload. If the app, process,
+  // or PC stops unexpectedly, startup catch-up can resume from the durable
+  // manifest and the per-file upload checkpoints instead of waiting a full
+  // schedule interval.
+  const activeRunId =
+    `backup-${startedAt.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  manifest = {
+    ...manifest,
+    activeRunId,
+    lastAttemptAt: startedAt,
+  };
+  try {
+    manifest.generation = await saveManifest(channelId, manifest);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.error("[backup.runner] could not persist active-run marker; refusing to upload:", err);
+    return {
+      ...baseResult,
+      totalFound: walk.files.length,
+      missingFolders,
+      error: `Backup paused because its restart marker could not be saved: ${message}`,
+      status: "failed",
+      durationMs: Date.now() - startedAt,
+      finishedAt: Date.now(),
+    };
+  }
+
   const hashSizeCap = opts.hashSizeCapBytes ?? DEFAULT_HASH_SIZE_CAP_BYTES;
   const diff = diffAgainstManifest(manifest, walk.files, opts.changedPaths);
   const moveCandidates = new Map<string, typeof diff.missing>();
@@ -453,7 +559,10 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   let firstError: string | null =
     !walkHealthy && walk.files.length === 0 ? describeWalkFailure(walk) : null;
   let indexPaused = false;
-  let floodPauses = 0;
+  // Per-source-file attempts survive the loop's i-- retry so a transient
+  // upload failure resumes the same Telegram upload checkpoint.
+  const uploadRetryAttempts = new Map<string, number>();
+  const backupPacer = new AdaptiveBackupPacer();
 
   const indexReady = await waitForIndexReady(8000);
   if (!indexReady) {
@@ -696,6 +805,21 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         total: totalToUpload,
         currentFile: target.fileName,
       });
+      const checkpointKey = buildUploadCheckpointKey({
+        channelId,
+        folderPath: target.folderPath,
+        name: target.fileName,
+        size: file.size,
+        sourceKey: `backup:${file.absPath}:${file.mtimeMs}`,
+      });
+      const backupUploadId = buildBackupUploadId({
+        channelId,
+        folderPath: target.folderPath,
+        fileName: target.fileName,
+        absPath: file.absPath,
+        size: file.size,
+        mtimeMs: file.mtimeMs,
+      });
       const upload = await uploadFileToTelegram(
         channelId,
         target.fileName,
@@ -704,6 +828,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         target.folderPath,
         (sent, total) => useBackupProgressStore.getState().setTransfer(sent, total),
         (e) => {
+          backupPacer.noteFloodWait(e.floodSeconds);
           useBackupProgressStore.getState().setRetry({
             attempt: e.attempt,
             maxAttempts: e.maxAttempts,
@@ -713,13 +838,12 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         },
         hashUpload,
         undefined,
-        { checkpointKey: buildUploadCheckpointKey({
-          channelId,
-          folderPath: target.folderPath,
-          name: target.fileName,
-          size: file.size,
-          sourceKey: `backup:${file.absPath}:${file.mtimeMs}`,
-        }) },
+        {
+          checkpointKey,
+          backupUploadId,
+          retainCheckpoint: true,
+          signal: opts.signal,
+        },
       );
       const wrapped = isHashedUploadResult(upload) ? upload : null;
       const message = wrapped ? wrapped.message : upload;
@@ -755,6 +879,9 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         lastAttemptAt: Date.now(),
         entries: { ...manifest.entries, [file.absPath]: entry },
       };
+      // This is the commit boundary: until the durable manifest journal has
+      // the message id, retain the checkpoint so a restart can reconcile it.
+      clearUploadCheckpoint(checkpointKey);
 
       const newTeleFile: TeleFile = {
         id: `backup_${messageId}`,
@@ -789,7 +916,8 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       queueBackupIndexSave(channelId, healedFiles);
 
       filesUploaded++;
-      floodPauses = 0;
+      backupPacer.noteSuccessfulFile();
+      uploadRetryAttempts.delete(file.absPath);
       opts.onProgress?.({
         uploaded: i + 1,
         total: totalToUpload,
@@ -799,18 +927,28 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       const queueRateLimited = Boolean(isChannelQueueRateLimited?.(channelId));
       if (queueRateLimited && i < totalToUpload - 1) {
         // Telegram rate limit active on the index queue; give it a breather to cool down
-        await interruptibleSleep(Math.min(BACKUP_BREATHER_MS * 2, 5_000), opts.signal);
+        await interruptibleSleep(Math.min(backupPacer.delayAfterBatch() * 2, 5_000), opts.signal);
       } else if (
         filesUploaded > 0 &&
         filesUploaded % BACKUP_BATCH_SIZE === 0 &&
         i < totalToUpload - 1
       ) {
-        await interruptibleSleep(BACKUP_BREATHER_MS, opts.signal);
+        await interruptibleSleep(backupPacer.delayAfterBatch(), opts.signal);
       }
     } catch (err) {
+      if (opts.signal?.aborted) break;
       const floodSeconds = parseFloodWaitSeconds(err);
-      if (floodSeconds !== null && !opts.signal?.aborted && floodPauses < MAX_FLOOD_PAUSES) {
-        floodPauses++;
+      if (isHardError(err)) {
+        filesFailed++;
+        filesFailed += totalToUpload - i - 1;
+        firstError ??= i18n.t("messages:backup.errors.sessionExpired");
+        logger.error(`[backup.runner] hard upload failure for ${target.fileName}:`, err);
+        break;
+      }
+
+      if (floodSeconds !== null) {
+        // Telegram's server deadline is authoritative. Never count a
+        // FLOOD_WAIT as a failed file or stop after an arbitrary number of waits.
         const until = Date.now() + (floodSeconds + 2) * 1000;
         logger.warn(
           `[backup.runner] Telegram asked to wait ${floodSeconds}s; pausing the backup until ${new Date(until).toISOString()}`,
@@ -819,10 +957,39 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         await interruptibleSleep(until - Date.now(), opts.signal);
         useBackupProgressStore.getState().setWaitingUntil(null);
         if (!opts.signal?.aborted) {
-          i--; // retry the same file
+          i--; // retry this exact file with its existing upload checkpoint
           continue;
         }
+        break;
       }
+
+      if (isTransientError(err)) {
+        const attempt = (uploadRetryAttempts.get(file.absPath) ?? 0) + 1;
+        uploadRetryAttempts.set(file.absPath, attempt);
+        const waitMs = backupRetryDelay(attempt);
+        const until = Date.now() + waitMs;
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.warn(
+          `[backup.runner] transient upload failure for ${target.fileName}; retry ${attempt} in ${Math.ceil(waitMs / 1000)}s:`,
+          msg,
+        );
+        useBackupProgressStore.getState().setWaitingUntil(until);
+        opts.onProgress?.({
+          uploaded: i,
+          total: totalToUpload,
+          currentFile: target.fileName,
+        });
+        // A browser online event wakes the wait early; otherwise the bounded
+        // exponential timer retries automatically. Abort remains responsive.
+        await interruptibleSleep(waitMs, opts.signal, true);
+        useBackupProgressStore.getState().setWaitingUntil(null);
+        if (!opts.signal?.aborted) {
+          i--; // same source file, same buildUploadCheckpointKey
+          continue;
+        }
+        break;
+      }
+
       filesFailed++;
       const msg = err instanceof Error ? err.message : String(err);
       firstError ??= msg;
@@ -835,18 +1002,6 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         total: totalToUpload,
         currentFile: target.fileName,
       });
-      if (isHardError(err)) {
-        filesFailed += totalToUpload - i - 1;
-        firstError ??= i18n.t("messages:backup.errors.sessionExpired");
-        break;
-      }
-      if (floodSeconds !== null && !opts.signal?.aborted) {
-        filesFailed += totalToUpload - i - 1;
-        firstError = i18n.t("messages:backup.errors.rateLimited", {
-          minutes: Math.max(1, Math.ceil(floodSeconds / 60)),
-        });
-        break;
-      }
     }
   }
 
@@ -881,6 +1036,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       : manifest.lastSuccessAt;
   manifest = {
     ...manifest,
+    activeRunId: null,
     lastAttemptAt: finishedAt,
     lastSuccessAt,
     lastResult: {
@@ -907,6 +1063,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
     flush.ok &&
     !cancelled &&
     !indexPaused &&
+    !folders.paths.some(isWslNetworkPath) &&
     useLicenseStore.getState().autoDeleteAfterBackup &&
     !isWebRuntime() &&
     !isMobilePlatform()

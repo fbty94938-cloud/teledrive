@@ -1,4 +1,5 @@
 import { logger } from "@/lib/logger";
+import { reconnectAfterTransportError } from "./client";
 /**
  * Telegram rate-limit (FLOOD_WAIT_X) and transient-error helpers.
  *
@@ -118,6 +119,8 @@ const HARD_PATTERNS: RegExp[] = [
 ];
 
 export function isHardError(err: any): boolean {
+  // Cancellation is a terminal control-flow signal, never a retryable network fault.
+  if (err?.name === "AbortError" || err?.code === "ABORT_ERR") return true;
   const msg: string =
     typeof err === "string"
       ? err
@@ -160,6 +163,26 @@ export type TelegramRetryEvent = {
   error: any;
 };
 
+function createAbortError(): DOMException {
+  return new DOMException("Telegram request aborted", "AbortError");
+}
+
+function waitForRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(createAbortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /**
  * Run `fn` with Telegram-aware retry semantics.
  *
@@ -169,25 +192,32 @@ export type TelegramRetryEvent = {
  * @param fn           The async operation to run.
  * @param label        Used in thrown error messages so we know which call failed.
  * @param maxAttempts  Cap on total attempts. Defaults to 5.
- * @param onRetry      Optional callback fired once per transient error
- *                     that will be retried. The BackupProgressOverlay
- *                     uses this to show "Retrying 3/5 (FLOOD_WAIT 30s)"
- *                     instead of a frozen progress bar.
+ * @param onRetry      Optional callback fired once per transient error.
+ * @param signal       Optional cancellation signal for the active retry cycle.
  */
 export async function withTelegramRetry<T>(
   fn: () => Promise<T>,
   label: string,
   maxAttempts: number = 5,
-  onRetry?: (event: TelegramRetryEvent) => void
+  onRetry?: (event: TelegramRetryEvent) => void,
+  signal?: AbortSignal,
 ): Promise<T> {
   let lastErr: any = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted) throw createAbortError();
     try {
       return await fn();
     } catch (err: any) {
+      if (signal?.aborted) throw createAbortError();
       lastErr = err;
       if (isHardError(err)) {
         // Bubble up hard errors immediately; no point retrying.
+        throw err;
+      }
+      if (!isTransientError(err)) {
+        // Unknown/programmer/protocol errors are not evidence of a broken
+        // transport. Retrying them only delays the caller and can repeat
+        // non-idempotent work without improving the chance of success.
         throw err;
       }
       if (attempt >= maxAttempts) {
@@ -208,15 +238,15 @@ export async function withTelegramRetry<T>(
         floodSeconds: parseFloodWaitSeconds(err),
         error: err,
       });
+      if (signal?.aborted) throw createAbortError();
       if (/disconnect|socket|network|fetch|timeout|reset/i.test(err?.message || String(err))) {
         try {
-          const { ensureConnected } = await import("./client");
-          await ensureConnected();
+          await reconnectAfterTransportError();
         } catch {
-          // ignore reconnection error during retry
+          logger.warn("[TelegramRetry] Forced transport rebuild failed; the next retry will try again.");
         }
       }
-      await new Promise((r) => setTimeout(r, delay));
+      await waitForRetry(delay, signal);
     }
   }
   // Unreachable but keeps the TS compiler happy.

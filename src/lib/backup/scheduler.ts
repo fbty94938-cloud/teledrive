@@ -146,6 +146,7 @@ export interface BackupLastRun {
   lastSuccessAt: number | null;
   lastAttemptAt: number | null;
   lastResult: BackupRunSummary | null;
+  activeRunId: string | null;
 }
 
 /** Read the persisted last-run state for the active account, if signed in. */
@@ -169,7 +170,7 @@ export async function checkDueBackup(): Promise<boolean> {
   const interval =
     effectiveInterval(useLicenseStore.getState().license?.scheduledBackupIntervalMinutes ?? null);
   const folders = useLicenseStore.getState().backupFolders;
-  if (!interval || interval <= 0 || !folders.paths?.length) return false;
+  if (!folders.paths?.length) return false;
   if (!isIndexReady()) return false;
 
   const channelId = await resolveChannelId();

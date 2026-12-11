@@ -305,6 +305,27 @@ describe("atomic index writer", () => {
     expect(fake.calls.find((c) => c.op === "delete")!.ids).toEqual(ids.slice(1));
   });
 
+  it("appending files across a chunk-count boundary reuses unchanged prior chunks", async () => {
+    const files = makeFiles(500);
+    const { chunks, ids } = seed(files);
+    const appended = makeFiles(100);
+    const bigger = [...files, ...appended];
+    expect(packChunks(bigger, chunks).chunks.length).toBeGreaterThan(chunks.length);
+    fake.calls = [];
+
+    await enqueueSave(CHANNEL, bigger);
+
+    const sends = fake.calls.filter((c) => c.op === "send");
+    expect(sends.length).toBeLessThan(chunks.length / 2);
+    const zero = parseIndexMessage({
+      id: ids[0],
+      text: fake.messages.get(ids[0])!,
+    })!;
+    expect(zero.chunkMsgIds).toHaveLength(zero.totalChunks - 1);
+    expect(zero.chunkMsgIds!.slice(0, -2)).toEqual(ids.slice(1, -1));
+    expect(fake.calls.find((c) => c.op === "edit")?.id).toBe(ids[0]);
+  });
+
   it("structural with several changed chunks reuses the unchanged chunk", async () => {
     const files = makeFiles(500);
     const { chunks, ids } = seed(files);

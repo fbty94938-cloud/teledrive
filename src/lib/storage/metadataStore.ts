@@ -1,6 +1,6 @@
 import { Api } from "telegram";
 import { logger } from "@/lib/logger";
-import { getClient } from "../telegram/client";
+import { ensureConnected, getClient } from "../telegram/client";
 import { canonicalChannelId } from "../telegram/peerId";
 import { TeleFile } from "../types";
 import { useFileStore } from "../../stores/fileStore";
@@ -11,8 +11,10 @@ import { normalizeFolderFullPath, normalizeFolderPath } from "../utils";
 import { folderIdForPath } from "./folderIdentity";
 export { folderIdForPath } from "./folderIdentity";
 import { withTelegramRetry } from "../telegram/rateLimit";
+import { withTelegramRequestPriority } from "../telegram/networkTuning";
 import {
   epochTimestamp,
+  isManifestChunkCompatible,
   isValidManifest,
   parseIndexMessage,
   type ParsedIndexChunk,
@@ -296,20 +298,34 @@ export async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, lab
   }
 }
 
-export async function resolveChannelInputPeer(channelId: string) {
-  const client = getClient();
+export async function resolveChannelInputPeer(
+  channelId: string,
+  client = getClient(),
+  priority: "interactive" | "background" = "interactive",
+) {
   const id = canonicalChannelId(channelId);
-  try {
-    // Session cache is normally instant. Bound it anyway: a half-open
-    // connection must never leave recovery or bootstrap on a spinner forever.
-    return await withTimeout(
-      client.getInputEntity(id),
+  const scheduledWithTimeout = <T>(operation: () => Promise<T>, label: string) => {
+    const controller = new AbortController();
+    // Abort requests that are still waiting in the scheduler after the lookup
+    // deadline. Once granted, the scheduler slot remains held until the RPC settles.
+    const abortTimer = setTimeout(() => controller.abort(), 5000);
+    return withTimeout(
+      withTelegramRequestPriority(priority, operation, controller.signal),
       5000,
-      "client.getInputEntity"
+      label,
+    ).finally(() => clearTimeout(abortTimer));
+  };
+  try {
+    return await scheduledWithTimeout(
+      () => client.getInputEntity(id),
+      "client.getInputEntity",
     );
   } catch (err) {
     logger.warn("[metadataStore] getInputEntity failed, falling back to getEntity with timeout:", err);
-    return withTimeout(client.getEntity(id), 5000, "client.getEntity");
+    return scheduledWithTimeout(
+      () => client.getEntity(id),
+      "client.getEntity",
+    );
   }
 }
 
@@ -684,10 +700,50 @@ const MAX_MANIFEST_ATTEMPTS = 3;
  */
 export async function discoverIndex(channelId: string): Promise<DiscoveryResult> {
   logger.log("INDEX_DISCOVERY_START");
-  const client = getClient();
-  let peer: any;
+
+  // A reconnect replaces TelegramClient. Cache the resolved peer only for
+  // the client instance that produced it, and reacquire both inside each
+  // retry so a long index scan never stays pinned to a dead socket.
+  let peerClient: any = null;
+  let peer: any = null;
+  let peerResolution: Promise<void> | null = null;
+
+  const getCurrentClientAndPeer = async (): Promise<{ client: any; peer: any }> => {
+    const currentClient = await ensureConnected();
+    if (currentClient !== peerClient || !peer) {
+      if (!peerResolution) {
+        peerResolution = (async () => {
+          const resolvedPeer = await resolveChannelInputPeer(channelId, currentClient);
+          peerClient = currentClient;
+          peer = resolvedPeer;
+        })().finally(() => {
+          peerResolution = null;
+        });
+      }
+      await peerResolution;
+      if (currentClient !== peerClient) return getCurrentClientAndPeer();
+    }
+    return { client: currentClient, peer };
+  };
+
+  const fetchMessages = async (
+    params: any,
+    label: string,
+    timeoutMs: number,
+  ): Promise<any[]> =>
+    withTelegramRetry(async () => {
+      const current = await getCurrentClientAndPeer();
+      return withTelegramRequestPriority("interactive", () =>
+        withTimeout(
+          current.client.getMessages(current.peer, params),
+          timeoutMs,
+          label,
+        ),
+      );
+    }, label, 3);
+
   try {
-    peer = await resolveChannelInputPeer(channelId);
+    await getCurrentClientAndPeer();
   } catch (err) {
     logger.warn("[metadataStore] discoverIndex: resolve failed:", err);
     return { status: "incomplete", reason: "network" };
@@ -717,18 +773,15 @@ export async function discoverIndex(channelId: string): Promise<DiscoveryResult>
   };
 
   const [pinnedRes, recentRes] = await Promise.allSettled([
-    withTimeout(
-      client.getMessages(peer, {
-        filter: new Api.InputMessagesFilterPinned(),
-        limit: 100,
-      }),
+    fetchMessages(
+      { filter: new Api.InputMessagesFilterPinned(), limit: 100 },
+      "client.getMessages(pinned)",
       INITIAL_FETCH_TIMEOUT_MS,
-      "client.getMessages(pinned)"
     ),
-    withTimeout(
-      client.getMessages(peer, { limit: 100 }),
+    fetchMessages(
+      { limit: 100 },
+      "client.getMessages(recent)",
       INITIAL_FETCH_TIMEOUT_MS,
-      "client.getMessages(recent)"
     ),
   ]);
 
@@ -768,10 +821,10 @@ export async function discoverIndex(channelId: string): Promise<DiscoveryResult>
       await Promise.allSettled(
         windowBatches.map(async (batch) => {
           try {
-            const result = await withTimeout(
-              client.getMessages(peer, { ids: batch }),
+            const result = await fetchMessages(
+              { ids: batch },
+              "client.getMessages(ids)",
               MANIFEST_FETCH_TIMEOUT_MS,
-              "client.getMessages(ids)"
             );
             if (Array.isArray(result)) addMessages(result);
           } catch (err) {
@@ -794,8 +847,7 @@ export async function discoverIndex(channelId: string): Promise<DiscoveryResult>
     for (let i = 0; i < candidate.ids.length; i++) {
       const chunk = byId.get(candidate.ids[i]);
       if (!chunk) return null;
-      if (chunk.chunkIndex !== i + 1) return null;
-      if (chunk.totalChunks !== total) return null;
+      if (!isManifestChunkCompatible(chunk, i + 1)) return null;
       ordered.push(chunk);
     }
     return ordered;
@@ -855,14 +907,14 @@ export async function discoverIndex(channelId: string): Promise<DiscoveryResult>
   for (let page = 0; page < SEARCH_MAX_PAGES && Date.now() < searchDeadline; page++) {
     let pageMessages: any[] = [];
     try {
-      pageMessages = await withTimeout(
-        client.getMessages(peer, {
+      pageMessages = await fetchMessages(
+        {
           search: "teledrive_index",
           limit: 100,
           ...(searchOffset > 0 ? { offsetId: searchOffset } : {}),
-        }),
+        },
+        "client.getMessages(search)",
         INITIAL_FETCH_TIMEOUT_MS,
-        "client.getMessages(search)"
       );
     } catch (err: any) {
       if (String(err?.message ?? err).includes("Timeout")) timedOut = true;
@@ -903,13 +955,13 @@ export async function discoverIndex(channelId: string): Promise<DiscoveryResult>
   while (scanned < HISTORY_MAX_MESSAGES && Date.now() < historyDeadline) {
     let pageMessages: any[] = [];
     try {
-      pageMessages = await withTimeout(
-        client.getMessages(peer, {
+      pageMessages = await fetchMessages(
+        {
           limit: 100,
           ...(historyOffset > 0 ? { offsetId: historyOffset } : {}),
-        }),
+        },
+        "client.getMessages(history)",
         INITIAL_FETCH_TIMEOUT_MS,
-        "client.getMessages(history)"
       );
     } catch (err: any) {
       if (String(err?.message ?? err).includes("Timeout")) timedOut = true;
@@ -1121,7 +1173,7 @@ export async function hasIndexRevisionChanged(
   const client = getClient();
   let peer: any;
   try {
-    peer = await resolveChannelInputPeer(channelId);
+    peer = await resolveChannelInputPeer(channelId, client, "background");
   } catch (err) {
     logger.warn("[metadataStore] index revision: resolve failed:", err);
     return false;
@@ -1129,10 +1181,12 @@ export async function hasIndexRevisionChanged(
 
   let messages: any[] = [];
   try {
-    messages = await withTimeout(
-      client.getMessages(peer, { ids: known.ids }),
-      5000,
-      "client.getMessages(index revision)",
+    messages = await withTelegramRequestPriority("background", () =>
+      withTimeout(
+        client.getMessages(peer, { ids: known.ids }),
+        5000,
+        "client.getMessages(index revision)",
+      ),
     );
   } catch (err) {
     logger.warn("[metadataStore] index revision: getMessages failed:", err);
@@ -1203,7 +1257,7 @@ export async function loadIndexIncremental(
   const client = getClient();
   let peer: any;
   try {
-    peer = await resolveChannelInputPeer(channelId);
+    peer = await resolveChannelInputPeer(channelId, client, "background");
   } catch (err) {
     logger.warn("[metadataStore] loadIndexIncremental: resolve failed:", err);
     return { files: [], highestMsgId: sinceMsgId };
@@ -1211,13 +1265,15 @@ export async function loadIndexIncremental(
 
   let msgs: any[] = [];
   try {
-    msgs = await withTimeout(
-      client.getMessages(peer, {
-        minId: sinceMsgId,
-        limit: 200,
-      }),
-      5000,
-      "client.getMessages(minId)"
+    msgs = await withTelegramRequestPriority("background", () =>
+      withTimeout(
+        client.getMessages(peer, {
+          minId: sinceMsgId,
+          limit: 200,
+        }),
+        5000,
+        "client.getMessages(minId)"
+      ),
     );
   } catch (err) {
     logger.warn("[metadataStore] loadIndexIncremental: getMessages failed:", err);
@@ -1337,19 +1393,22 @@ export async function removeFile(channelId: string, fileId: string): Promise<Tel
  */
 export async function deleteTelegramMessage(
   channelId: string,
-  messageId: number
+  messageId: number,
+  priority: "interactive" | "background" = "interactive",
 ): Promise<void> {
   if (!messageId || messageId === 0) return;
   const client = getClient();
-  const peer = await resolveChannelInputPeer(channelId);
+  const peer = await resolveChannelInputPeer(channelId, client, priority);
   await withTelegramRetry(
     () =>
-      withTimeout(
-        client.deleteMessages(peer, [messageId], { revoke: true }),
-        10_000,
-        "deleteMessages"
+      withTelegramRequestPriority(priority, () =>
+        withTimeout(
+          client.deleteMessages(peer, [messageId], { revoke: true }),
+          10_000,
+          "deleteMessages"
+        ),
       ),
-    "deleteMessages",
+    "deleteTelegramMessage",
     3
   );
 }

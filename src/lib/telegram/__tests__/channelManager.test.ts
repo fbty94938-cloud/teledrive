@@ -20,6 +20,7 @@ vi.mock("../../secure/vault", () => ({
 }));
 
 import { getSecret, saveSecret } from "../../secure/vault";
+import { telegramNetworkTuner } from "../networkTuning";
 import {
   ensureStorageChannel,
   matchesStorageChannelTitle,
@@ -51,6 +52,33 @@ describe("ensureStorageChannel", () => {
     await expect(ensureStorageChannel("+15550001")).resolves.toBe("-1001");
     expect(clientMock.getDialogs).not.toHaveBeenCalled();
     expect(clientMock.invoke).not.toHaveBeenCalled();
+  });
+
+  it("keeps storage-channel discovery in the background request class", async () => {
+    let releaseMainFolder!: (dialogs: any[]) => void;
+    let announceStart!: () => void;
+    const started = new Promise<void>((resolve) => {
+      announceStart = resolve;
+    });
+    clientMock.getDialogs.mockImplementation(({ folder }: any) => {
+      if (folder === 0) {
+        announceStart();
+        return new Promise((resolve) => {
+          releaseMainFolder = resolve;
+        });
+      }
+      return Promise.resolve([channelDialog(-1002)]);
+    });
+
+    const pending = ensureStorageChannel("+15550001");
+    await started;
+
+    expect(telegramNetworkTuner.diagnostics().activeBackgroundRequests).toBe(1);
+    expect(telegramNetworkTuner.diagnostics().activeBulkRequests).toBe(1);
+
+    releaseMainFolder([]);
+    await expect(pending).resolves.toBe("-1002");
+    expect(telegramNetworkTuner.diagnostics().activeBackgroundRequests).toBe(0);
   });
 
   it("finds a channel that lives in the archive", async () => {

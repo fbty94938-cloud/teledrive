@@ -107,6 +107,25 @@ export function decodeChunkIds(encoded: string): number[] {
   return ids;
 }
 
+/**
+ * A chunk referenced by the current chunk-0 manifest may have been written
+ * under an earlier totalChunks value. The manifest's ordered message-ID list
+ * is authoritative; a referenced payload only needs to retain its own valid
+ * index position. This lets append-only catalog growth reuse old chunks.
+ */
+export function isManifestChunkCompatible(
+  chunk: Pick<ParsedIndexChunk, "chunkIndex" | "totalChunks">,
+  expectedIndex: number
+): boolean {
+  return (
+    Number.isInteger(expectedIndex) &&
+    expectedIndex >= 0 &&
+    chunk.chunkIndex === expectedIndex &&
+    Number.isInteger(chunk.totalChunks) &&
+    chunk.totalChunks > expectedIndex
+  );
+}
+
 export function isValidManifest(chunk: ParsedIndexChunk): boolean {
   if (chunk.chunkIndex !== 0) return false;
   if (!Array.isArray(chunk.chunkMsgIds)) return false;

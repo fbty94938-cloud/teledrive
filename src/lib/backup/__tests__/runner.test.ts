@@ -6,12 +6,19 @@ import {
   type MemoryBackend,
 } from "./helpers";
 import { runBackup } from "../runner";
+import { isWslNetworkPath } from "../sourceFolders";
 import { walkSourceFolders } from "../walker";
 import { uploadFileToTelegram } from "../../telegram/uploader";
 import { enqueueSave } from "../../storage/indexQueue";
 import { isIndexReady, waitForIndexReady } from "../../telegram/indexReadiness";
 import { deleteMessages } from "../telegramOps";
-import { emptyManifest, KEEP_VERSIONS, saveManifest, type ManifestEntryV2 } from "../manifest";
+import {
+  emptyManifest,
+  KEEP_VERSIONS,
+  loadManifest,
+  saveManifest,
+  type ManifestEntryV2,
+} from "../manifest";
 import { useFileStore } from "@/stores/fileStore";
 import { useLicenseStore } from "@/stores/licenseStore";
 import { useAuthStore } from "@/stores/authStore";
@@ -21,6 +28,8 @@ const h = vi.hoisted(() => ({
   /** Message ids Telegram reports as existing; null = none. */
   liveIds: null as Set<number> | null,
   platform: "desktop" as "desktop" | "android" | "ios",
+  connectionStates: [] as boolean[],
+  connectionCalls: 0,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -36,6 +45,10 @@ vi.mock("../../telegram/uploader", () => ({
     "hash" in value,
 }));
 vi.mock("../../telegram/client", () => ({
+  ensureConnected: vi.fn(async () => {
+    h.connectionCalls += 1;
+    return { connected: h.connectionStates.shift() ?? true };
+  }),
   getClient: () => ({
     connected: true,
     connect: vi.fn(async () => {}),
@@ -123,6 +136,8 @@ beforeEach(() => {
   resetBackupTestState();
   h.liveIds = null;
   h.platform = "desktop";
+  h.connectionStates = [];
+  h.connectionCalls = 0;
   vi.unstubAllGlobals();
   h.backend = createMemoryBackend();
   walkMock.mockReset();
@@ -155,7 +170,33 @@ beforeEach(() => {
   uploadId = 0;
 });
 
+describe("WSL source path safety", () => {
+  it("recognizes standard, legacy, and extended UNC paths without matching local paths", () => {
+    expect(isWslNetworkPath("\\\\wsl.localhost\\Ubuntu\\home\\user")).toBe(true);
+    expect(isWslNetworkPath("\\\\wsl$\\Ubuntu\\home\\user\\Documents")).toBe(true);
+    expect(isWslNetworkPath("\\\\?\\UNC\\wsl.localhost\\Ubuntu\\home\\user")).toBe(true);
+    expect(isWslNetworkPath("C:\\Users\\user\\Documents")).toBe(false);
+    expect(isWslNetworkPath("/mnt/c/Users/user/Documents")).toBe(false);
+  });
+});
+
 describe("backup runner", () => {
+  it("persists an active-run marker before upload and clears it on completion", async () => {
+    walkMock.mockResolvedValue(walk([{ relPath: "restart-safe.txt" }]));
+    let markerDuringUpload: string | null = null;
+    uploadMock.mockImplementation(async () => {
+      markerDuringUpload = (await loadManifest(CHANNEL)).activeRunId ?? null;
+      return { id: 9901 } as any;
+    });
+
+    const result = await runBackup({ triggeredBy: "manual" });
+    const finalManifest = await loadManifest(CHANNEL);
+
+    expect(result.status).toBe("success");
+    expect(markerDuringUpload).toMatch(/^backup-/);
+    expect(finalManifest.activeRunId).toBeNull();
+  });
+
   it("keeps going when one file's folder path is too long", async () => {
     walkMock.mockResolvedValue(
       walk([
@@ -341,21 +382,103 @@ describe("backup runner", () => {
     expect(uploadMock.mock.calls[0][4]).toBe("/TeleDrive Backups/Old Name (macos)/root");
   });
 
-  it("pauses on a long FLOOD_WAIT and retries the same file", async () => {
-    walkMock.mockResolvedValue(walk([{ relPath: "a.txt" }, { relPath: "b.txt" }]));
-    let calls = 0;
-    uploadMock.mockImplementation(async () => {
-      calls++;
-      if (calls === 1) throw new Error("[upload] Failed after 5 attempts: A wait of 1 seconds is required");
-      return { id: 100 + calls } as any;
+  it("waits for Telegram to reconnect before beginning the backup", async () => {
+    vi.useFakeTimers();
+    h.connectionStates = [false, false, true];
+    walkMock.mockResolvedValue(walk([{ relPath: "resume-after-network-restore.txt" }]));
+
+    const run = runBackup({ triggeredBy: "manual" });
+    await vi.runAllTimersAsync();
+    const result = await run;
+
+    expect(result.status).toBe("success");
+    expect(result.filesUploaded).toBe(1);
+    expect(h.connectionCalls).toBe(3);
+    expect(uploadMock).toHaveBeenCalledTimes(1);
+    expect(uploadMock.mock.calls[0][9]).toMatchObject({
+      backupUploadId: expect.stringMatching(/^tdb/),
+      retainCheckpoint: true,
+    });
+    vi.useRealTimers();
+  });
+
+  it("does not upload when the active-run marker cannot be saved", async () => {
+    walkMock.mockResolvedValue(walk([{ relPath: "must-not-start.txt" }]));
+    vi.mocked(h.backend!.invoke).mockImplementation(async (command: string) => {
+      if (command === "load_backup_manifest") {
+        return { base: null, generation: 0, journal: [] };
+      }
+      if (command === "save_backup_manifest") {
+        throw new Error("manifest disk write failed");
+      }
+      return null;
     });
 
     const result = await runBackup({ triggeredBy: "manual" });
 
+    expect(result.status).toBe("failed");
+    expect(result.error).toMatch(/restart marker could not be saved/i);
+    expect(uploadMock).not.toHaveBeenCalled();
+  });
+
+  it("does not upload when the durable backup manifest cannot be read", async () => {
+    walkMock.mockResolvedValue(walk([{ relPath: "must-not-duplicate.txt" }]));
+    vi.mocked(h.backend!.invoke).mockImplementation(async (command: string) => {
+      if (command === "load_backup_manifest") {
+        throw new Error("backup manifest storage unavailable");
+      }
+      return null;
+    });
+
+    await expect(runBackup({ triggeredBy: "manual" })).rejects.toThrow(
+      /paused to prevent duplicate uploads/i,
+    );
+    expect(uploadMock).not.toHaveBeenCalled();
+  });
+
+  it("waits through more than three Telegram FLOOD_WAIT responses and retries the same file", async () => {
+    vi.useFakeTimers();
+    walkMock.mockResolvedValue(walk([{ relPath: "a.txt" }, { relPath: "b.txt" }]));
+    let calls = 0;
+    uploadMock.mockImplementation(async () => {
+      calls++;
+      if (calls <= 5) {
+        throw new Error("[upload] Failed after 5 attempts: A wait of 1 seconds is required");
+      }
+      return { id: 100 + calls } as any;
+    });
+
+    const run = runBackup({ triggeredBy: "manual" });
+    await vi.runAllTimersAsync();
+    const result = await run;
+
     expect(result.status).toBe("success");
     expect(result.filesUploaded).toBe(2);
     expect(result.filesFailed).toBe(0);
-    expect(uploadMock.mock.calls.map((c) => c[1])).toEqual(["a.txt", "a.txt", "b.txt"]);
+    expect(uploadMock.mock.calls.map((c) => c[1])).toEqual([
+      "a.txt", "a.txt", "a.txt", "a.txt", "a.txt", "a.txt", "b.txt",
+    ]);
+  }, 15_000);
+
+  it("keeps the same file queued through repeated transient network failures", async () => {
+    vi.useFakeTimers();
+    walkMock.mockResolvedValue(walk([{ relPath: "network-flaky.txt" }]));
+    let calls = 0;
+    uploadMock.mockImplementation(async () => {
+      calls++;
+      if (calls <= 7) throw new Error("Network timeout: connection reset");
+      return { id: 900 + calls } as any;
+    });
+
+    const run = runBackup({ triggeredBy: "manual" });
+    await vi.runAllTimersAsync();
+    const result = await run;
+
+    expect(result.status).toBe("success");
+    expect(result.filesUploaded).toBe(1);
+    expect(result.filesFailed).toBe(0);
+    expect(uploadMock).toHaveBeenCalledTimes(8);
+    expect(uploadMock.mock.calls.every((call) => call[1] === "network-flaky.txt")).toBe(true);
   }, 15_000);
 
   it("cancels between files and leaves old messages alone", async () => {
@@ -376,6 +499,7 @@ describe("backup runner", () => {
 
     expect(result.status).toBe("cancelled");
     expect(result.filesUploaded).toBe(2);
+    expect(uploadMock.mock.calls.every((call) => call[9]?.signal === controller.signal)).toBe(true);
     expect(deleteMock).not.toHaveBeenCalled();
   });
 
@@ -510,6 +634,23 @@ describe("backup runner", () => {
 
       expect(result.filesDeleted).toBe(0);
       expect(deleteCalls()).toHaveLength(0);
+    });
+
+    it("never deletes a WSL UNC source even if automatic deletion is enabled", async () => {
+      await seedBackedUp();
+      useLicenseStore.setState({
+        backupFolders: {
+          paths: ["\\\\wsl.localhost\\Ubuntu\\home\\user\\Projects"],
+          excludes: [],
+        },
+        autoDeleteAfterBackup: true,
+      });
+      h.liveIds = new Set([1, 2, 10, 11, 12]);
+
+      const result = await runBackup({ triggeredBy: "manual" });
+
+      expect(deleteCalls()).toHaveLength(0);
+      expect(result.filesDeleted).toBe(0);
     });
 
     it("deletes only files whose current content is confirmed in Telegram", async () => {

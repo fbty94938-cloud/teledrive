@@ -11,8 +11,8 @@
  *   3. FLOOD_WAIT-aware: when Telegram asks us to wait X seconds, we wait
  *      (capped) and then retry, instead of failing and re-queueing.
  *   4. Hybrid rollback: transient errors (FLOOD_WAIT, timeout, network) keep
- *      the optimistic UI and retry indefinitely. Hard errors propagate so the
- *      caller can roll back the optimistic state.
+ *      the optimistic UI and retry indefinitely; reconnect events wake the queue.
+ *      Hard errors propagate so the caller can roll back the optimistic state.
  *   5. Observable: surfaces queue state (`idle|saving|retrying|failed`) plus a
  *      retry countdown to the fileStore so the topbar can show accurate
  *      "Syncing / Retrying in 12s / Failed — Retry" feedback.
@@ -26,6 +26,7 @@
  */
 
 import { Api } from "telegram";
+import { withTelegramRequestPriority } from "../telegram/networkTuning";
 import { getClient } from "../telegram/client";
 import { canonicalChannelId } from "../telegram/peerId";
 import { withTimeout, discoverIndex } from "./metadataStore";
@@ -40,7 +41,6 @@ import {
 } from "./indexFormat";
 import { useFileStore } from "../../stores/fileStore";
 import {
-  computeRetryDelay,
   isHardError,
   parseFloodWaitSeconds,
   FLOOD_WAIT_CAP_SECONDS,
@@ -138,26 +138,39 @@ export function chunkFilesStable(files: TeleFile[], existingCount: number): Tele
 /** Legacy constant kept for external imports if any. */
 export const CHUNK_SIZE = 25;
 
-/** Per-RPC edit/send timeout (ms). */
-const EDIT_TIMEOUT_MS = 5000;
 /**
- * Telegram floods a channel after ~20 messages in a burst. A 460-file index
- * used to send 47 chunks back-to-back and immediately enter a 5-minute
- * FLOOD_WAIT. One second between chunks keeps structural writes under the
- * limit without meaningfully slowing normal 1-3 chunk saves.
+ * Telegram message sends can take longer than a short LAN-style RPC budget,
+ * especially while a channel is accepting a burst of file/catalog writes.
+ * Keep the catalog writer patient so a slow response is less likely to be
+ * mistaken for a failed send (and retried as a duplicate orphan message).
+ */
+const EDIT_TIMEOUT_MS = 20_000;
+/**
+ * Telegram returned FLOOD_WAIT_270/273 during a 38-chunk structural index
+ * commit when chunks were sent 1.1s apart. Keep catalog message traffic below
+ * ~15 sends/minute (4s spacing), leaving headroom for file-upload and other
+ * channel messages. Tests bypass this delay.
  */
 const CHUNK_SEND_DELAY_MS =
-  import.meta.env.MODE === "test" ? 0 : 1_100;
+  import.meta.env.MODE === "test" ? 0 : 4_000;
 
 function sleep(ms: number): Promise<void> {
   return ms <= 0 ? Promise.resolve() : new Promise((r) => setTimeout(r, ms));
 }
 
 /**
- * Cap on transient (FLOOD_WAIT / timeout / network) retries before the
- * queue gives up and surfaces a hard error.
+ * Index persistence can outlast a long network outage. Retry with exponential
+ * backoff up to five minutes; Telegram FLOOD_WAIT remains authoritative.
  */
-const MAX_TRANSIENT_RETRIES = 5;
+function computeIndexRetryDelay(attempt: number, err: any): number {
+  const floodSeconds = parseFloodWaitSeconds(err);
+  if (floodSeconds != null) {
+    return Math.min(floodSeconds, FLOOD_WAIT_CAP_SECONDS) * 1000 +
+      Math.floor(Math.random() * 1000);
+  }
+  const base = Math.min(300_000, 1_000 * Math.pow(2, Math.max(0, attempt - 1)));
+  return base + Math.floor(Math.random() * Math.min(10_000, Math.max(250, base * 0.1)));
+}
 
 interface QueueEntry {
   state: TeleFile[];
@@ -280,6 +293,36 @@ class ChannelQueue {
 
   isRateLimited(): boolean {
     return this.retryTimer != null || this.stuckTimer != null;
+  }
+
+  /**
+   * A browser/WebView "online" event is a strong signal to retry immediately.
+   * Do not bypass a Telegram FLOOD_WAIT deadline: that is a server-side limit,
+   * not a connectivity problem.
+   */
+  resumeAfterNetworkRestore(): void {
+    if (this.serverRetryAt > Date.now()) return;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    if (this.retryCountdownTimer) {
+      clearInterval(this.retryCountdownTimer);
+      this.retryCountdownTimer = null;
+    }
+    // A failed explicit flush (for example during logout) moves its entry
+    // into stuckEntry. A later network-online event must revive that exact
+    // snapshot too; otherwise it only recovers through the manual Retry button.
+    if (this.stuckEntry && !this.pending && !this.retryingEntry) {
+      this.retryingEntry = this.stuckEntry;
+      this.stuckEntry = null;
+      this.retryAttempt = 0;
+      this.lastError = null;
+    }
+    if (this.pending || this.retryingEntry) {
+      this.updateStoreState();
+      void this.drain();
+    }
   }
 
   getKnownIndexMsgIds(): number[] | null {
@@ -558,41 +601,17 @@ class ChannelQueue {
     }
 
     const floodSeconds = parseFloodWaitSeconds(err);
-    // Non-flood errors (timeouts, network drops) count against MAX_TRANSIENT_RETRIES.
-    // For FLOOD_WAIT, Telegram explicitly dictates the wait duration. Waiting out
-    // Telegram's cooldown should not burn through retries unless it repeatedly exceeds
-    // the max cap (FLOOD_WAIT_CAP_SECONDS).
+    // Telegram explicitly dictates FLOOD_WAIT duration; ordinary network
+    // failures use capped exponential backoff and remain queued until committed.
     if (floodSeconds == null || floodSeconds > FLOOD_WAIT_CAP_SECONDS) {
       this.retryAttempt++;
     }
 
-    if (this.retryAttempt > MAX_TRANSIENT_RETRIES) {
-      const wrapped = new IndexRetryExhaustedError(
-        `Index save failed after ${MAX_TRANSIENT_RETRIES} transient retries: ${
-          err?.message ?? String(err)
-        }`
-      );
-      void logVaultState(
-        `INDEX_QUEUE_GIVE_UP retries=${MAX_TRANSIENT_RETRIES} last_err=${
-          err?.message ?? String(err)
-        }`
-      );
-      if (this.retryingEntry) {
-        // Keep the newest state instead of dropping it. The caller is
-        // rejected so uploads/backups can pause, but the UI keeps the
-        // optimistic state and a 60s/manual retry can still commit it.
-        this.stuckEntry = this.retryingEntry;
-        this.retryingEntry = null;
-        this.stuckEntry.reject(wrapped);
-      }
-      this.retryAttempt = 0;
-      this.lastError = wrapped;
-      this.scheduleStuckRetry();
-      this.updateStoreState();
-      return;
-    }
+    // Network outages and RPC timeouts are recoverable. Keep the latest
+    // snapshot queued and retry indefinitely with capped exponential backoff.
+    // Only isHardError() failures are allowed to terminate the queue.
 
-    const delayMs = computeRetryDelay(this.retryAttempt, err);
+    const delayMs = computeIndexRetryDelay(this.retryAttempt, err);
     if (floodSeconds !== null) {
       this.serverRetryAt = Date.now() + delayMs;
       try {
@@ -627,38 +646,6 @@ class ChannelQueue {
     }, delayMs);
 
     this.updateStoreState();
-  }
-
-  /**
-   * Exhausted transient retries: keep the newest state and try again every
-   * 60s, in addition to the manual Retry button. Never silently drop it.
-   */
-  private scheduleStuckRetry(): void {
-    if (this.stuckTimer) {
-      clearTimeout(this.stuckTimer);
-      this.stuckTimer = null;
-    }
-    if (!this.stuckEntry) return;
-    this.stuckTimer = setTimeout(() => {
-      this.stuckTimer = null;
-      if (!this.stuckEntry) {
-        this.updateStoreState();
-        return;
-      }
-      if (this.pending) {
-        // A newer snapshot already won; the stuck one is obsolete.
-        this.stuckEntry = null;
-        this.updateStoreState();
-        void this.drain();
-        return;
-      }
-      this.retryingEntry = this.stuckEntry;
-      this.stuckEntry = null;
-      this.retryAttempt = 0;
-      this.lastError = null;
-      void this.drain();
-      this.updateStoreState();
-    }, 60_000);
   }
 
   /**
@@ -756,7 +743,7 @@ class ChannelQueue {
     }
 
     const sameCount = cache.ids.length === totalChunks;
-    const changed = this.changedChunks(cache, chunks, totalChunks);
+    const changed = this.changedChunks(cache, chunks);
 
     // Nothing changed and a manifest is already present: no write needed.
     if (sameCount && changed.length === 0 && cache.hasManifest) return;
@@ -860,11 +847,10 @@ class ChannelQueue {
 
   private changedChunks(
     cache: KnownIndex,
-    chunks: TeleFile[][],
-    totalChunks: number
+    chunks: TeleFile[][]
   ): number[] {
     const changed: number[] = [];
-    for (let i = 0; i < totalChunks; i++) {
+    for (let i = 0; i < chunks.length; i++) {
       const text = cache.texts[i];
       if (!text || cache.ids[i] == null) {
         changed.push(i);
@@ -874,7 +860,6 @@ class ChannelQueue {
       if (
         !parsed ||
         parsed.chunkIndex !== i ||
-        parsed.totalChunks !== totalChunks ||
         canonicalJson(parsed.files) !== canonicalJson(chunks[i]) ||
         (i === 0 &&
           canonicalJson(parsed.e2ee ?? null) !==
@@ -927,8 +912,7 @@ class ChannelQueue {
     }
 
     const totalChunks = chunks.length;
-    const sameCount = cache.ids.length === totalChunks;
-    const changed = this.changedChunks(cache, chunks, totalChunks);
+    const changed = this.changedChunks(cache, chunks);
 
     // Above the manifest bound a partial write would reintroduce mixed epochs.
     if (manifestOmitted) {
@@ -952,8 +936,11 @@ class ChannelQueue {
     const orphans: number[] = [];
 
     for (let i = 1; i < totalChunks; i++) {
+      // The chunk-0 manifest owns the current chunk count. Reuse any
+      // unchanged same-position payload even when tail chunks are added or
+      // removed; discovery validates the manifest's explicit ID list.
       const reuse =
-        sameCount && cache.ids[i] != null && !changed.includes(i);
+        cache.ids[i] != null && !changed.includes(i);
       if (reuse) {
         ids.push(cache.ids[i]);
         texts[i] = cache.texts[i];
@@ -1110,8 +1097,9 @@ class ChannelQueue {
     const keep = new Set(newIds);
     const toDelete = oldIds.filter((id) => !keep.has(id));
     if (toDelete.length === 0) return;
-    client
-      .deleteMessages(peer, toDelete, { revoke: true })
+    void withTelegramRequestPriority("background", () =>
+      client.deleteMessages(peer, toDelete, { revoke: true })
+    )
       .then(() =>
         this.log(`INDEX_DELETE_OLD_OK count=${toDelete.length}`)
       )
@@ -1121,8 +1109,8 @@ class ChannelQueue {
   }
 
   private pinChunk(client: any, peer: any, id: number): void {
-    client
-      .invoke(
+    void withTelegramRequestPriority("background", () =>
+      client.invoke(
         new Api.messages.UpdatePinnedMessage({
           peer,
           id,
@@ -1130,7 +1118,7 @@ class ChannelQueue {
           silent: true,
         })
       )
-      .catch((err: any) => this.log(`INDEX_PIN_FAIL reason=${errMsg(err)}`));
+    ).catch((err: any) => this.log(`INDEX_PIN_FAIL reason=${errMsg(err)}`));
   }
 
   private async logOrphans(ids: number[]): Promise<void> {
@@ -1144,12 +1132,13 @@ class ChannelQueue {
    * harmless orphan, never a corrupted epoch.
    */
   private async rpc<T>(fn: () => Promise<T>, label: string): Promise<T> {
+    const prioritized = () => withTelegramRequestPriority("interactive", fn);
     try {
-      return await fn();
+      return await prioritized();
     } catch (err: any) {
       if (!isTimeoutError(err)) throw err;
       await this.log(`INDEX_RPC_TIMEOUT_RETRY label=${label}`);
-      return await fn();
+      return await prioritized();
     }
   }
 
@@ -1244,18 +1233,43 @@ function chunkPayload(
 
 async function resolvePeerWithTimeout(client: any, channelId: string): Promise<any> {
   const id = canonicalChannelId(channelId);
-  try {
-    return await client.getInputEntity(id);
-  } catch {
-    return await withTimeout(
-      client.getEntity(id),
+  const scheduledWithTimeout = (operation: () => Promise<any>, label: string) => {
+    const controller = new AbortController();
+    const abortTimer = setTimeout(() => controller.abort(), 5000);
+    return withTimeout(
+      withTelegramRequestPriority("interactive", operation, controller.signal),
       5000,
-      "client.getEntity"
+      label,
+    ).finally(() => clearTimeout(abortTimer));
+  };
+  try {
+    return await scheduledWithTimeout(
+      () => client.getInputEntity(id),
+      "client.getInputEntity",
+    );
+  } catch {
+    return scheduledWithTimeout(
+      () => client.getEntity(id),
+      "client.getEntity",
     );
   }
 }
 
 const queues: Map<string, ChannelQueue> = new Map();
+
+/**
+ * Wake pending transient index writes after connectivity is restored.
+ * Telegram FLOOD_WAIT remains authoritative and is never bypassed.
+ */
+export function resumePendingIndexWrites(): void {
+  for (const queue of queues.values()) queue.resumeAfterNetworkRestore();
+}
+
+// Resume transient index writes as soon as the Tauri WebView reports that
+// connectivity has returned. Keep this module safe to import in Node tests.
+if (typeof window !== "undefined") {
+  window.addEventListener("online", resumePendingIndexWrites);
+}
 
 /**
  * Returns the queue for the given channel, creating it on first use.

@@ -343,6 +343,12 @@ export const useFileStore = create<FileState>((set, get) => ({
       isLoading: false,
       isSyncing: false,
       isOperating: false,
+      // Clear run/index status from the outgoing account. In particular,
+      // "backup-running" drives the Settings Run Now disabled state; leaving
+      // it behind after logout makes the next account appear permanently busy.
+      indexQueueState: "idle",
+      indexQueueRetryInSec: 0,
+      indexQueueError: null,
       bootstrapComplete: false,
       indexLoadState: "loading",
       indexLoadError: null,

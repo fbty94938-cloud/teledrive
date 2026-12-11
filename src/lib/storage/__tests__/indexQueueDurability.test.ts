@@ -3,10 +3,10 @@ import { useFileStore } from "../../../stores/fileStore";
 import {
   enqueueSave,
   retryQueue,
+  resumePendingIndexWrites,
   resetQueuesForTests,
   setCommitImplForTests,
   flushAllQueues,
-  IndexRetryExhaustedError,
   IndexNotReadyError,
 } from "../indexQueue";
 import { isCurrentOptimisticState } from "../../../hooks/useFileActions";
@@ -111,30 +111,49 @@ describe("IndexQueue integrity", () => {
     expect(committedStates(calls)).toEqual([["a"], ["b"]]);
   });
 
-  it("keeps the newest state in stuckEntry after retry exhaustion and commits it on manual retry", async () => {
+  it("keeps retrying through more than five network failures and commits automatically", async () => {
     vi.useFakeTimers();
     const calls: TeleFile[][] = [];
-    let fail = true;
+    let failuresRemaining = 7;
     setCommitImplForTests(CHANNEL, async (state) => {
       calls.push(state);
-      if (fail) throw new Error("network timeout");
+      if (failuresRemaining > 0) {
+        failuresRemaining--;
+        throw new Error("network timeout");
+      }
     });
 
-    const a = enqueueSave(CHANNEL, [A]);
-    const aOutcome = a.catch((err) => err as Error);
-    await vi.advanceTimersByTimeAsync(120_000);
+    const saved = enqueueSave(CHANNEL, [A]);
+    await vi.advanceTimersByTimeAsync(600_000);
 
-    await expect(aOutcome).resolves.toBeInstanceOf(IndexRetryExhaustedError);
-    expect(useFileStore.getState().indexQueueState).toBe("failed");
-    expect(calls.length).toBeGreaterThanOrEqual(6);
+    await expect(saved).resolves.toBeUndefined();
+    expect(calls.length).toBe(8);
+    expect(committedStates(calls)[calls.length - 1]).toEqual(["a"]);
+    expect(useFileStore.getState().indexQueueState).toBe("idle");
+  });
 
-    fail = false;
-    const before = calls.length;
-    retryQueue(CHANNEL);
+  it("wakes a pending transient retry immediately when connectivity returns", async () => {
+    vi.useFakeTimers();
+    const calls: TeleFile[][] = [];
+    let failOnce = true;
+    setCommitImplForTests(CHANNEL, async (state) => {
+      calls.push(state);
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("network timeout");
+      }
+    });
+
+    const saved = enqueueSave(CHANNEL, [A]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(1);
+
+    // The normal exponential timer would wait; the online event should wake it.
+    resumePendingIndexWrites();
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(calls.length).toBe(before + 1);
-    expect(committedStates(calls)[calls.length - 1]).toEqual(["a"]);
+    await expect(saved).resolves.toBeUndefined();
+    expect(calls).toHaveLength(2);
     expect(useFileStore.getState().indexQueueState).toBe("idle");
   });
 
@@ -174,6 +193,30 @@ describe("IndexQueue integrity", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(calls.length).toBe(before + 1);
     expect(committedStates(calls)[calls.length - 1]).toEqual(["a"]);
+  });
+
+  it("resumes a failed logout flush automatically when network returns", async () => {
+    vi.useFakeTimers();
+    let fail = true;
+    const calls: TeleFile[][] = [];
+    setCommitImplForTests(CHANNEL, async (state) => {
+      calls.push(state);
+      if (fail) throw new Error("network timeout");
+    });
+
+    const pending = enqueueSave(CHANNEL, [A]).catch((err) => err as Error);
+    const flushed = await flushWithFakeTimers();
+    expect(flushed.status).toBe("failed");
+    await expect(pending).resolves.toBeInstanceOf(Error);
+
+    fail = false;
+    const before = calls.length;
+    resumePendingIndexWrites();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(calls.length).toBe(before + 1);
+    expect(committedStates(calls)[calls.length - 1]).toEqual(["a"]);
+    expect(useFileStore.getState().indexQueueState).toBe("idle");
   });
 
   it("does not burn the transient counter for FLOOD_WAIT retries", async () => {

@@ -31,8 +31,8 @@ vi.mock("../../storage/downloadStreamWriter", () => ({
   discardDownloadFile: discardDownloadFileMock,
 }));
 
-vi.mock("../client", () => ({
-  getClient: () => ({
+vi.mock("../client", () => {
+  const client = {
     connected: true,
     connect: vi.fn(),
     invoke: invokeMock,
@@ -40,8 +40,12 @@ vi.mock("../client", () => ({
     getMessages: getMessagesMock,
     getInputEntity: getInputEntityMock,
     iterDownload: iterDownloadMock,
-  }),
-}));
+  };
+  return {
+    getClient: () => client,
+    ensureConnected: vi.fn(async () => client),
+  };
+});
 
 import { deriveMasterKeyFromPassphrase, E2EE_BLOCK_SIZE } from "../../secure/e2ee";
 import {

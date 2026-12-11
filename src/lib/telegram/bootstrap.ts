@@ -1,4 +1,5 @@
 import { getClient } from "./client";
+import { withTelegramRequestPriority } from "./networkTuning";
 import { logger } from "@/lib/logger";
 import { ensureStorageChannel } from "./channelManager";
 import {
@@ -49,7 +50,7 @@ async function flushDeletionTombstones(channelId: string): Promise<void> {
   let deleted = 0;
   for (const id of ids) {
     try {
-      await deleteTelegramMessage(channelId, id);
+      await deleteTelegramMessage(channelId, id, "background");
       deleted++;
     } catch (err) {
       logger.warn(`[bootstrap] tombstone delete failed for ${id}:`, err);
@@ -316,7 +317,9 @@ async function bootstrapTeleDriveInner(
     let recentMessages: any[] = [];
     try {
       recentMessages = await withTimeout(
-        client.getMessages(channelId, { limit: 400 }),
+        withTelegramRequestPriority("background", () =>
+          client.getMessages(channelId, { limit: 400 }),
+        ),
         12000,
         "client.getMessages(orphan scan)"
       );
@@ -324,7 +327,9 @@ async function bootstrapTeleDriveInner(
       logger.warn("[bootstrap] Standard orphan scan timed out, attempting fast fallback:", fetchErr);
       try {
         recentMessages = await withTimeout(
-          client.getMessages(channelId, { limit: 150 }),
+          withTelegramRequestPriority("background", () =>
+            client.getMessages(channelId, { limit: 150 }),
+          ),
           5000,
           "client.getMessages(orphan fallback)"
         );
@@ -510,7 +515,9 @@ async function bootstrapTeleDriveInner(
     // scan re-add an old id that the manifest already replaced.
     try {
       const manifest = await ensureManifest(channelId, async (ids) => {
-        const messages = await client.getMessages(channelId, { ids });
+        const messages = await withTelegramRequestPriority("background", () =>
+          client.getMessages(channelId, { ids }),
+        );
         const live = new Set<number>();
         for (const message of messages ?? []) {
           const id = Number((message as { id?: unknown })?.id);
@@ -653,7 +660,9 @@ async function mergeBackupManifestSync(
   try {
     manifest = await ensureManifest(channelId, async (ids) => {
       const client = getClient();
-      const messages = await client.getMessages(channelId, { ids });
+      const messages = await withTelegramRequestPriority("background", () =>
+          client.getMessages(channelId, { ids }),
+        );
       const live = new Set<number>();
       for (const message of messages ?? []) {
         const id = Number((message as { id?: unknown })?.id);

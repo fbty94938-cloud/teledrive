@@ -22,16 +22,20 @@ vi.mock("../../storage/downloadStreamWriter", () => ({
   discardDownloadFile: discardDownloadFileMock,
 }));
 
-vi.mock("../client", () => ({
-  getClient: () => ({
+vi.mock("../client", () => {
+  const client = {
     connected: true,
     connect: vi.fn(),
     getInputEntity: getInputEntityMock,
     getEntity: vi.fn(),
     getMessages: getMessagesMock,
     iterDownload: iterDownloadMock,
-  }),
-}));
+  };
+  return {
+    getClient: () => client,
+    ensureConnected: vi.fn(async () => client),
+  };
+});
 
 import { downloadFilePrefixToBuffer, streamFileToLocalPath } from "../downloader";
 

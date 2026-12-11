@@ -22,6 +22,8 @@ export interface UseBackupFolders {
   removeFolder: (absPath: string) => void;
   /** Add an exclude glob pattern. No-op if already present (dedupe). */
   addExclude: (pattern: string) => void;
+  /** Apply a source-folder preset atomically, preserving existing paths and excludes. */
+  applyPreset: (absPath: string, excludePatterns: string[]) => boolean;
   /** Remove an exclude pattern by exact match. */
   removeExclude: (pattern: string) => void;
 }
@@ -105,6 +107,23 @@ export function useBackupFolders(): UseBackupFolders {
     [paths, excludes, persist],
   );
 
+  const applyPreset = useCallback(
+    (absPath: string, excludePatterns: string[]) => {
+      const trimmedPath = absPath.trim();
+      if (!trimmedPath) return false;
+      const nextPaths = paths.includes(trimmedPath) ? paths : [...paths, trimmedPath];
+      // Preset safety exclusions take priority over older custom patterns
+      // when the license-store persistence cap is reached.
+      const nextExcludes = Array.from(
+        new Set([...excludePatterns.map((p) => p.trim()).filter(Boolean), ...excludes]),
+      );
+      if (nextPaths.length === paths.length && sameArr(nextExcludes, excludes)) return true;
+      void persist(nextPaths, nextExcludes);
+      return true;
+    },
+    [paths, excludes, persist],
+  );
+
   return {
     paths,
     excludes,
@@ -114,6 +133,7 @@ export function useBackupFolders(): UseBackupFolders {
     removeFolder,
     addExclude,
     removeExclude,
+    applyPreset,
   };
 }
 

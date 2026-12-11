@@ -60,6 +60,8 @@ export interface BackupManifestV2 {
   lastAttemptAt: number | null;
   lastSuccessAt: number | null;
   lastResult: BackupRunSummary | null;
+  /** Non-null while a backup process is active; survives app/PC interruption. */
+  activeRunId: string | null;
   entries: Record<string, ManifestEntryV2>;
   garbage: { messageId: number; folderPath: string; since: number }[];
 }
@@ -142,6 +144,7 @@ export function emptyManifest(channelId: string): BackupManifestV2 {
     lastAttemptAt: null,
     lastSuccessAt: null,
     lastResult: null,
+    activeRunId: null,
     entries: {},
     garbage: [],
   };
@@ -192,8 +195,10 @@ async function readManifest(
       channelId,
     });
   } catch (err) {
-    logger.warn("[backup.manifest] load failed; starting empty:", err);
-    return { manifest: emptyManifest(channelId), exists: false };
+    logger.error("[backup.manifest] load failed; refusing to assume an empty backup:", err);
+    throw new Error(
+      `Backup manifest could not be read safely; backup paused to prevent duplicate uploads: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 
   // Upgrading from the raw positive channel id to the marked `-100…` id
@@ -211,7 +216,10 @@ async function readManifest(
         migratedFrom = legacyChannelId;
       }
     } catch (err) {
-      logger.warn("[backup.manifest] legacy manifest load failed:", err);
+      logger.error("[backup.manifest] legacy manifest lookup failed; refusing to assume no previous backup:", err);
+      throw new Error(
+        `Legacy backup manifest could not be checked safely; backup paused to prevent duplicate uploads: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -253,6 +261,10 @@ async function readManifest(
     lastAttemptAt: parsed.lastAttemptAt ?? null,
     lastSuccessAt: parsed.lastSuccessAt ?? null,
     lastResult: parsed.lastResult ?? null,
+    activeRunId:
+      typeof parsed.activeRunId === "string" && parsed.activeRunId.length > 0
+        ? parsed.activeRunId
+        : null,
   };
   replayJournal(manifest, loaded.journal ?? []);
 

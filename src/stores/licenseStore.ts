@@ -178,7 +178,7 @@ export const useLicenseStore = create<LicenseState>((set, _get) => ({
     if (!Array.isArray(folders.paths) || !Array.isArray(folders.excludes)) return;
     const next: BackupFoldersPayload = {
       paths: folders.paths.filter((p) => typeof p === 'string' && p.length > 0).slice(0, 10),
-      excludes: folders.excludes.filter((p) => typeof p === 'string' && p.length > 0).slice(0, 30),
+      excludes: folders.excludes.filter((p) => typeof p === 'string' && p.length > 0).slice(0, 64),
     };
     saveBackupFolders(next);
     set({ backupFolders: next });

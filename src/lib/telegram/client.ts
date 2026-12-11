@@ -12,6 +12,7 @@ import {
   normalizeStringSessionTransport,
   resolveTelegramDcEndpoint,
   subscribeProxySettings,
+  testProxyConnection,
   validateProxySettings,
   type ProxySettings,
 } from "./proxy";
@@ -25,6 +26,81 @@ let activeSessionString: string | null = null;
 let activeRouteSignature: string | null = null;
 /** Remembers the last working native route in this session so subsequent connects avoid probing delay. */
 let sessionPreferredRoute: ProxySettings | null | undefined = undefined;
+/** Shared transport rebuild so parallel upload-part failures don't race client replacement. */
+let transportRecoveryInFlight: Promise<TelegramClient> | null = null;
+let routeOptimizationInFlight: Promise<boolean> | null = null;
+let lastRouteOptimizationAt = 0;
+/** Invalidates reconnects that finish after logout, reset, or a newer login. */
+let clientLifecycleEpoch = 0;
+
+/** A dead Telegram socket must never block transport replacement or logout. */
+export const CLIENT_DISCONNECT_TIMEOUT_MS = 1_500;
+export const CLIENT_CONNECT_TIMEOUT_MS = 15_000;
+
+async function disconnectClientBounded(
+  client: TelegramClient,
+  label: string,
+): Promise<void> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const closing = Promise.resolve()
+    .then(() => client.disconnect())
+    .then(() => undefined)
+    .catch((err) => {
+      logger.warn(`[TelegramClient] ${label} disconnect failed:`, err);
+    });
+
+  await Promise.race([
+    closing,
+    new Promise<void>((resolve) => {
+      timeout = setTimeout(() => {
+        timedOut = true;
+        resolve();
+      }, CLIENT_DISCONNECT_TIMEOUT_MS);
+    }),
+  ]);
+  if (timeout !== undefined) clearTimeout(timeout);
+  if (timedOut) {
+    logger.warn(
+      `[TelegramClient] ${label} disconnect exceeded ${CLIENT_DISCONNECT_TIMEOUT_MS}ms; continuing recovery.`,
+    );
+  }
+}
+
+async function connectClientBounded(
+  client: TelegramClient,
+  label: string,
+): Promise<void> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const connecting = Promise.resolve().then(() => client.connect());
+
+  // A connect implementation may settle after our deadline. Close that late
+  // socket too, so it cannot linger beside the replacement transport.
+  void connecting.then(
+    () => {
+      if (timedOut) void disconnectClientBounded(client, `late ${label}`);
+    },
+    () => undefined,
+  );
+
+  try {
+    await Promise.race([
+      connecting,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`${label} timed out after ${CLIENT_CONNECT_TIMEOUT_MS}ms`));
+        }, CLIENT_CONNECT_TIMEOUT_MS);
+      }),
+    ]);
+  } catch (err) {
+    await disconnectClientBounded(client, `${label} failure`);
+    throw err;
+  } finally {
+    if (timeout !== undefined) clearTimeout(timeout);
+  }
+}
 
 subscribeProxySettings(() => {
   sessionPreferredRoute = undefined;
@@ -128,17 +204,7 @@ async function connectWithRoute(
 
   client.setLogLevel("warn" as any);
 
-  try {
-    await client.connect();
-  } catch (err) {
-    try {
-      await client.disconnect();
-    } catch {
-      /* ignore */
-    }
-    throw err;
-  }
-
+  await connectClientBounded(client, "Telegram transport connection");
   return client;
 }
 
@@ -146,9 +212,25 @@ export async function initClient(
   apiId: number,
   apiHash: string,
   sessionString: string = "",
-  forceNew: boolean = false
+  forceNew: boolean = false,
+  expectedLifecycleEpoch?: number
 ): Promise<void> {
+  if (expectedLifecycleEpoch !== undefined && expectedLifecycleEpoch !== clientLifecycleEpoch) {
+    throw new Error("Telegram client initialization superseded by a newer session lifecycle");
+  }
+  const lifecycleEpoch = expectedLifecycleEpoch ?? ++clientLifecycleEpoch;
+  // A new explicit login supersedes any recovery started for the previous session.
+  if (expectedLifecycleEpoch === undefined) {
+    transportRecoveryInFlight = null;
+  }
+  const assertCurrentLifecycle = () => {
+    if (lifecycleEpoch !== clientLifecycleEpoch) {
+      throw new Error("Telegram client initialization superseded by a newer session lifecycle");
+    }
+  };
+
   const initialRoute = await resolveInitialRoute();
+  assertCurrentLifecycle();
   const initialSig = routeSignature(initialRoute);
 
   // If already instantiated with the SAME credentials, session, route, and no force-new requested, reuse or reconnect
@@ -162,7 +244,8 @@ export async function initClient(
   ) {
     if (!clientInstance.connected) {
       try {
-        await clientInstance.connect();
+        await connectClientBounded(clientInstance, "existing Telegram client connection");
+        assertCurrentLifecycle();
         isConnectedStatus = true;
       } catch (err) {
         logger.warn("Reconnection failed, creating fresh client with automatic fallback:", err);
@@ -173,19 +256,19 @@ export async function initClient(
     }
   }
 
-  // Tear down any existing client
+  // Detach the stale client before closing it. A half-dead socket can leave
+  // disconnect() pending forever; recovery must still be able to install a
+  // fresh client while the old transport is being abandoned.
   if (clientInstance) {
-    try {
-      await clientInstance.disconnect();
-    } catch {
-      /* ignore */
-    }
+    const staleClient = clientInstance;
     clientInstance = null;
     isConnectedStatus = false;
     activeApiId = null;
     activeApiHash = null;
     activeSessionString = null;
     activeRouteSignature = null;
+    await disconnectClientBounded(staleClient, "replaced Telegram client");
+    assertCurrentLifecycle();
   }
 
   const nativeFallbackAvailable = isProxySupported();
@@ -214,6 +297,7 @@ export async function initClient(
 
     // 1. Discover any reachable native route in Rust (saved proxy -> Direct TCP -> OS SOCKS5 -> OS HTTP)
     const discovered = await discoverTelegramRoute();
+    assertCurrentLifecycle();
     if (discovered && routeSignature(discovered) !== initialSig) {
       try {
         connectedClient = await connectWithRoute(apiId, apiHash, sessionString, discovered, true);
@@ -246,6 +330,13 @@ export async function initClient(
     sessionPreferredRoute = usedRoute;
   }
 
+  if (lifecycleEpoch !== clientLifecycleEpoch) {
+    if (connectedClient) {
+      await disconnectClientBounded(connectedClient, "superseded Telegram client");
+    }
+    throw new Error("Telegram client initialization superseded by a newer session lifecycle");
+  }
+
   clientInstance = connectedClient;
   isConnectedStatus = true;
   activeApiId = apiId;
@@ -259,8 +350,12 @@ export async function initClient(
  * while preserving the current API credentials and session authKey.
  */
 export async function reconnectActiveClient(
-  fallbackCredentials?: { apiId: number; apiHash: string; sessionString?: string }
+  fallbackCredentials?: { apiId: number; apiHash: string; sessionString?: string },
+  expectedLifecycleEpoch: number = clientLifecycleEpoch
 ): Promise<boolean> {
+  if (expectedLifecycleEpoch !== clientLifecycleEpoch) {
+    throw new Error("Telegram reconnect superseded by a newer session lifecycle");
+  }
   const apiId = activeApiId ?? fallbackCredentials?.apiId ?? null;
   const apiHash = activeApiHash ?? fallbackCredentials?.apiHash ?? null;
   if (!apiId || !apiHash) {
@@ -274,7 +369,7 @@ export async function reconnectActiveClient(
     fallbackCredentials?.sessionString ||
     "";
 
-  await initClient(apiId, apiHash, savedSession, true);
+  await initClient(apiId, apiHash, savedSession, true, expectedLifecycleEpoch);
   return true;
 }
 
@@ -289,20 +384,185 @@ export function getClient(): TelegramClient {
  * Ensures the client instance is connected. If the connection was dropped or the network changed,
  * attempts to reconnect — falling back across transports automatically if direct reconnect fails.
  */
+/**
+ * Rebuild the active Telegram transport after an RPC-level network failure.
+ *
+ * GramJS can leave client.connected === true after Wi-Fi drops while its
+ * underlying socket is unusable. ensureConnected() cannot detect that case.
+ * This path deliberately creates a fresh client from the current session and
+ * shares one in-flight rebuild across concurrent upload-part failures.
+ */
+/**
+ * Move away from a slow-but-not-dead automatic WSS route.
+ *
+ * The caller supplies measured Telegram RPC latency (excluding local queue
+ * wait). We only switch when a real MTProto probe proves a native route is
+ * at least 250ms and 35% faster. Explicit proxy settings are never overridden;
+ * optimization is rate-limited to avoid transport flapping.
+ */
+export async function maybeOptimizeActiveTransport(
+  observedLatencyMs: number,
+): Promise<boolean> {
+  const MIN_OBSERVED_LATENCY_MS = 900;
+  const MIN_IMPROVEMENT_MS = 250;
+  const MIN_IMPROVEMENT_RATIO = 0.65;
+  const ROUTE_OPTIMIZATION_COOLDOWN_MS = 120_000;
+
+  if (
+    !Number.isFinite(observedLatencyMs) ||
+    observedLatencyMs < MIN_OBSERVED_LATENCY_MS ||
+    !isProxySupported() ||
+    activeRouteSignature !== "wss-direct" ||
+    !clientInstance?.connected ||
+    transportRecoveryInFlight
+  ) return false;
+
+  if (routeOptimizationInFlight) return routeOptimizationInFlight;
+  if (Date.now() - lastRouteOptimizationAt < ROUTE_OPTIMIZATION_COOLDOWN_MS) return false;
+
+  const optimizationEpoch = clientLifecycleEpoch;
+  lastRouteOptimizationAt = Date.now();
+  const optimization = (async () => {
+    try {
+      const configuredProxy = await getProxySettings();
+      if (configuredProxy.enabled) return false;
+      if (
+        optimizationEpoch !== clientLifecycleEpoch ||
+        activeRouteSignature !== "wss-direct" ||
+        !clientInstance?.connected ||
+        transportRecoveryInFlight
+      ) return false;
+
+      const candidate = await discoverTelegramRoute();
+      if (!candidate || routeSignature(candidate) === activeRouteSignature) return false;
+
+      const measured = await testProxyConnection(candidate);
+      if (
+        !measured.ok ||
+        measured.latencyMs >= observedLatencyMs * MIN_IMPROVEMENT_RATIO ||
+        observedLatencyMs - measured.latencyMs < MIN_IMPROVEMENT_MS
+      ) {
+        logger.info(
+          `[TelegramClient] Keeping WSS route: native candidate latency ${measured.latencyMs}ms did not materially beat observed ${observedLatencyMs}ms.`,
+        );
+        return false;
+      }
+
+      if (
+        optimizationEpoch !== clientLifecycleEpoch ||
+        activeRouteSignature !== "wss-direct" ||
+        transportRecoveryInFlight
+      ) return false;
+
+      sessionPreferredRoute = candidate;
+      const switched = await reconnectActiveClient(undefined, optimizationEpoch);
+      if (!switched || !clientInstance?.connected) return false;
+      logger.warn(
+        `[TelegramClient] Switched from slow WSS (${observedLatencyMs}ms) to faster ${candidate.proxyType} route (${measured.latencyMs}ms).`,
+      );
+      return true;
+    } catch (err) {
+      logger.warn("[TelegramClient] Adaptive route optimization failed; retaining current connection:", err);
+      return false;
+    }
+  })();
+
+  routeOptimizationInFlight = optimization;
+  try {
+    return await optimization;
+  } finally {
+    if (routeOptimizationInFlight === optimization) routeOptimizationInFlight = null;
+  }
+}
+
+export async function reconnectAfterTransportError(): Promise<TelegramClient> {
+  const recoveryEpoch = clientLifecycleEpoch;
+  if (routeOptimizationInFlight) {
+    try {
+      await routeOptimizationInFlight;
+      const active = clientInstance;
+      if (active?.connected && recoveryEpoch === clientLifecycleEpoch) return active;
+    } catch {
+      // Continue with standard recovery if optimization did not complete.
+    }
+  }
+  if (transportRecoveryInFlight) return transportRecoveryInFlight;
+
+  const recovery = (async () => {
+    if (recoveryEpoch !== clientLifecycleEpoch) {
+      throw new Error("Telegram transport recovery superseded by a newer session lifecycle");
+    }
+
+    // A direct WSS connection can remain technically connected yet be
+    // unreliable or throttled on some networks. On an RPC-level transport
+    // failure, measure native routes with a real Telegram handshake and
+    // prefer the fastest reachable route for the rebuild. Respect any
+    // explicitly selected proxy/native route by only doing this from WSS.
+    if (activeRouteSignature === "wss-direct" && isProxySupported()) {
+      try {
+        const fastestNativeRoute = await discoverTelegramRoute();
+        if (fastestNativeRoute) {
+          sessionPreferredRoute = fastestNativeRoute;
+          logger.warn(
+            `[TelegramClient] WSS transport failed; recovering over fastest verified native route: ${fastestNativeRoute.proxyType}`,
+          );
+        }
+      } catch (routeProbeError) {
+        logger.warn("[TelegramClient] Native route benchmark failed; retaining current route:", routeProbeError);
+      }
+    }
+
+    const restored = await reconnectActiveClient(undefined, recoveryEpoch);
+    if (recoveryEpoch !== clientLifecycleEpoch) {
+      throw new Error("Telegram transport recovery superseded by a newer session lifecycle");
+    }
+    if (!restored) {
+      throw new Error("Telegram transport recovery unavailable: no active session credentials");
+    }
+    const next = getClient();
+    if (!next.connected) {
+      throw new Error("Telegram transport recovery did not establish a connected client");
+    }
+    isConnectedStatus = true;
+    logger.info("[TelegramClient] Rebuilt Telegram transport after a transient RPC failure.");
+    return next;
+  })();
+
+  transportRecoveryInFlight = recovery;
+  try {
+    return await recovery;
+  } finally {
+    if (transportRecoveryInFlight === recovery) {
+      transportRecoveryInFlight = null;
+    }
+  }
+}
+
 export async function ensureConnected(): Promise<TelegramClient> {
   const client = getClient();
   if (!client.connected) {
     try {
-      await client.connect();
+      await connectClientBounded(client, "Telegram reconnect");
       isConnectedStatus = true;
+      return client;
     } catch (err) {
       logger.warn("[TelegramClient] Direct reconnection failed, trying route fallback:", err);
       sessionPreferredRoute = undefined;
       try {
-        await reconnectActiveClient();
-        return getClient();
+        const restored = await reconnectActiveClient();
+        if (!restored) {
+          throw new Error("Telegram reconnect is unavailable: no active session credentials");
+        }
+        const replacement = getClient();
+        if (!replacement.connected) {
+          throw new Error("Telegram fallback reconnect returned a disconnected client");
+        }
+        return replacement;
       } catch (fallbackErr) {
         logger.warn("[TelegramClient] Fallback reconnection attempt failed:", fallbackErr);
+        // Do not hide the actual failure. The caller can distinguish a
+        // transient transport problem from revoked/invalid session errors.
+        throw fallbackErr;
       }
     }
   }
@@ -310,6 +570,10 @@ export async function ensureConnected(): Promise<TelegramClient> {
 }
 
 export async function disconnectClient(): Promise<void> {
+  clientLifecycleEpoch += 1;
+  transportRecoveryInFlight = null;
+  routeOptimizationInFlight = null;
+  lastRouteOptimizationAt = 0;
   const client = clientInstance;
   clientInstance = null;
   isConnectedStatus = false;
@@ -318,16 +582,16 @@ export async function disconnectClient(): Promise<void> {
   activeSessionString = null;
   activeRouteSignature = null;
   if (client) {
-    try {
-      await client.disconnect();
-    } catch (err) {
-      logger.warn("Error during TelegramClient disconnect:", err);
-    }
+    await disconnectClientBounded(client, "Telegram client");
   }
 }
 
 /** Alias used during logout to ensure the next initClient creates a fresh client */
 export function resetClient(): void {
+  clientLifecycleEpoch += 1;
+  transportRecoveryInFlight = null;
+  routeOptimizationInFlight = null;
+  lastRouteOptimizationAt = 0;
   clientInstance = null;
   isConnectedStatus = false;
   activeApiId = null;
