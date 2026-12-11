@@ -221,6 +221,8 @@ class ChannelQueue {
   private commitOverride: ((state: TeleFile[]) => Promise<void>) | null = null;
   private readonly channelId: string;
   private serverRetryAt = 0;
+  /** Remains set through the retry RPC, not just the cooldown timer. */
+  private retryPending = false;
 
   /**
    * Cached ids/texts of the live index on Telegram. Lets saves diff chunks and
@@ -297,7 +299,8 @@ class ChannelQueue {
     // workers never resume just because the app was reopened mid-cooldown.
     return this.serverRetryAt > Date.now() ||
       this.retryTimer != null ||
-      this.stuckTimer != null;
+      this.stuckTimer != null ||
+      this.retryPending;
   }
 
   /**
@@ -454,6 +457,7 @@ class ChannelQueue {
       entry.resolve();
       this.successCount++;
       this.retryAttempt = 0;
+      this.retryPending = false;
       this.lastError = null;
       this.clearMarkerIfSettled(entry);
       this.updateStoreState();
@@ -461,6 +465,7 @@ class ChannelQueue {
     } catch (err) {
       this.lastError = err;
       this.stuckEntry = entry;
+      this.retryPending = true;
       entry.reject(err);
       this.updateStoreState();
       return { status: "failed", error: err };
@@ -553,6 +558,7 @@ class ChannelQueue {
             entry.resolve();
             this.successCount++;
             this.retryAttempt = 0;
+            this.retryPending = false;
             this.clearMarkerIfSettled(entry);
           } catch (err: any) {
             this.lastError = err;
@@ -561,6 +567,7 @@ class ChannelQueue {
               // still gets its turn.
               entry.reject(err);
               this.retryAttempt = 0;
+              this.retryPending = false;
               this.updateStoreState();
               continue;
             }
@@ -629,6 +636,8 @@ class ChannelQueue {
   }
 
   private waitBeforeRetry(delayMs: number): void {
+    // Keep workers paused after the timer fires, until the retry RPC commits.
+    this.retryPending = true;
     const deadline = Date.now() + delayMs;
 
     useFileStore.getState().setIndexQueueRetryInSec(Math.ceil(delayMs / 1000));
