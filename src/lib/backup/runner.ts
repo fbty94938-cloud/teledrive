@@ -44,7 +44,7 @@ import { useFileStore } from "@/stores/fileStore";
 import { useLicenseStore } from "@/stores/licenseStore";
 import { useAuthStore } from "@/stores/authStore";
 import { useBackupProgressStore } from "@/stores/backupProgressStore";
-import { ensureConnected, getClient } from "../telegram/client";
+import { getReadyClient, getClient } from "../telegram/client";
 import { restoreSession } from "../telegram/restoreSession";
 import { withTelegramRequestPriority } from "../telegram/networkTuning";
 import { getSecret, VAULT_KEY_CHANNEL_ID, channelIdKey } from "../secure/vault";
@@ -226,9 +226,9 @@ async function waitForBackupConnection(signal?: AbortSignal): Promise<boolean> {
   let attempt = 0;
   while (!signal?.aborted) {
     try {
-      let client: Awaited<ReturnType<typeof ensureConnected>>;
+      let client: Awaited<ReturnType<typeof getReadyClient>>;
       try {
-        client = await ensureConnected();
+        client = await getReadyClient();
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         // The app can render from its saved-account snapshot before the
