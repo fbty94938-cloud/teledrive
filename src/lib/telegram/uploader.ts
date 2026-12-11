@@ -687,7 +687,8 @@ export async function uploadFileToTelegram(
                 ...e,
                 label: chunkLabel,
               });
-            }
+            },
+            advanced?.signal,
           );
 
           if (!retriedThisPart) {
@@ -922,7 +923,8 @@ export async function uploadFileToTelegram(
                 ...e,
                 label: finalizeLabel,
               })
-          : undefined
+          : undefined,
+        advanced?.signal,
       );
 
       return { sentMsg, wireSize: segWireSize };
