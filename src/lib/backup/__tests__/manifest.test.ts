@@ -109,7 +109,7 @@ describe("manifest v2", () => {
   });
 
   it("fails closed when the durable manifest cannot be read", async () => {
-    h.backend!.invoke.mockImplementation(async (command: string) => {
+    vi.mocked(h.backend!.invoke).mockImplementation(async (command: string) => {
       if (command === "load_backup_manifest") throw new Error("disk temporarily unavailable");
       return null;
     });

@@ -355,7 +355,7 @@ describe("backup runner", () => {
 
   it("does not upload when the durable backup manifest cannot be read", async () => {
     walkMock.mockResolvedValue(walk([{ relPath: "must-not-duplicate.txt" }]));
-    h.backend!.invoke.mockImplementation(async (command: string) => {
+    vi.mocked(h.backend!.invoke).mockImplementation(async (command: string) => {
       if (command === "load_backup_manifest") {
         throw new Error("backup manifest storage unavailable");
       }
