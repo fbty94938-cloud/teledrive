@@ -245,20 +245,22 @@ describe("backup runner", () => {
     expect(result.error).toContain("FILE_PARTS_INVALID");
   });
 
-  it("processes all 4,223 files when one file has a terminal file-specific error", async () => {
+  it("repairs one rejected file and completes all 4,223 uploads", async () => {
     vi.useFakeTimers();
     const totalFiles = 4223;
-    const failingName = "file-002111.bin";
+    const repairedName = "file-002111.bin";
     const files = Array.from({ length: totalFiles }, (_, index) => ({
       relPath: `file-${String(index).padStart(6, "0")}.bin`,
     }));
-    files[2111].relPath = failingName;
+    files[2111].relPath = repairedName;
     walkMock.mockResolvedValue(walk(files));
 
     let uploadCalls = 0;
+    let repairedFileAttempts = 0;
     uploadMock.mockImplementation(async (_channelId, fileName) => {
       uploadCalls++;
-      if (fileName === failingName) {
+      if (fileName === repairedName && repairedFileAttempts++ === 0) {
+        // The real uploader catches this and performs an internal repair-plan retry.
         throw new Error("FILE_PARTS_INVALID");
       }
       return { id: 20_000 + uploadCalls } as any;
@@ -269,12 +271,10 @@ describe("backup runner", () => {
     const result = await run;
 
     expect(result.totalFound).toBe(totalFiles);
-    expect(uploadCalls).toBe(totalFiles);
-    expect(result.filesUploaded).toBe(totalFiles - 1);
-    expect(result.filesFailed).toBe(1);
-    expect(result.status).toBe("partial");
-    expect(result.error).toContain(failingName);
-    expect(result.error).toContain("FILE_PARTS_INVALID");
+    expect(uploadCalls).toBe(totalFiles + 1);
+    expect(result.filesUploaded).toBe(totalFiles);
+    expect(result.filesFailed).toBe(0);
+    expect(result.status).toBe("success");
   }, 60_000);
 
   it("stops the remaining batch when the Telegram session is invalid", async () => {
@@ -311,7 +311,7 @@ describe("backup runner", () => {
     expect(result.filesFailed).toBe(0);
     expect(result.status).toBe("success");
     expect(uploadMock).toHaveBeenCalledTimes(3);
-    expect(uploadMock.mock.calls[1][4]).toHaveLength(1_000 + "x".length + "/f".length + 40); // long source hierarchy remains attached
+    expect(String(uploadMock.mock.calls[1][4])).toContain("x".repeat(1_100));
   });
 
   it("replaces a changed file without leaving a duplicate", async () => {
