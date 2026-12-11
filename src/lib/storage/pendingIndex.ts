@@ -20,18 +20,40 @@ export interface PendingIndexMarker {
   baseSavedAt: number;
   /** Unix ms when the local change was recorded. */
   at: number;
+  /** Exact optimistic snapshot length, added by crash-safe queue writers. */
+  snapshotCount?: number;
+  /** Fingerprint of the exact serialized snapshot; prevents stale-cache replay. */
+  snapshotFingerprint?: string;
 }
 
-export function writePendingMarker(marker: PendingIndexMarker): void {
-  if (typeof localStorage === "undefined") return;
+/**
+ * Deterministic non-cryptographic fingerprint for detecting stale or partial
+ * local cache snapshots. This is an integrity guard, not an authentication hash.
+ */
+export function fingerprintPendingFiles(files: TeleFile[]): string {
+  const text = JSON.stringify(files);
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let i=0; i<text.length; i++) {
+    const code=text.charCodeAt(i);
+    first = Math.imul(first ^ code, 0x01000193) >>> 0;
+    second = Math.imul(second ^ code, 0x85ebca6b) >>> 0;
+  }
+  return `${files.length}:${first.toString(16).padStart(8,"0")}${second.toString(16).padStart(8,"0")}`;
+}
+
+export function writePendingMarker(marker: PendingIndexMarker): boolean {
+  if (typeof localStorage === "undefined") return false;
   try {
     const channelId = canonicalChannelId(marker.channelId);
     localStorage.setItem(
       KEY_PREFIX + channelId,
       JSON.stringify({ ...marker, channelId })
     );
+    return true;
   } catch (err) {
     logger.warn("[pendingIndex] Failed to write marker:", err);
+    return false;
   }
 }
 
@@ -55,10 +77,28 @@ export function readPendingMarker(channelId: string): PendingIndexMarker | null 
       if (typeof parsed.at !== "number" || !Number.isFinite(parsed.at)) {
         continue;
       }
+      const hasCount = parsed.snapshotCount !== undefined;
+      const hasFingerprint = parsed.snapshotFingerprint !== undefined;
+      if (hasCount !== hasFingerprint) continue;
+      if (
+        hasCount &&
+        (!Number.isSafeInteger(parsed.snapshotCount) ||
+          parsed.snapshotCount < 0 ||
+          typeof parsed.snapshotFingerprint !== "string" ||
+          !/^\\d+:[0-9a-f]{16}$/.test(parsed.snapshotFingerprint))
+      ) {
+        continue;
+      }
       return {
         channelId: canonical,
         baseSavedAt: parsed.baseSavedAt,
         at: parsed.at,
+        ...(hasCount
+          ? {
+              snapshotCount: parsed.snapshotCount as number,
+              snapshotFingerprint: parsed.snapshotFingerprint as string,
+            }
+          : {}),
       };
     }
     return null;
@@ -103,6 +143,27 @@ export function resolvePendingIndex(
 ): PendingIndexResolution {
   if (!marker) {
     return { kind: "none", files: loadedFiles, replay: false };
+  }
+
+  // Never replay a cache that cannot be proven to be the exact state captured
+  // by the marker. This is especially important after a crash between marker
+  // write and IndexedDB snapshot completion: prefer the known-good Telegram
+  // catalog over overwriting it with an old/empty/partial local cache.
+  if (marker.snapshotCount !== undefined && marker.snapshotFingerprint !== undefined) {
+    if (
+      cachedFiles.length !== marker.snapshotCount ||
+      fingerprintPendingFiles(cachedFiles) !== marker.snapshotFingerprint
+    ) {
+      return { kind: "discard", files: loadedFiles, replay: false };
+    }
+  } else if (
+    marker.baseSavedAt > 0 &&
+    cachedFiles.length === 0 &&
+    loadedFiles.length > 0
+  ) {
+    // Legacy markers did not fingerprint the cache. An empty local snapshot
+    // cannot safely prove an intentional delete-all operation.
+    return { kind: "discard", files: loadedFiles, replay: false };
   }
 
   if (marker.baseSavedAt > 0) {

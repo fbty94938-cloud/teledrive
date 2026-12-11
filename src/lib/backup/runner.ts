@@ -76,7 +76,6 @@ import { isIndexReady, waitForIndexReady } from "../telegram/indexReadiness";
 import { folderIdForPath, reconstructMissingFolders } from "../storage/metadataStore";
 import { isChannelQueueRateLimited } from "../storage/indexQueue";
 import {
-  getTelegramFloodWaitUntil,
   isTelegramFloodWaitActive,
   recordTelegramFloodWait,
   resetTelegramFloodWaitMemoryForTests,
@@ -112,10 +111,6 @@ const BACKUP_RETRY_MAX_MS = 300_000;
 /** Reset the shared cooldown's in-memory cache between isolated runner tests. */
 export function resetBackupFloodWaitStateForTests(): void {
   resetTelegramFloodWaitMemoryForTests();
-}
-
-function getBackupFloodWaitUntil(channelId: string): number {
-  return getTelegramFloodWaitUntil(channelId);
 }
 
 function isBackupTelegramPaused(channelId: string): boolean {

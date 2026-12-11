@@ -53,6 +53,7 @@ import {
   getTelegramFloodWaitUntil,
   isTelegramFloodWaitActive,
   recordTelegramFloodWait,
+  waitForTelegramFloodWait,
 } from "../telegram/floodWaitGate";
 
 export { IndexNotReadyError } from "../telegram/indexReadiness";
@@ -87,6 +88,7 @@ import {
   writePendingMarker,
   readPendingMarker,
   clearPendingMarker,
+  fingerprintPendingFiles,
 } from "./pendingIndex";
 
 /**
@@ -246,6 +248,8 @@ class ChannelQueue {
   private serverRetryAt = 0;
   /** Remains set through the retry RPC, not just the cooldown timer. */
   private retryPending = false;
+  /** Serializes IndexedDB/cache snapshot writes to the same order as queue entries. */
+  private durabilityBarrier: Promise<void> = Promise.resolve();
 
   /**
    * Cached ids/texts of the live index on Telegram. Lets saves diff chunks and
@@ -395,19 +399,49 @@ class ChannelQueue {
     return this.commitOverride ? this.commitOverride(state) : this.commitOnce(state);
   }
 
+  private queueDurabilitySnapshot(state: TeleFile[], recordPending: boolean): void {
+    if (!recordPending) return;
+    const markerWritten = writePendingMarker({
+      channelId: this.channelId,
+      baseSavedAt: this.known?.epoch ?? 0,
+      at: Date.now(),
+      snapshotCount: state.length,
+      snapshotFingerprint: fingerprintPendingFiles(state),
+    });
+    if (!markerWritten) {
+      void this.log("INDEX_PENDING_MARKER_NOT_DURABLE reason=localStorage_unavailable")
+        .catch(() => {});
+    }
+
+    // Serialize persistence writes. If A is being persisted while B arrives,
+    // B's marker can never accidentally be paired with A's stale cache after
+    // B's write has completed.
+    const persist = this.durabilityBarrier.then(async () => {
+      const persisted = await useFileStore.getState().flushFileCacheNow(state);
+      if (!persisted) {
+        await this.log("INDEX_PENDING_SNAPSHOT_NOT_DURABLE reason=cache_write_failed")
+          .catch(() => {});
+      }
+    });
+    this.durabilityBarrier = persist.catch(async (err) => {
+      await this.log(`INDEX_PENDING_SNAPSHOT_ERROR reason=${errMsg(err)}`).catch(() => {});
+    });
+  }
+
+  private async awaitDurableState(): Promise<void> {
+    while (true) {
+      const observed = this.durabilityBarrier;
+      await observed;
+      if (observed === this.durabilityBarrier) return;
+    }
+  }
+
   enqueue(state: TeleFile[], options: EnqueueOptions = {}): Promise<void> {
     // Record the uncommitted state before anything async can fail. The file
     // cache is flushed synchronously so a crash between here and the Telegram
     // commit still leaves a complete optimistic snapshot on disk.
     const recordPending = options.recordPending ?? true;
-    if (recordPending) {
-      writePendingMarker({
-        channelId: this.channelId,
-        baseSavedAt: this.known?.epoch ?? 0,
-        at: Date.now(),
-      });
-      useFileStore.getState().flushFileCacheNow();
-    }
+    this.queueDurabilitySnapshot(state, recordPending);
 
     // Coalesce: replace any pending entry with the new state. If something is
     // currently inflight (or waiting out a FLOOD_WAIT), this becomes the next
@@ -461,6 +495,7 @@ class ChannelQueue {
    * Telegram ids/texts) so a later manual retry can still commit it.
    */
   async flush(): Promise<{ status: "committed" | "empty" | "failed"; error?: any }> {
+    await this.awaitDurableState();
     if (this.currentServerRetryAt() > Date.now()) {
       return { status: "failed", error: new Error("Telegram catalog cooldown is still active") };
     }
@@ -595,6 +630,13 @@ class ChannelQueue {
         // Pending always wins: it is the newest snapshot. A retrying entry is
         // superseded by it (and resolved so its caller doesn't hang).
         while (this.pending || this.retryingEntry) {
+          await this.awaitDurableState();
+          const serverDeadline = this.currentServerRetryAt();
+          if (serverDeadline > Date.now()) {
+            this.retryPending = true;
+            if (!this.retryTimer) this.waitBeforeRetry(serverDeadline - Date.now());
+            return;
+          }
           if (this.pending && this.retryingEntry) {
             this.retryingEntry.resolve();
             this.retryingEntry = null;
@@ -1206,19 +1248,19 @@ class ChannelQueue {
     const keep = new Set(newIds);
     const toDelete = oldIds.filter((id) => !keep.has(id));
     if (toDelete.length === 0) return;
-    void withTelegramRequestPriority("background", () =>
+    void this.withChannelRequestPriority("background", () =>
       client.deleteMessages(peer, toDelete, { revoke: true })
     )
-      .then(() =>
-        this.log(`INDEX_DELETE_OLD_OK count=${toDelete.length}`)
-      )
-      .catch((err: any) =>
-        this.log(`INDEX_DELETE_OLD_FAIL reason=${errMsg(err)}`)
-      );
+      .then(() => this.log(`INDEX_DELETE_OLD_OK count=${toDelete.length}`))
+      .catch((err: any) => {
+        const seconds = parseFloodWaitSeconds(err);
+        if (seconds !== null) recordTelegramFloodWait(this.channelId, seconds);
+        return this.log(`INDEX_DELETE_OLD_FAIL reason=${errMsg(err)}`);
+      });
   }
 
   private pinChunk(client: any, peer: any, id: number): void {
-    void withTelegramRequestPriority("background", () =>
+    void this.withChannelRequestPriority("background", () =>
       client.invoke(
         new Api.messages.UpdatePinnedMessage({
           peer,
@@ -1227,7 +1269,11 @@ class ChannelQueue {
           silent: true,
         })
       )
-    ).catch((err: any) => this.log(`INDEX_PIN_FAIL reason=${errMsg(err)}`));
+    ).catch((err: any) => {
+      const seconds = parseFloodWaitSeconds(err);
+      if (seconds !== null) recordTelegramFloodWait(this.channelId, seconds);
+      return this.log(`INDEX_PIN_FAIL reason=${errMsg(err)}`);
+    });
   }
 
   private async logOrphans(ids: number[]): Promise<void> {
@@ -1240,8 +1286,32 @@ class ChannelQueue {
    * a timed-out send may still have landed, so a retry can at worst create a
    * harmless orphan, never a corrupted epoch.
    */
+  private async withChannelRequestPriority<T>(
+    priority: "interactive" | "background",
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    while (true) {
+      await waitForTelegramFloodWait(this.channelId);
+      let deferred = false;
+      try {
+        const result = await withTelegramRequestPriority(priority, () => {
+          if (isTelegramFloodWaitActive(this.channelId)) {
+            deferred = true;
+            return Promise.resolve(undefined as T);
+          }
+          return operation();
+        });
+        if (!deferred) return result;
+      } catch (err) {
+        const seconds = parseFloodWaitSeconds(err);
+        if (seconds !== null) recordTelegramFloodWait(this.channelId, seconds);
+        throw err;
+      }
+    }
+  }
+
   private async rpc<T>(fn: () => Promise<T>, label: string): Promise<T> {
-    const prioritized = () => withTelegramRequestPriority("interactive", fn);
+    const prioritized = () => this.withChannelRequestPriority("interactive", fn);
     try {
       return await prioritized();
     } catch (err: any) {

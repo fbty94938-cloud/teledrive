@@ -177,8 +177,8 @@ export function hasCachedFilesHint(channelId?: string | null): boolean {
 export function syncSmallCacheFallback(
   files: TeleFile[],
   channelId?: string | null
-): void {
-  if (typeof localStorage === "undefined") return;
+): boolean {
+  if (typeof localStorage === "undefined") return false;
   const { hintKey, legacyKey } = cacheKeysFor(channelId);
   setHintSafe(files.length > 0, hintKey);
 
@@ -186,33 +186,42 @@ export function syncSmallCacheFallback(
     try {
       localStorage.removeItem(legacyKey);
     } catch {
-      // Ignore cleanup errors
+      // IndexedDB is authoritative for large catalogs.
     }
-    return;
+    return false;
   }
 
   try {
     localStorage.setItem(legacyKey, JSON.stringify(files));
+    return true;
   } catch {
     try {
       localStorage.removeItem(legacyKey);
     } catch {
-      // Ignore cleanup errors
+      // Ignore cleanup errors.
     }
+    return false;
   }
 }
 
+/**
+ * Persists an exact file snapshot. True means the authoritative cache used on
+ * bootstrap accepted this snapshot. When IndexedDB is enabled, a successful
+ * localStorage fallback alone is insufficient because bootstrap prefers IDB.
+ */
 export async function saveCachedFilesSnapshot(
   files: TeleFile[],
   channelId?: string | null
-): Promise<void> {
+): Promise<boolean> {
   const { idbKey } = cacheKeysFor(channelId);
-  syncSmallCacheFallback(files, channelId);
-  if (!hasIndexedDb()) return;
+  const fallbackPersisted = syncSmallCacheFallback(files, channelId);
+  if (!hasIndexedDb()) return fallbackPersisted;
   try {
     await withIdbStore("readwrite", (store) => store.put(files, idbKey));
+    return true;
   } catch (err) {
     logger.warn("[localIndexCache] Failed to save snapshot to IndexedDB:", err);
+    return false;
   }
 }
 

@@ -82,7 +82,7 @@ class FakeClient {
 
   async invoke(request?: any) {
     if (request instanceof Api.messages.SendMessage) {
-      const randomId = request.randomId.toString();
+      const randomId = String(request.randomId ?? "");
       this.sendCount++;
       this.calls.push({ op: "send", text: request.message, parseMode: false, randomId });
       const existing = this.sentByRandomId.get(randomId);
