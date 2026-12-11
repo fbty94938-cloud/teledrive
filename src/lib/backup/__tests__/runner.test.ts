@@ -9,7 +9,7 @@ import { runBackup } from "../runner";
 import { isWslNetworkPath } from "../sourceFolders";
 import { walkSourceFolders } from "../walker";
 import { uploadFileToTelegram } from "../../telegram/uploader";
-import { enqueueSave } from "../../storage/indexQueue";
+import { enqueueSave, isChannelQueueRateLimited } from "../../storage/indexQueue";
 import { isIndexReady, waitForIndexReady } from "../../telegram/indexReadiness";
 import { deleteMessages } from "../telegramOps";
 import {
@@ -32,6 +32,7 @@ const h = vi.hoisted(() => ({
   connectionStates: [] as boolean[],
   connectionErrors: [] as Error[],
   connectionCalls: 0,
+  catalogRateLimited: false,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -92,7 +93,7 @@ vi.mock("../../secure/deviceInfo", () => ({
 }));
 vi.mock("../../storage/indexQueue", () => ({
   enqueueSave: vi.fn(async () => {}),
-  isChannelQueueRateLimited: vi.fn(() => false),
+  isChannelQueueRateLimited: vi.fn(() => h.catalogRateLimited),
 }));
 vi.mock("../../telegram/indexReadiness", () => ({
   isIndexReady: vi.fn(() => true),
@@ -528,6 +529,32 @@ describe("backup runner", () => {
 
     expect(result.deviceRoot).toBe("/TeleDrive Backups/Old Name (macos)");
     expect(uploadMock.mock.calls[0][4]).toBe("/TeleDrive Backups/Old Name (macos)/root");
+  });
+
+  it("pauses new file uploads until the Telegram catalog queue clears its flood-wait", async () => {
+    vi.useFakeTimers();
+    h.catalogRateLimited = true;
+    walkMock.mockResolvedValue(walk([
+      { relPath: "first.txt" },
+      { relPath: "second.txt" },
+    ]));
+    uploadMock.mockResolvedValue({ id: 9301 } as any);
+
+    const run = runBackup({ triggeredBy: "manual" });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(uploadMock).not.toHaveBeenCalled();
+
+    h.catalogRateLimited = false;
+    await vi.advanceTimersByTimeAsync(1_000);
+    const result = await run;
+
+    expect(result.filesUploaded).toBe(2);
+    expect(result.status).toBe("success");
+    expect(uploadMock).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
   });
 
   it("waits for Telegram to reconnect before beginning the backup", async () => {
