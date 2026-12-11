@@ -119,6 +119,8 @@ const HARD_PATTERNS: RegExp[] = [
 ];
 
 export function isHardError(err: any): boolean {
+  // Cancellation is a terminal control-flow signal, never a retryable network fault.
+  if (err?.name === "AbortError" || err?.code === "ABORT_ERR") return true;
   const msg: string =
     typeof err === "string"
       ? err
