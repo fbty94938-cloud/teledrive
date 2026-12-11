@@ -119,7 +119,7 @@ async function searchStorageChannelInDialogs(): Promise<DialogSearchResult> {
   // 0 = main folder, 1 = archive. Scan both before concluding it's absent.
   for (const folder of [0, 1]) {
     try {
-      const dialogs = await client.getDialogs({ folder });
+      const dialogs = await withTelegramRequestPriority("background", () => client.getDialogs({ folder }));
       for (const dialog of dialogs) {
         if (
           matchesStorageChannelTitle(dialog.title) &&
@@ -169,7 +169,7 @@ export async function ensureStorageChannel(phone: string): Promise<string> {
   if (channelId) {
     const canonical = canonicalChannelId(channelId);
     try {
-      const peer = await client.getEntity(canonical);
+      const peer = await withTelegramRequestPriority("interactive", () => client.getEntity(canonical));
       if (peer) {
         if (canonical !== channelId) {
           await saveSecret(phoneKey, canonical);
@@ -191,7 +191,7 @@ export async function ensureStorageChannel(phone: string): Promise<string> {
     if (legacyId) {
       const canonical = canonicalChannelId(legacyId);
       try {
-        const peer = await client.getEntity(canonical);
+        const peer = await withTelegramRequestPriority("interactive", () => client.getEntity(canonical));
         if (peer) {
           // Migrate: write under the phone-specific key so future lookups are fast
           await saveSecret(phoneKey, canonical);
@@ -227,13 +227,13 @@ export async function ensureStorageChannel(phone: string): Promise<string> {
 
   // ── 4. Create a new private channel (first-ever login for this account) ──
   try {
-    const result = await client.invoke(
+    const result = await withTelegramRequestPriority("interactive", () => client.invoke(
       new Api.channels.CreateChannel({
         title: STORAGE_CHANNEL_TITLE,
         about: "Private storage channel managed by TeleDrive. Do not delete or modify pinned messages.",
         broadcast: true,
       })
-    );
+    ));
 
     const chats = (result as any).chats || [];
     const channel = chats[0];
@@ -318,7 +318,7 @@ export async function listEligibleStorageChannels(): Promise<EligibleChannel[]> 
 
   for (const folder of [0, 1]) {
     try {
-      const dialogs = await client.getDialogs({ folder });
+      const dialogs = await withTelegramRequestPriority("interactive", () => client.getDialogs({ folder }));
       for (const dialog of dialogs) {
         if (!dialog.isChannel && !dialog.isGroup && dialog.entity?.className !== "Channel" && dialog.entity?.className !== "Chat") {
           continue;
@@ -358,7 +358,7 @@ export async function setCustomStorageChannel(
   const client = getClient();
   const target = parseChannelInput(channelInput);
 
-  const peer = await client.getEntity(target);
+  const peer = await withTelegramRequestPriority("interactive", () => client.getEntity(target));
   if (!peer) {
     throw new Error("Channel not found. Make sure the channel exists and you have access.");
   }
