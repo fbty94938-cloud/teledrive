@@ -269,6 +269,10 @@ export async function* iteratePipelinedDownloadParts(
             concurrencyCeiling,
             floodSecs * 1000,
           );
+          // Do not consume a global Telegram request slot while honoring the
+          // server cooldown. Other channels' interactive traffic must proceed.
+          releaseSlot?.();
+          releaseSlot = undefined;
           const waitMs = floodSecs * 1000;
           await sleep(waitMs);
           continue;
@@ -279,6 +283,8 @@ export async function* iteratePipelinedDownloadParts(
         }
         if (err?.errorMessage === "TIMEOUT" && !timedOutOnce) {
           timedOutOnce = true;
+          releaseSlot?.();
+          releaseSlot = undefined;
           await sleep(500);
           continue;
         }
@@ -293,6 +299,8 @@ export async function* iteratePipelinedDownloadParts(
             "download",
             concurrencyCeiling,
           );
+          releaseSlot?.();
+          releaseSlot = undefined;
           try {
             // Force reconstruction: ensureConnected can return a half-dead
             // client when GramJS still reports connected=true.
