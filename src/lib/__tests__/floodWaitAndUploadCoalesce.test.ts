@@ -3,7 +3,6 @@ import {
   parseFloodWaitSeconds,
   clampFloodWait,
   computeRetryDelay,
-  FLOOD_WAIT_CAP_SECONDS,
 } from "../telegram/rateLimit";
 import { chunkFiles, chunkFilesStable } from "../storage/indexQueue";
 import type { TeleFile } from "../types";
@@ -18,12 +17,12 @@ describe("FLOOD_WAIT rate limiting & cooldown calculations", () => {
     expect(parseFloodWaitSeconds(new Error("Random network timeout"))).toBeNull();
   });
 
-  it("respects high flood wait durations up to 300s without prematurely clamping to 30s", () => {
-    expect(FLOOD_WAIT_CAP_SECONDS).toBe(300);
+  it("preserves the full Telegram-requested FloodWait duration", () => {
     expect(clampFloodWait(97)).toBe(97);
     expect(clampFloodWait(176)).toBe(176);
     expect(clampFloodWait(299)).toBe(299);
-    expect(clampFloodWait(500)).toBe(300); // capped at 300s
+    expect(clampFloodWait(500)).toBe(500);
+    expect(clampFloodWait(596)).toBe(596);
   });
 
   it("computeRetryDelay respects Telegram's exact cooldown seconds so retries do not fail prematurely", () => {

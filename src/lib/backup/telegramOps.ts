@@ -1,6 +1,6 @@
 import { getReadyClient } from "../telegram/client";
 import { resolveChannelInputPeer } from "../storage/metadataStore";
-import { withTelegramRequestPriority } from "../telegram/networkTuning";
+import { withTelegramChannelRequest } from "../telegram/channelRequest";
 
 /** Delete a set of messages from the storage channel (best-effort caller). */
 export async function deleteMessages(
@@ -11,7 +11,7 @@ export async function deleteMessages(
   if (unique.length === 0) return;
   const client = await getReadyClient();
   const peer = await resolveChannelInputPeer(channelId, client, "background");
-  await withTelegramRequestPriority("background", () =>
+  await withTelegramChannelRequest(channelId, "background", () =>
     client.deleteMessages(peer, unique, { revoke: true }),
   );
 }

@@ -406,12 +406,23 @@ export class TelegramNetworkTuner {
   ): void {
     const existing = this.cooldownTimers.get(direction);
     if (existing) clearTimeout(existing);
-    const timer = setTimeout(() => {
+    const maxTimerDelay = 2_147_000_000;
+    const scheduleNext = () => {
+      const remaining = cooldownUntil - Date.now();
+      if (remaining > 0) {
+        const timer = setTimeout(scheduleNext, Math.min(remaining, maxTimerDelay));
+        this.cooldownTimers.set(direction, timer);
+        return;
+      }
       this.cooldownTimers.delete(direction);
       const state = this.states.get(direction);
       if (state && state.cooldownUntil <= Date.now()) state.cooldownUntil = 0;
       this.drainSlotQueue();
-    }, Math.max(0, cooldownUntil - Date.now()));
+    };
+    const timer = setTimeout(scheduleNext, Math.min(
+      Math.max(0, cooldownUntil - Date.now()),
+      maxTimerDelay,
+    ));
     this.cooldownTimers.set(direction, timer);
   }
 

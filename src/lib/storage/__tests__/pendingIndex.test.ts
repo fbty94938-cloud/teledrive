@@ -6,6 +6,7 @@ import {
   readPendingMarker,
   clearPendingMarker,
   resolvePendingIndex,
+  fingerprintPendingFiles,
   type PendingIndexMarker,
 } from "../pendingIndex";
 import {
@@ -81,10 +82,26 @@ afterEach(() => {
 
 describe("pending index marker", () => {
   it("round-trips and isolates markers per channel", () => {
-    writePendingMarker(marker({ channelId: "a", baseSavedAt: 10 }));
-    writePendingMarker(marker({ channelId: "b", baseSavedAt: 20 }));
+    const firstSnapshot = [file("a-file")];
+    const secondSnapshot = [file("b-file")];
+    expect(writePendingMarker(marker({
+      channelId: "a",
+      baseSavedAt: 10,
+      snapshotCount: firstSnapshot.length,
+      snapshotFingerprint: fingerprintPendingFiles(firstSnapshot),
+    }))).toBe(true);
+    writePendingMarker(marker({
+      channelId: "b",
+      baseSavedAt: 20,
+      snapshotCount: secondSnapshot.length,
+      snapshotFingerprint: fingerprintPendingFiles(secondSnapshot),
+    }));
 
-    expect(readPendingMarker("a")?.baseSavedAt).toBe(10);
+    expect(readPendingMarker("a")).toMatchObject({
+      baseSavedAt: 10,
+      snapshotCount: 1,
+      snapshotFingerprint: fingerprintPendingFiles(firstSnapshot),
+    });
     expect(readPendingMarker("b")?.baseSavedAt).toBe(20);
     expect(readPendingMarker("missing")).toBeNull();
 
@@ -101,6 +118,45 @@ describe("pending index marker", () => {
       JSON.stringify({ channelId: CHANNEL, baseSavedAt: -1, at: 1 })
     );
     expect(readPendingMarker(CHANNEL)).toBeNull();
+  });
+
+  it("refuses to replay a stale or partial cache that does not match its marker", () => {
+    const loaded = [file("known-good-remote")];
+    const markerWithExpectedSnapshot = marker({
+      baseSavedAt: 5000,
+      snapshotCount: 1,
+      snapshotFingerprint: fingerprintPendingFiles([file("new-local")]),
+    });
+
+    const emptyCache = resolvePendingIndex(
+      markerWithExpectedSnapshot,
+      [],
+      loaded,
+      4000,
+    );
+    const staleCache = resolvePendingIndex(
+      markerWithExpectedSnapshot,
+      [file("old-local")],
+      loaded,
+      4000,
+    );
+
+    expect(emptyCache).toMatchObject({ kind: "discard", replay: false, files: loaded });
+    expect(staleCache).toMatchObject({ kind: "discard", replay: false, files: loaded });
+  });
+
+  it("allows an intentional empty snapshot only when its fingerprint matches", () => {
+    const loaded = [file("known-good-remote")];
+    const empty = marker({
+      baseSavedAt: 5000,
+      snapshotCount: 0,
+      snapshotFingerprint: fingerprintPendingFiles([]),
+    });
+    expect(resolvePendingIndex(empty, [], loaded, 4000)).toMatchObject({
+      kind: "keep-cache",
+      replay: true,
+      files: [],
+    });
   });
 
   it("keeps the cache when the marker base is newer than the loaded epoch", () => {
@@ -155,15 +211,22 @@ describe("queue pending-marker integration", () => {
   it("writes the marker on enqueue (with the flushed cache) and clears it after commit", async () => {
     const files = [file("local")];
     useFileStore.setState({ files });
-    setCommitImplForTests(CHANNEL, async () => {});
+    let commitObservedDurableSnapshot = false;
+    setCommitImplForTests(CHANNEL, async () => {
+      const written = readPendingMarker(CHANNEL);
+      const cached = JSON.parse(localStorage.getItem(`teledrive_cached_files:${CHANNEL}`) ?? "[]") as TeleFile[];
+      commitObservedDurableSnapshot =
+        written?.snapshotCount === files.length &&
+        written?.snapshotFingerprint === fingerprintPendingFiles(files) &&
+        fingerprintPendingFiles(cached) === written?.snapshotFingerprint;
+    });
 
     const saving = enqueueSave(CHANNEL, files);
     const written = readPendingMarker(CHANNEL);
     expect(written?.baseSavedAt).toBe(1000);
     expect(written?.at).toBeGreaterThan(0);
-    expect(localStorage.getItem("teledrive_cached_files")).toContain("local");
-
     await saving;
+    expect(commitObservedDurableSnapshot).toBe(true);
     expect(readPendingMarker(CHANNEL)).toBeNull();
   });
 

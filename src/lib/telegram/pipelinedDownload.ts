@@ -1,6 +1,12 @@
 import bigInt from "big-integer";
 import { Api, errors, utils } from "telegram";
-import { parseFloodWaitSeconds, FLOOD_WAIT_CAP_SECONDS } from "./rateLimit";
+import { parseFloodWaitSeconds } from "./rateLimit";
+import {
+  isTelegramFloodWaitActive,
+  recordTelegramFloodWait,
+  waitForTelegramFloodWait,
+} from "./floodWaitGate";
+import { withTelegramChannelRequest } from "./channelRequest";
 import {
   observeTelegramRequestLatency,
   telegramNetworkTuner,
@@ -17,6 +23,7 @@ export interface PipelinedDownloadOptions {
   media: any;
   peer?: any;
   messageId?: number;
+  channelId?: string;
   /** Wire size of this single Telegram document/segment if already known. */
   fileSize?: number;
   /** Inclusive start byte offset within this segment (default 0). */
@@ -46,7 +53,20 @@ function toNum(val: any): number {
 }
 
 function sleep(ms: number): Promise<void> {
-  return ms <= 0 ? Promise.resolve() : new Promise((r) => setTimeout(r, ms));
+  if (ms <= 0) return Promise.resolve();
+  const deadline = Date.now() + ms;
+  const maxTimerDelay = 2_147_000_000;
+  return new Promise((resolve) => {
+    const scheduleNext = () => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        resolve();
+        return;
+      }
+      setTimeout(scheduleNext, Math.min(remaining, maxTimerDelay));
+    };
+    scheduleNext();
+  });
 }
 
 function normalizeRequestSize(size?: number): number {
@@ -136,13 +156,16 @@ export async function* iteratePipelinedDownloadParts(
       msgData: peer && messageId ? [peer, messageId] : undefined,
     });
     let offset = startAlignedPart * requestSize;
-    for await (const raw of iterator) {
-      if (signal?.aborted) {
+    const sequential = iterator[Symbol.asyncIterator]();
+    while (true) {
+      if (signal?.aborted) throw new DOMException("Download aborted", "AbortError");
+      if (waitWhilePaused && !(await waitWhilePaused())) return;
+      if (opts.channelId && !(await waitForTelegramFloodWait(opts.channelId, signal))) {
         throw new DOMException("Download aborted", "AbortError");
       }
-      if (waitWhilePaused && !(await waitWhilePaused())) {
-        return;
-      }
+      const next = await sequential.next();
+      if (next.done) break;
+      const raw = next.value;
       const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
       const sliced = slicePartToRequestedRange(
         bytes,
@@ -184,11 +207,10 @@ export async function* iteratePipelinedDownloadParts(
     if (!refreshPromise) {
       refreshPromise = (async () => {
         try {
-          const msgs = await withTelegramRequestPriority(
-            "interactive",
-            () => activeClient.getMessages(peer, { ids: [messageId] }),
-            signal,
-          );
+          const request = () => activeClient.getMessages(peer, { ids: [messageId] });
+          const msgs = opts.channelId
+            ? await withTelegramChannelRequest(opts.channelId, "interactive", request, signal)
+            : await withTelegramRequestPriority("interactive", request, signal);
           const refreshedMsg = Array.isArray(msgs) ? msgs[0] : null;
           if (refreshedMsg?.media) {
             const nextInfo = utils.getFileInfo(refreshedMsg.media);
@@ -220,7 +242,15 @@ export async function* iteratePipelinedDownloadParts(
 
       let releaseSlot: (() => void) | undefined;
       try {
+        if (opts.channelId && !(await waitForTelegramFloodWait(opts.channelId, signal))) {
+          throw new DOMException("Download aborted", "AbortError");
+        }
         releaseSlot = await telegramNetworkTuner.acquire("download", signal);
+        if (opts.channelId && isTelegramFloodWaitActive(opts.channelId)) {
+          releaseSlot();
+          releaseSlot = undefined;
+          continue;
+        }
         const requestStartedAt = Date.now();
         // Resolve sender and invoke against the current client inside the
         // retry boundary. A transport rebuild replaces TelegramClient; a
@@ -239,9 +269,10 @@ export async function* iteratePipelinedDownloadParts(
           throw new Error("CDN file redirects are not supported.");
         }
         const rawBytes = result?.bytes;
-        const bytes = rawBytes instanceof Uint8Array
-          ? rawBytes
-          : new Uint8Array(rawBytes ?? []);
+        // GramJS can expose Node Buffer instances, which extend Uint8Array
+        // but retain a distinct constructor/prototype. Normalize to a plain
+        // Uint8Array so callers and comparisons see a stable byte type.
+        const bytes = new Uint8Array(rawBytes ?? []);
         const requestLatencyMs = Date.now() - requestStartedAt;
         activeConcurrency = telegramNetworkTuner.recordSuccess(
           "download",
@@ -264,13 +295,18 @@ export async function* iteratePipelinedDownloadParts(
         }
         const floodSecs = parseFloodWaitSeconds(err);
         if (floodSecs !== null) {
+          if (opts.channelId) recordTelegramFloodWait(opts.channelId, floodSecs);
           activeConcurrency = telegramNetworkTuner.recordCongestion(
             "download",
             concurrencyCeiling,
-            Math.min(floodSecs, FLOOD_WAIT_CAP_SECONDS) * 1000,
+            floodSecs * 1000,
           );
-          const waitMs = Math.min(floodSecs, FLOOD_WAIT_CAP_SECONDS) * 1000;
-          await sleep(waitMs);
+          // Do not consume a global Telegram request slot while honoring the
+          // server cooldown. Other channels' interactive traffic must proceed.
+          releaseSlot?.();
+          releaseSlot = undefined;
+          if (opts.channelId) await waitForTelegramFloodWait(opts.channelId, signal);
+          else await sleep(floodSecs * 1000);
           continue;
         }
         if (err?.errorMessage === "FILEREF_UPGRADE_NEEDED" && !refreshedRef) {
@@ -279,6 +315,8 @@ export async function* iteratePipelinedDownloadParts(
         }
         if (err?.errorMessage === "TIMEOUT" && !timedOutOnce) {
           timedOutOnce = true;
+          releaseSlot?.();
+          releaseSlot = undefined;
           await sleep(500);
           continue;
         }
@@ -293,6 +331,8 @@ export async function* iteratePipelinedDownloadParts(
             "download",
             concurrencyCeiling,
           );
+          releaseSlot?.();
+          releaseSlot = undefined;
           try {
             // Force reconstruction: ensureConnected can return a half-dead
             // client when GramJS still reports connected=true.

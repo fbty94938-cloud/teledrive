@@ -5,7 +5,7 @@ import {
   resetBackupTestState,
   type MemoryBackend,
 } from "./helpers";
-import { runBackup } from "../runner";
+import { runBackup, resetBackupFloodWaitStateForTests } from "../runner";
 import { isWslNetworkPath } from "../sourceFolders";
 import { walkSourceFolders } from "../walker";
 import { uploadFileToTelegram } from "../../telegram/uploader";
@@ -32,6 +32,7 @@ const h = vi.hoisted(() => ({
   connectionStates: [] as boolean[],
   connectionErrors: [] as Error[],
   connectionCalls: 0,
+  catalogRateLimited: false,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -92,7 +93,7 @@ vi.mock("../../secure/deviceInfo", () => ({
 }));
 vi.mock("../../storage/indexQueue", () => ({
   enqueueSave: vi.fn(async () => {}),
-  isChannelQueueRateLimited: vi.fn(() => false),
+  isChannelQueueRateLimited: vi.fn(() => h.catalogRateLimited),
 }));
 vi.mock("../../telegram/indexReadiness", () => ({
   isIndexReady: vi.fn(() => true),
@@ -149,11 +150,13 @@ beforeEach(() => {
   // Restore real timers before starting a new worker-pool/backup run.
   vi.useRealTimers();
   resetBackupTestState();
+  resetBackupFloodWaitStateForTests();
   h.liveIds = null;
   h.platform = "desktop";
   h.connectionStates = [];
   h.connectionErrors = [];
   h.connectionCalls = 0;
+  h.catalogRateLimited = false;
   vi.mocked(restoreSession).mockReset();
   vi.mocked(restoreSession).mockResolvedValue(true);
   vi.unstubAllGlobals();
@@ -530,6 +533,133 @@ describe("backup runner", () => {
     expect(uploadMock.mock.calls[0][4]).toBe("/TeleDrive Backups/Old Name (macos)/root");
   });
 
+  it("pauses new file uploads until the Telegram catalog queue clears its flood-wait", async () => {
+    vi.useFakeTimers();
+    h.catalogRateLimited = true;
+    walkMock.mockResolvedValue(walk([
+      { relPath: "first.txt" },
+      { relPath: "second.txt" },
+    ]));
+    uploadMock.mockResolvedValue({ id: 9301 } as any);
+
+    const run = runBackup({ triggeredBy: "manual" });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(uploadMock).not.toHaveBeenCalled();
+
+    h.catalogRateLimited = false;
+    await vi.advanceTimersByTimeAsync(1_000);
+    const result = await run;
+
+    expect(result.filesUploaded).toBe(2);
+    expect(result.status).toBe("success");
+    expect(uploadMock).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+
+  it("pauses every remaining backup worker after one upload receives Telegram FLOOD_WAIT", async () => {
+    vi.useFakeTimers();
+    const stored = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, String(value)),
+      removeItem: (key: string) => { stored.delete(key); },
+    });
+    walkMock.mockResolvedValue(walk([
+      { relPath: "first.txt" },
+      { relPath: "second.txt" },
+      { relPath: "third.txt" },
+    ]));
+
+    const started: string[] = [];
+    uploadMock.mockImplementation(async (...args: any[]) => {
+      const fileName = String(args[1]);
+      const onRetry = args[6] as ((event: any) => void) | undefined;
+      started.push(fileName);
+      if (fileName === "first.txt") {
+        onRetry?.({
+          attempt: 1,
+          maxAttempts: 5,
+          waitMs: 2_000,
+          floodSeconds: 2,
+          label: "SaveFilePart(0)",
+          error: new Error("FLOOD_WAIT_2"),
+        });
+      }
+      return { id: 9_500 + started.length } as any;
+    });
+
+    const run = runBackup({ triggeredBy: "manual" });
+    for (let i = 0; i < 30 && !started.includes("first.txt"); i++) await Promise.resolve();
+    expect(started).toContain("first.txt");
+    const startedBeforeCooldown = started.length;
+
+    // The first worker's upload FloodWait is shared with every worker.
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(started).toHaveLength(startedBeforeCooldown);
+
+    await vi.advanceTimersByTimeAsync(1_500);
+    const result = await run;
+
+    expect(result.status).toBe("success");
+    expect(result.filesUploaded).toBe(3);
+    expect(started).toHaveLength(3);
+    expect(new Set(started)).toEqual(new Set(["first.txt", "second.txt", "third.txt"]));
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("shares an exhausted file-part FloodWait with sibling workers before retrying the file", async () => {
+    vi.useFakeTimers();
+    const stored = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, String(value)),
+      removeItem: (key: string) => { stored.delete(key); },
+    });
+    walkMock.mockResolvedValue(walk([
+      { relPath: "first.txt" },
+      { relPath: "second.txt" },
+      { relPath: "third.txt" },
+    ]));
+
+    const started: string[] = [];
+    let firstAttempts = 0;
+    uploadMock.mockImplementation(async (...args: any[]) => {
+      const fileName = String(args[1]);
+      started.push(fileName);
+      if (fileName === "first.txt" && firstAttempts++ === 0) {
+        // Model the uploader exhausting its inner retries: the final error
+        // reaches runBackup's catch path without a last onRetry callback.
+        throw new Error("[SaveFilePart] Failed after 5 attempts: A wait of 2 seconds is required");
+      }
+      return { id: 9_700 + started.length } as any;
+    });
+
+    const run = runBackup({ triggeredBy: "manual" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(started).toContain("first.txt");
+    const beforeDeadline = started.length;
+
+    // The sibling worker may already have started, but no further file or
+    // retry is allowed to start while the shared deadline remains active.
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(started).toHaveLength(beforeDeadline);
+
+    await vi.advanceTimersByTimeAsync(1_500);
+    const result = await run;
+
+    expect(result.status).toBe("success");
+    expect(result.filesUploaded).toBe(3);
+    expect(firstAttempts).toBe(2);
+    expect(started.filter((name) => name === "first.txt")).toHaveLength(2);
+    expect(new Set(started)).toEqual(new Set(["first.txt", "second.txt", "third.txt"]));
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
   it("waits for Telegram to reconnect before beginning the backup", async () => {
     vi.useFakeTimers();
     h.connectionStates = [false, false, true];
@@ -578,9 +708,9 @@ describe("backup runner", () => {
       return null;
     });
 
-    await expect(runBackup({ triggeredBy: "manual" })).rejects.toThrow(
-      /paused to prevent duplicate uploads/i,
-    );
+    const result = await runBackup({ triggeredBy: "manual" });
+    expect(result.status).toBe("failed");
+    expect(result.error).toMatch(/could not be verified|manifest/i);
     expect(uploadMock).not.toHaveBeenCalled();
   });
 

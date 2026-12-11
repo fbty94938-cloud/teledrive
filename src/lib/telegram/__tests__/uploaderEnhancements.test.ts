@@ -48,6 +48,7 @@ import {
   resetCachedPremiumStatus,
   UPLOAD_CHUNK_SIZE,
   uploadFileToTelegram,
+  detectAccountIsPremium,
   validateUploadSizeForAccount,
 } from "../uploader";
 
@@ -88,6 +89,17 @@ describe("validateUploadSizeForAccount", () => {
 });
 
 describe("uploadFileToTelegram enhancements", () => {
+  it("propagates backup preflight FloodWait instead of swallowing it as unknown Premium status", async () => {
+    const flood = new Error("A wait of 596 seconds is required");
+    getMeMock.mockRejectedValueOnce(flood);
+
+    await expect(
+      detectAccountIsPremium({
+        backupUploadId: "tdb_preflight_flood",
+      }),
+    ).rejects.toBe(flood);
+  });
+
   it("rejects pre-flight when non-Premium account exceeds ~2 GB without uploading chunks", async () => {
     getMeMock.mockResolvedValueOnce({ premium: false });
     const overFreeSize = FREE_MAX_FILE_PARTS * UPLOAD_CHUNK_SIZE + 512;
@@ -110,6 +122,52 @@ describe("uploadFileToTelegram enhancements", () => {
 
     expect(invokeMock).not.toHaveBeenCalled();
     expect(sendFileMock).not.toHaveBeenCalled();
+  });
+
+  it("holds backup part and finalize requests until the catalog cooldown clears", async () => {
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    const fakeFile = new File([payload], "catalog-paused.txt", { type: "text/plain" });
+    let releasePermit!: () => void;
+    let markWaiting!: () => void;
+    let released = false;
+    const blocked = new Promise<void>((resolve) => { releasePermit = resolve; });
+    const waiting = new Promise<void>((resolve) => { markWaiting = resolve; });
+    const waitForTelegramUploadPermit = vi.fn(async () => {
+      if (released) return;
+      markWaiting();
+      await blocked;
+    });
+
+    const run = uploadFileToTelegram(
+      "-100123",
+      "catalog-paused.txt",
+      payload.length,
+      fakeFile,
+      "/Backup",
+      undefined,
+      undefined,
+      false,
+      null,
+      {
+        backupUploadId: "tdb_catalog_pause",
+        checkpointKey: "backup-catalog-pause",
+        waitForTelegramUploadPermit,
+      },
+    );
+
+    await waiting;
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(sendFileMock).not.toHaveBeenCalled();
+    // A paused upload must not keep a shared scheduler slot occupied.
+    expect(telegramNetworkTuner.diagnostics().activeRequests).toBe(0);
+
+    released = true;
+    releasePermit();
+    await run;
+
+    // One part, peer resolution, and final SendMedia each acquire a permit.
+    expect(waitForTelegramUploadPermit).toHaveBeenCalledTimes(3);
+    expect(invokeMock).toHaveBeenCalled();
   });
 
   it("pipelines big-file chunks (>10 MB), keeps SHA-256 deterministic, and passes thumb to sendFile", async () => {

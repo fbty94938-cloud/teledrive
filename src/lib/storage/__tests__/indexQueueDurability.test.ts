@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { useFileStore } from "../../../stores/fileStore";
 import {
   enqueueSave,
+  isChannelQueueRateLimited,
   retryQueue,
   resumePendingIndexWrites,
   resetQueuesForTests,
@@ -10,6 +11,7 @@ import {
   IndexNotReadyError,
 } from "../indexQueue";
 import { isCurrentOptimisticState } from "../../../hooks/useFileActions";
+import { writePendingMarker, clearPendingMarker } from "../pendingIndex";
 import type { TeleFile } from "../../types";
 
 const CHANNEL = "chan_queue_test";
@@ -36,6 +38,15 @@ function committedStates(calls: TeleFile[][]): string[][] {
   return calls.map((files) => files.map((f) => f.id));
 }
 
+function stubPendingIndexStorage(): void {
+  const values = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, String(value)),
+    removeItem: (key: string) => { values.delete(key); },
+  });
+}
+
 beforeEach(() => {
   resetQueuesForTests();
   useFileStore.setState({
@@ -52,10 +63,182 @@ beforeEach(() => {
 afterEach(() => {
   vi.clearAllTimers();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   resetQueuesForTests();
 });
 
 describe("IndexQueue integrity", () => {
+  it("keeps backup paused while a durable catalog replay marker survives an app restart", () => {
+    // There is no in-memory queue, FloodWait timer, or server deadline here.
+    // The pending marker alone means the local catalog still needs replay.
+    const stored = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, String(value)),
+      removeItem: (key: string) => { stored.delete(key); },
+    });
+    writePendingMarker({
+      channelId: CHANNEL,
+      baseSavedAt: 10,
+      at: Date.now(),
+    });
+
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    // Bootstrap may prove the remote epoch already contains the change and
+    // discard the marker without creating a queue entry.
+    clearPendingMarker(CHANNEL);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
+  it("closes the gate until the optimistic catalog snapshot commits", async () => {
+    stubPendingIndexStorage();
+    let finishCommit!: () => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    setCommitImplForTests(CHANNEL, async () => {
+      markStarted();
+      await new Promise<void>((resolve) => { finishCommit = resolve; });
+    });
+
+    const saved = enqueueSave(CHANNEL, [A]);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+    await started;
+
+    finishCommit();
+    await expect(saved).resolves.toBeUndefined();
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
+
+  it("does not replay the catalog before the persisted Telegram deadline after restart", async () => {
+    vi.useFakeTimers();
+    const stored = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, String(value)),
+      removeItem: (key: string) => { stored.delete(key); },
+    });
+    const retryAt = Date.now() + 596_000;
+    localStorage.setItem(`teledrive_index_flood_until:${CHANNEL}`, String(retryAt));
+
+    // Simulate a fresh app process: the queue does not exist in memory yet.
+    // The status query itself must rehydrate the persisted server deadline.
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+    const commit = vi.fn(async () => {});
+    setCommitImplForTests(CHANNEL, commit);
+    const saved = enqueueSave(CHANNEL, [A]);
+
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(commit).not.toHaveBeenCalled();
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(297_000);
+    await expect(saved).resolves.toBeUndefined();
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
+  it("honors Telegram catalog FloodWaits longer than five minutes", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    setCommitImplForTests(CHANNEL, async () => {
+      calls++;
+      if (calls === 1) throw new Error("A wait of 596 seconds is required");
+    });
+
+    const saved = enqueueSave(CHANNEL, [A]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(calls).toBe(1);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(297_000);
+    await expect(saved).resolves.toBeUndefined();
+    expect(calls).toBe(2);
+  });
+
+  it("keeps the backup gate closed until a coalesced newer catalog snapshot also commits", async () => {
+    vi.useFakeTimers();
+    let finishFirstRetry!: () => void;
+    let finishLatestRetry!: () => void;
+    let markFirstRetry!: () => void;
+    let markLatestRetry!: () => void;
+    const firstRetryStarted = new Promise<void>((resolve) => { markFirstRetry = resolve; });
+    const latestRetryStarted = new Promise<void>((resolve) => { markLatestRetry = resolve; });
+    let attempts = 0;
+
+    setCommitImplForTests(CHANNEL, async () => {
+      attempts++;
+      if (attempts === 1) throw new Error("FLOOD_WAIT_1");
+      if (attempts === 2) {
+        markFirstRetry();
+        await new Promise<void>((resolve) => { finishFirstRetry = resolve; });
+      } else if (attempts === 3) {
+        markLatestRetry();
+        await new Promise<void>((resolve) => { finishLatestRetry = resolve; });
+      }
+    });
+
+    const first = enqueueSave(CHANNEL, [A]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await firstRetryStarted;
+    const latest = enqueueSave(CHANNEL, [B]);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    finishFirstRetry();
+    await vi.advanceTimersByTimeAsync(0);
+    await latestRetryStarted;
+
+    // The earlier retry succeeded, but the newest coalesced catalog has not.
+    expect(attempts).toBe(3);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+    expect(useFileStore.getState().indexQueueState).toBe("retrying");
+
+    finishLatestRetry();
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(first).resolves.toBeUndefined();
+    await expect(latest).resolves.toBeUndefined();
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
+  it("keeps workers paused while the post-cooldown catalog retry is in flight", async () => {
+    vi.useFakeTimers();
+    const retryStarted = vi.fn();
+    let finishRetry!: () => void;
+    let attempts = 0;
+    setCommitImplForTests(CHANNEL, async () => {
+      attempts++;
+      if (attempts === 1) throw new Error("FLOOD_WAIT_1");
+      retryStarted();
+      await new Promise<void>((resolve) => {
+        finishRetry = resolve;
+      });
+    });
+
+    const saved = enqueueSave(CHANNEL, [A]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    // The Telegram cooldown has expired and the timer has fired, but the
+    // retry RPC is deliberately held open to exercise the handoff window.
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(retryStarted).toHaveBeenCalledTimes(1);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+    expect(useFileStore.getState().indexQueueState).toBe("retrying");
+
+    finishRetry();
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(saved).resolves.toBeUndefined();
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
   it("resolves a superseded retrying entry and commits the newer pending state", async () => {
     vi.useFakeTimers();
     const calls: TeleFile[][] = [];
@@ -170,6 +353,68 @@ describe("IndexQueue integrity", () => {
     await expect(b).resolves.toBeUndefined();
     expect(results[0].status).toBe("committed");
     expect(committedStates(calls)[calls.length - 1]).toEqual(["b"]);
+  });
+
+  it("does not let logout flush bypass a FloodWait returned by its in-flight catalog commit", async () => {
+    vi.useFakeTimers();
+    const calls: TeleFile[][] = [];
+    let rejectFirst!: (error: Error) => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    setCommitImplForTests(CHANNEL, async (state) => {
+      calls.push(state);
+      if (calls.length === 1) {
+        markStarted();
+        await new Promise<void>((_, reject) => { rejectFirst = reject; });
+      }
+    });
+
+    const saved = enqueueSave(CHANNEL, [A]).catch((error) => error as Error);
+    await started;
+    const flushing = flushAllQueues();
+
+    rejectFirst(new Error("A wait of 596 seconds is required"));
+    await vi.advanceTimersByTimeAsync(0);
+    const results = await flushing;
+
+    expect(results[0].status).toBe("failed");
+    expect(calls).toHaveLength(1);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    // The original enqueue remains pending while the server deadline is
+    // active; the queue retries it automatically after Telegram's full wait.
+    await vi.advanceTimersByTimeAsync(597_000);
+    await expect(saved).resolves.toBeUndefined();
+    expect(calls).toHaveLength(2);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
+  it("persists a server deadline when the explicit catalog flush itself receives FloodWait", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    setCommitImplForTests(CHANNEL, async () => {
+      calls++;
+      if (calls === 1) throw new Error("network timeout");
+      if (calls === 2) throw new Error("A wait of 596 seconds is required");
+    });
+
+    const saved = enqueueSave(CHANNEL, [A]).catch((error) => error as Error);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+
+    const results = await flushAllQueues();
+    expect(results[0].status).toBe("failed");
+    expect(calls).toBe(2);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+    await expect(saved).resolves.toBeInstanceOf(Error);
+
+    // The flush path must schedule a durable, non-early retry, not leave a
+    // manual-only stuck entry with no Telegram deadline.
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(297_000);
+    expect(calls).toBe(3);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
   });
 
   it("flush failure keeps the latest state for a later retry", async () => {

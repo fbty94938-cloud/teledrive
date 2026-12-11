@@ -20,6 +20,7 @@ import { Api } from "telegram";
 import { logger } from "@/lib/logger";
 import { getClient } from "../telegram/client";
 import { resolveChannelInputPeer } from "../storage/metadataStore";
+import { stableTelegramRandomId, withTelegramChannelRequest } from "../telegram/channelRequest";
 import { withTelegramRetry } from "../telegram/rateLimit";
 import { useFileStore } from "@/stores/fileStore";
 import { logVaultState } from "../runtime/bridge";
@@ -86,28 +87,37 @@ export async function takeSnapshot(
         const peer = await resolveChannelInputPeer(channelId);
         const body =
           `${SNAPSHOT_PREFIX}\n` + JSON.stringify(snapshotPayload, null, 2);
-        const result = await client.sendMessage(peer, {
+        const request = new Api.messages.SendMessage({
+          peer,
           message: body,
-          parseMode: false,
-          // silent: don't notify the user. Snapshots are background work.
+          randomId: stableTelegramRandomId(channelId, body),
+          noWebpage: true,
           silent: true,
-        } as any);
-        const id = Number((result as any)?.id);
+        });
+        const updates = await withTelegramChannelRequest(
+          channelId,
+          "background",
+          () => client.invoke(request),
+        );
+        const sentMessage = typeof (client as any)._getResponseMessage === "function"
+          ? (client as any)._getResponseMessage(request, updates, peer)
+          : null;
+        const id = Number(sentMessage?.id ?? (updates as any)?.id);
         if (!Number.isFinite(id) || id <= 0) {
-          throw new Error(`sendMessage returned no usable id: ${JSON.stringify(result).slice(0, 120)}`);
+          throw new Error(`sendMessage returned no usable id: ${JSON.stringify(updates).slice(0, 120)}`);
         }
 
         // Best-effort pin. If pinning fails (PEER_ID_INVALID-style error),
         // the snapshot still exists and is queryable — log and move on.
         try {
-          await client.invoke(
+          await withTelegramChannelRequest(channelId, "background", () => client.invoke(
             new Api.messages.UpdatePinnedMessage({
               peer,
-              id: Number(result.id),
+              id,
               unpin: false,
               silent: true,
             }),
-          );
+          ));
         } catch (pinErr) {
           logger.warn("[backup] snapshot pin failed (non-fatal):", pinErr);
         }

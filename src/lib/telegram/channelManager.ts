@@ -4,6 +4,7 @@ import { getClient } from "./client";
 import { getSecret, saveSecret, VAULT_KEY_CHANNEL_ID, channelIdKey } from "../secure/vault";
 import { canonicalChannelId } from "./peerId";
 import { withTelegramRequestPriority } from "./networkTuning";
+import { withTelegramChannelRequest } from "./channelRequest";
 
 /**
  * Ensures the TeleDrive Storage channel exists for the given phone number.
@@ -53,7 +54,7 @@ async function scoreStorageChannelCandidate(
   const target = entity ?? id;
 
   try {
-    const recent = await withTelegramRequestPriority("background", () => client.getMessages(target, { limit: 20 }));
+    const recent = await withTelegramChannelRequest(id, "background", () => client.getMessages(target, { limit: 20 }));
     const list = Array.isArray(recent) ? recent : [];
     if (list.length > 0) score += 5;
     let sawIndex = false;
@@ -69,7 +70,7 @@ async function scoreStorageChannelCandidate(
       }
     }
     if (!sawIndex) {
-      const searched = await withTelegramRequestPriority("background", () => client.getMessages(target, {
+      const searched = await withTelegramChannelRequest(id, "background", () => client.getMessages(target, {
         search: "teledrive_index",
         limit: 5,
       }));
@@ -84,7 +85,7 @@ async function scoreStorageChannelCandidate(
       }
     }
     if (!sawIndex) {
-      const pinned = await withTelegramRequestPriority("background", () => client.getMessages(target, {
+      const pinned = await withTelegramChannelRequest(id, "background", () => client.getMessages(target, {
         filter: new Api.InputMessagesFilterPinned(),
         limit: 10,
       }));
@@ -169,7 +170,7 @@ export async function ensureStorageChannel(phone: string): Promise<string> {
   if (channelId) {
     const canonical = canonicalChannelId(channelId);
     try {
-      const peer = await withTelegramRequestPriority("interactive", () => client.getEntity(canonical));
+      const peer = await withTelegramChannelRequest(canonical, "interactive", () => client.getEntity(canonical));
       if (peer) {
         if (canonical !== channelId) {
           await saveSecret(phoneKey, canonical);
@@ -191,7 +192,7 @@ export async function ensureStorageChannel(phone: string): Promise<string> {
     if (legacyId) {
       const canonical = canonicalChannelId(legacyId);
       try {
-        const peer = await withTelegramRequestPriority("interactive", () => client.getEntity(canonical));
+        const peer = await withTelegramChannelRequest(canonical, "interactive", () => client.getEntity(canonical));
         if (peer) {
           // Migrate: write under the phone-specific key so future lookups are fast
           await saveSecret(phoneKey, canonical);
