@@ -334,6 +334,48 @@ describe("uploadFileToTelegram enhancements", () => {
     clearUploadRecoveryState("backup-repair-layout-test");
   });
 
+  it("keeps a compact recovery marker when the original destination path exceeds the Telegram caption limit", async () => {
+    const deepFolder = `/${"deep-folder/".repeat(150)}`;
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    const fakeFile = new File([payload], "deep.txt", { type: "text/plain" });
+
+    await uploadFileToTelegram(
+      "-100123",
+      "deep.txt",
+      payload.length,
+      fakeFile,
+      deepFolder,
+      undefined,
+      undefined,
+      false,
+      null,
+      { backupUploadId: "tdb_deep_path", checkpointKey: "backup-deep-path" },
+    );
+
+    const mediaCall = invokeMock.mock.calls.find(
+      ([request]) => request instanceof Api.messages.SendMedia,
+    );
+    expect(mediaCall).toBeDefined();
+    expect(mediaCall![0].message).toContain('"backupId":"tdb_deep_path"');
+    expect(mediaCall![0].message).not.toContain("deep-folder");
+    expect(mediaCall![0].message.length).toBeLessThanOrEqual(1024);
+  });
+
+  it("persists the selected repair tier until the backup manifest commits", async () => {
+    const {
+      loadUploadRecoveryTier,
+      saveUploadRecoveryTier,
+      clearUploadRecoveryState,
+    } = await import("../../upload/uploadCheckpoints");
+    const key = "checkpoint-repair-tier-test";
+
+    saveUploadRecoveryTier(key, 2);
+    expect(loadUploadRecoveryTier(key)).toBe(2);
+
+    clearUploadRecoveryState(key);
+    expect(loadUploadRecoveryTier(key)).toBe(0);
+  });
+
   it("disables GramJS markdown parsing on teledrive_file captions so punctuation like ** and __ is preserved", async () => {
     const payload = new Uint8Array([1, 2, 3, 4]);
     const fakeFile = new File([payload], "note__v1**.txt", { type: "text/plain" });
