@@ -75,6 +75,12 @@ import { isHardError, isTransientError, parseFloodWaitSeconds } from "../telegra
 import { isIndexReady, waitForIndexReady } from "../telegram/indexReadiness";
 import { folderIdForPath, reconstructMissingFolders } from "../storage/metadataStore";
 import { isChannelQueueRateLimited } from "../storage/indexQueue";
+import {
+  getTelegramFloodWaitUntil,
+  isTelegramFloodWaitActive,
+  recordTelegramFloodWait,
+  resetTelegramFloodWaitMemoryForTests,
+} from "../telegram/floodWaitGate";
 import { flushBackupIndexSave, queueBackupIndexSave } from "./indexSave";
 import { deleteMessages } from "./telegramOps";
 import { isWebRuntime } from "../runtime/bridge";
@@ -103,46 +109,18 @@ const BACKUP_RETRY_MAX_MS = 300_000;
  * Persist the longest observed per-channel deadline so all workers (including
  * workers already processing a different file) stop issuing more upload RPCs.
  */
-const BACKUP_FLOOD_WAIT_KEY_PREFIX = "teledrive_backup_flood_until:";
-const backupFloodWaitDeadlines = new Map<string, number>();
-
-/** Reset the module-scoped deadline cache between isolated runner tests. */
+/** Reset the shared cooldown's in-memory cache between isolated runner tests. */
 export function resetBackupFloodWaitStateForTests(): void {
-  backupFloodWaitDeadlines.clear();
-}
-
-function backupFloodWaitStorageKey(channelId: string): string {
-  return BACKUP_FLOOD_WAIT_KEY_PREFIX + channelId;
+  resetTelegramFloodWaitMemoryForTests();
 }
 
 function getBackupFloodWaitUntil(channelId: string): number {
-  let deadline = backupFloodWaitDeadlines.get(channelId) ?? 0;
-  try {
-    if (typeof localStorage !== "undefined") {
-      const stored = Number(localStorage.getItem(backupFloodWaitStorageKey(channelId)));
-      if (Number.isFinite(stored) && stored > deadline) deadline = stored;
-    }
-  } catch {
-    // In-memory gating still protects the active process if storage is unavailable.
-  }
-
-  if (deadline <= Date.now()) {
-    backupFloodWaitDeadlines.delete(channelId);
-    try {
-      localStorage.removeItem(backupFloodWaitStorageKey(channelId));
-    } catch {
-      // Expired storage cleanup is best-effort.
-    }
-    return 0;
-  }
-
-  backupFloodWaitDeadlines.set(channelId, deadline);
-  return deadline;
+  return getTelegramFloodWaitUntil(channelId);
 }
 
 function isBackupTelegramPaused(channelId: string): boolean {
   return isChannelQueueRateLimited(channelId) ||
-    getBackupFloodWaitUntil(channelId) > Date.now();
+    isTelegramFloodWaitActive(channelId);
 }
 
 /** Wait without owning a Telegram scheduler slot until persisted cooldowns clear. */
@@ -188,18 +166,7 @@ async function withBackupTelegramRequest<T>(
 }
 
 function recordBackupFloodWait(channelId: string, seconds: number): number {
-  if (!Number.isFinite(seconds) || seconds <= 0) return getBackupFloodWaitUntil(channelId);
-  // Add a small safety margin: never schedule another upload at the exact edge
-  // of Telegram's server deadline, where clock skew can trigger another wait.
-  const requestedUntil = Date.now() + Math.ceil(seconds) * 1_000 + 500;
-  const deadline = Math.max(getBackupFloodWaitUntil(channelId), requestedUntil);
-  backupFloodWaitDeadlines.set(channelId, deadline);
-  try {
-    localStorage.setItem(backupFloodWaitStorageKey(channelId), String(deadline));
-  } catch {
-    // The active process still shares the deadline through the module map.
-  }
-  return deadline;
+  return recordTelegramFloodWait(channelId, seconds);
 }
 
 /**

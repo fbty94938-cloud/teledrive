@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { Api } from "telegram";
 import { useFileStore } from "../../../stores/fileStore";
 import type { TeleFile } from "../../types";
 import {
@@ -66,10 +67,12 @@ let fileCounter = 0;
 
 class FakeClient {
   messages = new Map<number, string>();
-  calls: Array<{ op: string; id?: number; text?: string; ids?: number[]; parseMode?: unknown }> = [];
+  calls: Array<{ op: string; id?: number; text?: string; ids?: number[]; parseMode?: unknown; randomId?: string }> = [];
   nextId = 10_000;
   sendCount = 0;
   failSend: ((n: number) => Error | null) | null = null;
+  failAfterCommit = false;
+  sentByRandomId = new Map<string, number>();
   failEdit: ((id: number, text: string) => Error | null) | null = null;
   failDelete = false;
 
@@ -77,14 +80,27 @@ class FakeClient {
     return { channelId: 1 };
   }
 
-  async sendMessage(_peer: any, { message, parseMode }: { message: string; parseMode?: unknown }) {
-    this.sendCount++;
-    this.calls.push({ op: "send", text: message, parseMode });
-    const err = this.failSend?.(this.sendCount);
-    if (err) throw err;
-    const id = this.nextId++;
-    this.messages.set(id, message);
-    return { id };
+  async invoke(request?: any) {
+    if (request instanceof Api.messages.SendMessage) {
+      const randomId = request.randomId.toString();
+      this.sendCount++;
+      this.calls.push({ op: "send", text: request.message, parseMode: false, randomId });
+      const existing = this.sentByRandomId.get(randomId);
+      if (existing !== undefined) return { id: existing };
+      const err = this.failSend?.(this.sendCount);
+      if (err && !this.failAfterCommit) throw err;
+      const id = this.nextId++;
+      this.messages.set(id, request.message);
+      this.sentByRandomId.set(randomId, id);
+      if (err) throw err;
+      return { id };
+    }
+    this.calls.push({ op: "pin" });
+    return Promise.resolve();
+  }
+
+  _getResponseMessage(_request: any, updates: any) {
+    return { id: updates.id };
   }
 
   async editMessage(_peer: any, { message, text, parseMode }: { message: number; text: string; parseMode?: unknown }) {
@@ -102,10 +118,6 @@ class FakeClient {
     return [];
   }
 
-  invoke() {
-    this.calls.push({ op: "pin" });
-    return Promise.resolve();
-  }
 }
 
 let fake: FakeClient;
@@ -366,6 +378,24 @@ describe("atomic index writer", () => {
     expect(zero.totalChunks).toBe(1);
     expect(zero.chunkMsgIds).toEqual([]);
     expect(fake.calls.find((c) => c.op === "delete")!.ids).toEqual(ids.slice(1));
+  });
+
+  it("reuses Telegram random_id when a chunk commits but its acknowledgement is lost", async () => {
+    const files = makeFiles(500);
+    seed(files);
+    fake.failAfterCommit = true;
+    fake.failSend = (attempt) =>
+      attempt === 1
+        ? new Error("Timeout of 20000ms exceeded for sendMessage(new chunk 1)")
+        : null;
+    fake.calls = [];
+
+    await enqueueSave(CHANNEL, makeFiles(1000));
+
+    const sends = fake.calls.filter((call) => call.op === "send");
+    expect(sends.length).toBeGreaterThan(1);
+    expect(sends[0].randomId).toBe(sends[1].randomId);
+    expect(fake.sentByRandomId.size).toBe(sends.length - 1);
   });
 
   it("failure while sending a new chunk never edits chunk 0 and leaves the old set intact", async () => {

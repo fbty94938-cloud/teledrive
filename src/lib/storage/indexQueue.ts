@@ -26,6 +26,7 @@
  */
 
 import { Api } from "telegram";
+import bigInt from "big-integer";
 import { withTelegramRequestPriority } from "../telegram/networkTuning";
 import { getReadyClient } from "../telegram/client";
 import { canonicalChannelId } from "../telegram/peerId";
@@ -48,8 +49,29 @@ import i18n from "@/i18n";
 import { IndexNotReadyError, isIndexReady } from "../telegram/indexReadiness";
 import { logVaultState } from "../runtime/bridge";
 import { compactBackupCatalog } from "../backup/catalog";
+import {
+  getTelegramFloodWaitUntil,
+  isTelegramFloodWaitActive,
+  recordTelegramFloodWait,
+} from "../telegram/floodWaitGate";
 
 export { IndexNotReadyError } from "../telegram/indexReadiness";
+
+function stableIndexRandomId(channelId: string, text: string): ReturnType<typeof bigInt> {
+  const input = `${canonicalChannelId(channelId)}\\0${text}`;
+  let high = 0x811c9dc5;
+  let low = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    high = Math.imul(high ^ code, 0x01000193) >>> 0;
+    low = Math.imul(low ^ code, 0x85ebca6b) >>> 0;
+  }
+  // A positive signed 63-bit ID, deterministic for this channel/payload pair.
+  const highHex = (high & 0x7fffffff).toString(16).padStart(8, "0");
+  const lowHex = low.toString(16).padStart(8, "0");
+  const id = bigInt(highHex + lowHex, 16);
+  return id.isZero() ? bigInt.one : id;
+}
 
 export class IndexRetryExhaustedError extends Error {
   readonly code = "INDEX_RETRY_EXHAUSTED";
@@ -237,16 +259,21 @@ class ChannelQueue {
 
   constructor(channelId: string) {
     this.channelId = channelId;
-    try {
-      const deadline = Number(localStorage.getItem(this.retryStorageKey()));
-      if (Number.isFinite(deadline) && deadline > Date.now()) this.serverRetryAt = deadline;
-    } catch {
-      // The in-memory queue still respects Telegram's cooldown.
-    }
+    this.serverRetryAt = getTelegramFloodWaitUntil(channelId);
+    // The shared helper also migrates the former catalog-only and backup keys.
   }
 
   private retryStorageKey(): string {
     return `teledrive_index_flood_until:${this.channelId}`;
+  }
+
+  private currentServerRetryAt(): number {
+    const sharedDeadline = getTelegramFloodWaitUntil(this.channelId);
+    this.serverRetryAt = Math.max(
+      sharedDeadline,
+      this.serverRetryAt > Date.now() ? this.serverRetryAt : 0,
+    );
+    return this.serverRetryAt;
   }
 
   setVaultMetadata(meta: RemoteVaultMetadata | undefined): void {
@@ -300,7 +327,8 @@ class ChannelQueue {
     // restart, the deadline can expire before bootstrap has replayed the
     // optimistic catalog snapshot. The marker is removed only when bootstrap
     // proves the remote epoch already contains it or a queue commit succeeds.
-    return this.serverRetryAt > Date.now() ||
+    return this.currentServerRetryAt() > Date.now() ||
+      isTelegramFloodWaitActive(this.channelId) ||
       this.retryTimer != null ||
       this.stuckTimer != null ||
       this.retryPending ||
@@ -313,7 +341,7 @@ class ChannelQueue {
    * not a connectivity problem.
    */
   resumeAfterNetworkRestore(): void {
-    if (this.serverRetryAt > Date.now()) return;
+    if (this.currentServerRetryAt() > Date.now()) return;
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -418,8 +446,9 @@ class ChannelQueue {
       // Respect an active FLOOD_WAIT/backoff window: the timer will drain the
       // latest pending state when it fires instead of hammering Telegram now.
       if (this.retryTimer || this.inflight) return;
-      if (this.serverRetryAt > Date.now()) {
-        this.waitBeforeRetry(this.serverRetryAt - Date.now());
+      const serverDeadline = this.currentServerRetryAt();
+      if (serverDeadline > Date.now()) {
+        this.waitBeforeRetry(serverDeadline - Date.now());
         return;
       }
       void this.drain();
@@ -432,7 +461,7 @@ class ChannelQueue {
    * Telegram ids/texts) so a later manual retry can still commit it.
    */
   async flush(): Promise<{ status: "committed" | "empty" | "failed"; error?: any }> {
-    if (this.serverRetryAt > Date.now()) {
+    if (this.currentServerRetryAt() > Date.now()) {
       return { status: "failed", error: new Error("Telegram catalog cooldown is still active") };
     }
     this.clearTimers();
@@ -448,7 +477,7 @@ class ChannelQueue {
     // The in-flight commit may itself have received FloodWait while flush()
     // was waiting. Re-check after it settles; otherwise shutdown can issue a
     // second catalog RPC before the newly returned server deadline.
-    if (this.serverRetryAt > Date.now()) {
+    if (this.currentServerRetryAt() > Date.now()) {
       return {
         status: "failed",
         error: new Error("Telegram catalog cooldown is still active"),
@@ -620,6 +649,23 @@ class ChannelQueue {
       this.pending?.state ??
       this.retryingEntry?.state ??
       fallback;
+    const serverDeadline = this.currentServerRetryAt();
+    if (serverDeadline > Date.now()) {
+      // A manual retry may wake transient network failures, but never overrides
+      // Telegram's explicit server-side FloodWait.
+      if (this.stuckEntry && !this.pending && !this.retryingEntry) {
+        this.retryingEntry = this.stuckEntry;
+        this.stuckEntry = null;
+      }
+      if (!this.pending && !this.retryingEntry && !this.stuckEntry) {
+        void this.enqueue(state);
+        return;
+      }
+      this.retryPending = true;
+      if (!this.retryTimer) this.waitBeforeRetry(serverDeadline - Date.now());
+      this.updateStoreState();
+      return;
+    }
     if (this.stuckTimer) {
       clearTimeout(this.stuckTimer);
       this.stuckTimer = null;
@@ -654,13 +700,14 @@ class ChannelQueue {
     // snapshot queued and retry indefinitely with capped exponential backoff.
     // Only isHardError() failures are allowed to terminate the queue.
 
-    const delayMs = computeIndexRetryDelay(this.retryAttempt, err);
+    let delayMs = computeIndexRetryDelay(this.retryAttempt, err);
     if (floodSeconds !== null) {
-      this.serverRetryAt = Date.now() + delayMs;
+      this.serverRetryAt = recordTelegramFloodWait(this.channelId, floodSeconds);
+      delayMs = Math.max(0, this.serverRetryAt - Date.now());
       try {
         localStorage.setItem(this.retryStorageKey(), String(this.serverRetryAt));
       } catch {
-        // Keeping the deadline in memory is sufficient until the app is closed.
+        // The shared in-memory gate remains active if storage is unavailable.
       }
     }
     this.waitBeforeRetry(delayMs);
@@ -684,10 +731,20 @@ class ChannelQueue {
 
     const scheduleNext = () => {
       const remaining = deadline - Date.now();
+      const sharedDeadline = getTelegramFloodWaitUntil(this.channelId);
+      if (sharedDeadline > Date.now()) {
+        this.serverRetryAt = Math.max(this.serverRetryAt, sharedDeadline);
+        this.retryTimer = setTimeout(
+          scheduleNext,
+          Math.min(sharedDeadline - Date.now(), maxTimerDelay),
+        );
+        return;
+      }
       if (remaining > 0) {
         this.retryTimer = setTimeout(scheduleNext, Math.min(remaining, maxTimerDelay));
         return;
       }
+      this.serverRetryAt = 0;
       this.retryTimer = null;
       if (this.retryCountdownTimer) {
         clearInterval(this.retryCountdownTimer);
@@ -1223,16 +1280,31 @@ class ChannelQueue {
     text: string,
     label: string
   ): Promise<number> {
-    const result = await this.rpc(
+    // Reuse this exact request and random_id when a server commit succeeds but
+    // the acknowledgement is lost. Telegram deduplicates a repeated random_id.
+    const request = new Api.messages.SendMessage({
+      peer,
+      message: text,
+      randomId: stableIndexRandomId(this.channelId, text),
+      noWebpage: true,
+    });
+    const updates = await this.rpc(
       () =>
         withTimeout(
-          client.sendMessage(peer, { message: text, parseMode: false } as any),
+          client.invoke(request),
           EDIT_TIMEOUT_MS,
           `sendMessage(${label})`
         ),
       label
     );
-    return Number((result as any).id);
+    const message = typeof client._getResponseMessage === "function"
+      ? client._getResponseMessage(request, updates, peer)
+      : null;
+    const messageId = Number(message?.id ?? (updates as any)?.id);
+    if (!Number.isSafeInteger(messageId) || messageId <= 0) {
+      throw new Error(`Telegram did not return a valid message id for ${label}`);
+    }
+    return messageId;
   }
 
   private async log(state: string): Promise<void> {
