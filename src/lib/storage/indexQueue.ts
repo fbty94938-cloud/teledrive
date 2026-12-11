@@ -1413,7 +1413,7 @@ async function resolvePeerWithTimeout(client: any, channelId: string): Promise<a
     const controller = new AbortController();
     const abortTimer = setTimeout(() => controller.abort(), 5000);
     return withTimeout(
-      withTelegramRequestPriority("interactive", operation, controller.signal),
+      withTelegramChannelRequest(channelId, "interactive", operation, controller.signal),
       5000,
       label,
     ).finally(() => clearTimeout(abortTimer));

@@ -1401,7 +1401,7 @@ export async function deleteTelegramMessage(
   const peer = await resolveChannelInputPeer(channelId, client, priority);
   await withTelegramRetry(
     () =>
-      withTelegramChannelRequest(priority === "interactive" ? channelId : channelId, priority, () =>
+      withTelegramChannelRequest(channelId, priority, () =>
         withTimeout(
           client.deleteMessages(peer, [messageId], { revoke: true }),
           10_000,
