@@ -834,22 +834,26 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   // Recheck at the actual file-send boundary as well as before workers claim
   // work. A worker may spend time hashing/comparing a file while another
   // worker's catalog commit enters FLOOD_WAIT.
+  const isBackupTelegramPaused = (): boolean =>
+    isChannelQueueRateLimited(channelId) ||
+    getBackupFloodWaitUntil(channelId) > Date.now();
+
   const waitForCatalogQueue = async (): Promise<boolean> => {
     while (
-      isChannelQueueRateLimited(channelId) &&
+      isBackupTelegramPaused() &&
       !opts.signal?.aborted &&
       !stopSchedulingFiles
     ) {
-      await interruptibleSleep(1_000, opts.signal, true);
+      await interruptibleSleep(250, opts.signal, true);
     }
     return !opts.signal?.aborted && !stopSchedulingFiles;
   };
 
-  // Also gate each MTProto file-part and finalize request from uploads that
-  // were already in progress when the catalog entered its FloodWait window.
+  // Gate every MTProto part/finalize request from files that were already
+  // running when either the catalog or an upload part received FLOOD_WAIT.
   const waitForCatalogTelegramRequest = async (): Promise<void> => {
-    while (isChannelQueueRateLimited(channelId) && !opts.signal?.aborted) {
-      await interruptibleSleep(1_000, opts.signal, true);
+    while (isBackupTelegramPaused() && !opts.signal?.aborted) {
+      await interruptibleSleep(250, opts.signal, true);
     }
     if (opts.signal?.aborted) {
       throw new DOMException("Upload aborted", "AbortError");
@@ -948,6 +952,9 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
           target.folderPath,
           (sent, total) => useBackupProgressStore.getState().setTransfer(sent, total),
           (e) => {
+            if (e.floodSeconds !== null) {
+              recordBackupFloodWait(channelId, e.floodSeconds);
+            }
             backupPacer.noteFloodWait(e.floodSeconds);
             useBackupProgressStore.getState().setRetry({
               attempt: e.attempt,
@@ -964,7 +971,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
             retainCheckpoint: true,
             signal: opts.signal,
             waitForTelegramUploadPermit: waitForCatalogTelegramRequest,
-            isTelegramUploadPermitted: () => !isChannelQueueRateLimited(channelId),
+            isTelegramUploadPermitted: () => !isBackupTelegramPaused(),
           },
         );
         const wrapped = isHashedUploadResult(upload) ? upload : null;
