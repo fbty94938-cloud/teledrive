@@ -923,14 +923,15 @@ export async function downloadFileToBuffer(
     );
 
     const message = messages[0];
-    if (!message || !message.media) {
+    const media = message?.media;
+    if (!media) {
       throw new Error(i18n.t("messages:download.errors.mediaNotFound"));
     }
 
     onProgress?.(25);
     const buffer = (await withTelegramTransferSlot(
       "download",
-      () => client.downloadMedia(message.media, {
+      () => client.downloadMedia(media, {
         progressCallback: (downloadedBytes: any, totalBytes: any) => {
           if (signal?.aborted) return;
           const downloaded = toNumber(downloadedBytes);
