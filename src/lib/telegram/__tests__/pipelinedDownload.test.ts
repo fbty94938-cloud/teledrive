@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { telegramNetworkTuner } from "../networkTuning";
 
 const { reconnectMock } = vi.hoisted(() => ({
@@ -35,6 +35,10 @@ describe("iteratePipelinedDownloadParts", () => {
   beforeEach(() => {
     telegramNetworkTuner.reset();
     reconnectMock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it("pipelines up to 3 concurrent GetFile requests and emits bytes strictly in order", async () => {
