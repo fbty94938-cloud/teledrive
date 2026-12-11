@@ -46,6 +46,7 @@ vi.mock("../../telegram/client", () => {
   };
   return {
     getClient: () => client,
+    getReadyClient: vi.fn(async () => client),
     ensureConnected: vi.fn(async () => client),
   };
 });
