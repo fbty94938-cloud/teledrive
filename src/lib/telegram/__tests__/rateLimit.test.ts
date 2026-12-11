@@ -67,6 +67,25 @@ describe("Telegram nested RPC error classification", () => {
     expect(isTransientError(error)).toBe(true);
   });
 
+  it("reconnects and retries when the network reason is nested under a generic RPC message", async () => {
+    vi.useFakeTimers();
+    vi.mocked(reconnectAfterTransportError).mockResolvedValue({} as any);
+    const nestedNetworkError = Object.assign(new Error("RPC_CALL_FAIL"), {
+      errorMessage: "network blip: connection reset",
+    });
+    const operation = vi.fn()
+      .mockRejectedValueOnce(nestedNetworkError)
+      .mockResolvedValueOnce("uploaded");
+
+    const pending = withTelegramRetry(operation, "nested network upload", 3);
+    await vi.runAllTimersAsync();
+
+    await expect(pending).resolves.toBe("uploaded");
+    expect(operation).toHaveBeenCalledTimes(2);
+    expect(reconnectAfterTransportError).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+  });
+
   it("recognizes a transient network reason in errorMessage when message is generic", () => {
     const error = Object.assign(new Error("RPC_CALL_FAIL"), {
       errorMessage: "network blip: connection reset",
