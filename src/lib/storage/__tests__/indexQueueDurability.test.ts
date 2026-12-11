@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { useFileStore } from "../../../stores/fileStore";
 import {
   enqueueSave,
+  getIndexQueue,
+  isChannelQueueRateLimited,
   retryQueue,
   resumePendingIndexWrites,
   resetQueuesForTests,
@@ -52,10 +54,24 @@ beforeEach(() => {
 afterEach(() => {
   vi.clearAllTimers();
   vi.useRealTimers();
+  localStorage.removeItem(`teledrive_index_flood_until:${CHANNEL}`);
   resetQueuesForTests();
 });
 
 describe("IndexQueue integrity", () => {
+  it("keeps the catalog cooldown active after recreating a queue from its persisted deadline", () => {
+    vi.useFakeTimers();
+    const retryAt = Date.now() + 4_000;
+    localStorage.setItem(`teledrive_index_flood_until:${CHANNEL}`, String(retryAt));
+
+    // Simulate a fresh app process: no in-memory retry timer or queue survives.
+    getIndexQueue(CHANNEL);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    vi.advanceTimersByTime(4_001);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
   it("resolves a superseded retrying entry and commits the newer pending state", async () => {
     vi.useFakeTimers();
     const calls: TeleFile[][] = [];
