@@ -292,7 +292,12 @@ class ChannelQueue {
   }
 
   isRateLimited(): boolean {
-    return this.retryTimer != null || this.stuckTimer != null;
+    // A persisted FLOOD_WAIT deadline survives app restarts before a retry
+    // timer is rehydrated. Treat that server deadline as active too, so backup
+    // workers never resume just because the app was reopened mid-cooldown.
+    return this.serverRetryAt > Date.now() ||
+      this.retryTimer != null ||
+      this.stuckTimer != null;
   }
 
   /**
