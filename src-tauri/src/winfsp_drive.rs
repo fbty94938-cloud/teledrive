@@ -531,7 +531,7 @@ pub fn start_winfsp_remote_mount(
             mounted: true,
             mount_point: Some(mounted_at),
             read_only: true,
-            phase: "read-only-fixture-mounted",
+            phase: "read-only-remote-catalog-mounted",
         });
     }
 
