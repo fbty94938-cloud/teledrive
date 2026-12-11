@@ -110,8 +110,6 @@ describe("uploadFileToTelegram enhancements", () => {
 
     expect(invokeMock).not.toHaveBeenCalled();
     expect(sendFileMock).not.toHaveBeenCalled();
-    // A paused upload must not keep a shared scheduler slot occupied.
-    expect(telegramNetworkTuner.diagnostics().activeRequests).toBe(0);
   });
 
   it("holds backup part and finalize requests until the catalog cooldown clears", async () => {
@@ -148,12 +146,13 @@ describe("uploadFileToTelegram enhancements", () => {
     await waiting;
     expect(invokeMock).not.toHaveBeenCalled();
     expect(sendFileMock).not.toHaveBeenCalled();
+    // A paused upload must not keep a shared scheduler slot occupied.
+    expect(telegramNetworkTuner.diagnostics().activeRequests).toBe(0);
 
     released = true;
     releasePermit();
     await run;
 
-    // One file-part request and one final message request both use the gate.
     // One part, peer resolution, and final SendMedia each acquire a permit.
     expect(waitForTelegramUploadPermit).toHaveBeenCalledTimes(3);
     expect(invokeMock).toHaveBeenCalled();
