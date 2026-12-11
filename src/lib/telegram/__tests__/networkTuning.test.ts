@@ -38,6 +38,40 @@ describe("TelegramNetworkTuner", () => {
     expect(tuner.getConcurrency("upload", 4, 4)).toBe(4);
   });
 
+  it("shares one in-flight request budget across simultaneous transfers", async () => {
+    const tuner = new TelegramNetworkTuner();
+    tuner.getConcurrency("download", 2, 4);
+    const releases = await Promise.all([
+      tuner.acquire("download"),
+      tuner.acquire("download"),
+    ]);
+    let thirdAcquired = false;
+    const third = tuner.acquire("download").then((release) => {
+      thirdAcquired = true;
+      return release;
+    });
+    await Promise.resolve();
+    expect(thirdAcquired).toBe(false);
+
+    releases[0]();
+    const thirdRelease = await third;
+    expect(thirdAcquired).toBe(true);
+    releases[1]();
+    thirdRelease();
+  });
+
+  it("wakes an aborted waiter without consuming a request slot", async () => {
+    const tuner = new TelegramNetworkTuner();
+    tuner.getConcurrency("upload", 1, 4);
+    const release = await tuner.acquire("upload");
+    const controller = new AbortController();
+    const waiting = tuner.acquire("upload", controller.signal);
+    controller.abort();
+    await expect(waiting).rejects.toThrow(/aborted/i);
+    release();
+    expect(await tuner.acquire("upload")).toBeTypeOf("function");
+  });
+
   it("never exceeds a caller's requested ceiling", () => {
     const tuner = new TelegramNetworkTuner();
     tuner.getConcurrency("download", 4, 6);

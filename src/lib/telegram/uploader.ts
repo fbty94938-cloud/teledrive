@@ -607,27 +607,33 @@ export async function uploadFileToTelegram(
         task = (async () => {
           const partStartedAt = Date.now();
           await withTelegramRetry(
-            () =>
-              withTimeout(
-                isBigSeg
-                  ? getClient().invoke(
-                      new Api.upload.SaveBigFilePart({
-                        fileId: segFileId,
-                        filePart: partIndex,
-                        fileTotalParts: segTotalParts,
-                        bytes: Buffer.from(wireBytes),
-                      })
-                    )
-                  : getClient().invoke(
-                      new Api.upload.SaveFilePart({
-                        fileId: segFileId,
-                        filePart: partIndex,
-                        bytes: Buffer.from(wireBytes),
-                      })
-                    ),
-                CHUNK_TIMEOUT_MS,
-                chunkLabel
-              ),
+            async () => {
+              const releaseSlot = await telegramNetworkTuner.acquire("upload");
+              try {
+                return await withTimeout(
+                  isBigSeg
+                    ? getClient().invoke(
+                        new Api.upload.SaveBigFilePart({
+                          fileId: segFileId,
+                          filePart: partIndex,
+                          fileTotalParts: segTotalParts,
+                          bytes: Buffer.from(wireBytes),
+                        })
+                      )
+                    : getClient().invoke(
+                        new Api.upload.SaveFilePart({
+                          fileId: segFileId,
+                          filePart: partIndex,
+                          bytes: Buffer.from(wireBytes),
+                        })
+                      ),
+                  CHUNK_TIMEOUT_MS,
+                  chunkLabel
+                );
+              } finally {
+                releaseSlot();
+              }
+            },
             chunkLabel,
             5,
             (e) => {

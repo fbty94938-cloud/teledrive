@@ -208,8 +208,10 @@ export async function* iteratePipelinedDownloadParts(
         throw new DOMException("Download cancelled", "AbortError");
       }
 
-      const requestStartedAt = Date.now();
+      let releaseSlot: (() => void) | undefined;
       try {
+        releaseSlot = await telegramNetworkTuner.acquire("download", signal);
+        const requestStartedAt = Date.now();
         // Resolve sender and invoke against the current client inside the
         // retry boundary. A transport rebuild replaces TelegramClient; a
         // closure over the original instance would keep using the dead socket.
@@ -291,6 +293,8 @@ export async function* iteratePipelinedDownloadParts(
           continue;
         }
         throw err;
+      } finally {
+        releaseSlot?.();
       }
     }
   };

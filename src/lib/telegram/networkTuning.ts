@@ -21,8 +21,17 @@ const LATENCY_SPIKE_RATIO = 2.5;
  * Additive increase after clean acknowledgements, multiplicative decrease
  * on network/rate-limit signals, and early congestion detection from RTT.
  */
+type SlotWaiter = {
+  resolve: (release: () => void) => void;
+  reject: (error: Error) => void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+};
+
 export class TelegramNetworkTuner {
   private readonly states = new Map<TelegramTransferDirection, TelegramTransferSnapshot>();
+  private readonly activeSlots = new Map<TelegramTransferDirection, number>();
+  private readonly slotQueues = new Map<TelegramTransferDirection, SlotWaiter[]>();
 
   private state(
     direction: TelegramTransferDirection,
@@ -57,7 +66,9 @@ export class TelegramNetworkTuner {
     ceiling: number,
   ): number {
     const state = this.state(direction, preferred, ceiling);
-    return Math.max(1, Math.min(state.concurrency, Math.floor(ceiling)));
+    const limit = Math.max(1, Math.min(state.concurrency, Math.floor(ceiling)));
+    this.drainSlotQueue(direction);
+    return limit;
   }
 
   recordSuccess(
@@ -99,7 +110,9 @@ export class TelegramNetworkTuner {
         state.cleanAcknowledgements = 0;
       }
     }
-    return Math.max(1, Math.min(state.concurrency, Math.floor(ceiling)));
+    const limit = Math.max(1, Math.min(state.concurrency, Math.floor(ceiling)));
+    this.drainSlotQueue(direction);
+    return limit;
   }
 
   recordCongestion(
@@ -112,7 +125,72 @@ export class TelegramNetworkTuner {
     state.cleanAcknowledgements = 0;
     state.lastCongestionAt = Date.now();
     state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + Math.max(0, cooldownMs));
-    return Math.max(1, Math.min(state.concurrency, Math.floor(ceiling)));
+    const limit = Math.max(1, Math.min(state.concurrency, Math.floor(ceiling)));
+    this.drainSlotQueue(direction);
+    return limit;
+  }
+
+  /**
+   * Acquire a shared request slot. All concurrent files of the same direction
+   * share the adaptive limit, so parallel transfers cannot each open a full
+   * independent window and collectively flood the same Telegram connection.
+   * The returned release function is idempotent.
+   */
+  acquire(
+    direction: TelegramTransferDirection,
+    signal?: AbortSignal,
+  ): Promise<() => void> {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException("Transfer aborted", "AbortError"));
+        return;
+      }
+      const waiter: SlotWaiter = { resolve, reject, signal };
+      if (signal) {
+        waiter.onAbort = () => {
+          const queue = this.slotQueues.get(direction) ?? [];
+          const index = queue.indexOf(waiter);
+          if (index >= 0) queue.splice(index, 1);
+          reject(new DOMException("Transfer aborted", "AbortError"));
+          this.drainSlotQueue(direction);
+        };
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      const queue = this.slotQueues.get(direction) ?? [];
+      queue.push(waiter);
+      this.slotQueues.set(direction, queue);
+      this.drainSlotQueue(direction);
+    });
+  }
+
+  private drainSlotQueue(direction: TelegramTransferDirection): void {
+    const queue = this.slotQueues.get(direction);
+    if (!queue?.length) return;
+    const state = this.states.get(direction);
+    const limit = Math.max(1, state?.concurrency ?? 1);
+    let active = this.activeSlots.get(direction) ?? 0;
+
+    while (active < limit && queue.length > 0) {
+      const waiter = queue.shift()!;
+      if (waiter.signal?.aborted) {
+        waiter.signal.removeEventListener("abort", waiter.onAbort!);
+        waiter.reject(new DOMException("Transfer aborted", "AbortError"));
+        continue;
+      }
+      if (waiter.signal && waiter.onAbort) {
+        waiter.signal.removeEventListener("abort", waiter.onAbort);
+      }
+      active += 1;
+      let released = false;
+      waiter.resolve(() => {
+        if (released) return;
+        released = true;
+        this.activeSlots.set(direction, Math.max(0, (this.activeSlots.get(direction) ?? 1) - 1));
+        this.drainSlotQueue(direction);
+      });
+    }
+    this.activeSlots.set(direction, active);
+    if (queue.length === 0) this.slotQueues.delete(direction);
   }
 
   snapshot(direction: TelegramTransferDirection): TelegramTransferSnapshot | null {
@@ -121,8 +199,30 @@ export class TelegramNetworkTuner {
   }
 
   reset(direction?: TelegramTransferDirection): void {
-    if (direction) this.states.delete(direction);
-    else this.states.clear();
+    if (direction) {
+      this.states.delete(direction);
+      this.activeSlots.delete(direction);
+      const queue = this.slotQueues.get(direction) ?? [];
+      this.slotQueues.delete(direction);
+      for (const waiter of queue) {
+        if (waiter.signal && waiter.onAbort) {
+          waiter.signal.removeEventListener("abort", waiter.onAbort);
+        }
+        waiter.reject(new Error("Telegram network tuner reset"));
+      }
+    } else {
+      this.states.clear();
+      this.activeSlots.clear();
+      for (const [key, queue] of this.slotQueues) {
+        for (const waiter of queue) {
+          if (waiter.signal && waiter.onAbort) {
+            waiter.signal.removeEventListener("abort", waiter.onAbort);
+          }
+          waiter.reject(new Error("Telegram network tuner reset"));
+        }
+        this.slotQueues.delete(key);
+      }
+    }
   }
 }
 
