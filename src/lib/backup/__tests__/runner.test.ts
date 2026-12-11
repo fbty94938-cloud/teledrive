@@ -9,7 +9,7 @@ import { runBackup } from "../runner";
 import { isWslNetworkPath } from "../sourceFolders";
 import { walkSourceFolders } from "../walker";
 import { uploadFileToTelegram } from "../../telegram/uploader";
-import { enqueueSave, isChannelQueueRateLimited } from "../../storage/indexQueue";
+import { enqueueSave } from "../../storage/indexQueue";
 import { isIndexReady, waitForIndexReady } from "../../telegram/indexReadiness";
 import { deleteMessages } from "../telegramOps";
 import {
