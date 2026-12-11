@@ -301,6 +301,40 @@ describe("IndexQueue integrity", () => {
     expect(committedStates(calls)[calls.length - 1]).toEqual(["b"]);
   });
 
+  it("does not let logout flush bypass a FloodWait returned by its in-flight catalog commit", async () => {
+    vi.useFakeTimers();
+    const calls: TeleFile[][] = [];
+    let rejectFirst!: (error: Error) => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    setCommitImplForTests(CHANNEL, async (state) => {
+      calls.push(state);
+      if (calls.length === 1) {
+        markStarted();
+        await new Promise<void>((_, reject) => { rejectFirst = reject; });
+      }
+    });
+
+    const saved = enqueueSave(CHANNEL, [A]).catch((error) => error as Error);
+    await started;
+    const flushing = flushAllQueues();
+
+    rejectFirst(new Error("A wait of 596 seconds is required"));
+    await vi.advanceTimersByTimeAsync(0);
+    const results = await flushing;
+
+    expect(results[0].status).toBe("failed");
+    expect(calls).toHaveLength(1);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+    await expect(saved).resolves.toBeInstanceOf(Error);
+
+    // The queue's own deadline retries the latest snapshot; flush did not
+    // issue a second Telegram write while the server cooldown was active.
+    await vi.advanceTimersByTimeAsync(597_000);
+    expect(calls).toHaveLength(2);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
   it("flush failure keeps the latest state for a later retry", async () => {
     vi.useFakeTimers();
     let fail = true;
