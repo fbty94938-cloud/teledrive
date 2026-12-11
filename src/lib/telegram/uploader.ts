@@ -251,6 +251,8 @@ export interface UploadAdvancedOptions {
   signal?: AbortSignal;
   /** Wait before issuing another Telegram file-part/finalize request (backup FloodWait gate). */
   waitForTelegramUploadPermit?: () => Promise<void>;
+  /** Synchronous recheck after acquiring a scheduler slot to close the wait/acquire race. */
+  isTelegramUploadPermitted?: () => boolean;
   /** Public PBKDF2 KDF salt base64 embedded into `TeleFile.enc.s`. */
   encryptionSaltB64?: string | null;
   /** Optional anonymized Telegram document filename when encrypting (e.g., `<id>.tde`). */
@@ -318,6 +320,55 @@ function buildBackupTelegramRandomId(
     .add(1);
 }
 
+/**
+ * Acquire a Telegram upload slot only after the catalog gate opens. Recheck
+ * synchronously after slot acquisition: if the catalog entered cooldown while
+ * this task waited in the shared scheduler, release the slot before sleeping.
+ * This prevents a long FloodWait from consuming scarce transfer capacity.
+ */
+async function withTelegramUploadRequestPermit<T>(
+  advanced: UploadAdvancedOptions | undefined,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const priority = advanced?.backupUploadId ? "background" : "foreground";
+  while (true) {
+    await advanced?.waitForTelegramUploadPermit?.();
+    if (advanced?.signal?.aborted) {
+      throw new DOMException("Upload aborted", "AbortError");
+    }
+
+    const releaseSlot = await telegramNetworkTuner.acquire(
+      "upload",
+      advanced?.signal,
+      priority,
+    );
+    if (advanced?.signal?.aborted) {
+      releaseSlot();
+      throw new DOMException("Upload aborted", "AbortError");
+    }
+    if (
+      advanced?.isTelegramUploadPermitted &&
+      !advanced.isTelegramUploadPermitted()
+    ) {
+      releaseSlot();
+      continue;
+    }
+
+    const startedAt = Date.now();
+    let completed = false;
+    try {
+      const result = await operation();
+      completed = true;
+      return result;
+    } finally {
+      releaseSlot();
+      if (completed) {
+        void observeTelegramRequestLatency(Date.now() - startedAt);
+      }
+    }
+  }
+}
+
 async function sendBackupDocumentWithStableRandomId(params: {
   channelId: string;
   file: Api.TypeInputFile;
@@ -326,13 +377,18 @@ async function sendBackupDocumentWithStableRandomId(params: {
   backupUploadId: string;
   segmentIndex: number;
   thumbFile?: File | Buffer;
+  advanced?: UploadAdvancedOptions;
 }): Promise<any> {
   const client = await getReadyClient() as any;
-  const peer = await client.getInputEntity(
-    canonicalChannelId(params.channelId),
+  const peer = await withTelegramUploadRequestPermit(
+    params.advanced,
+    () => client.getInputEntity(canonicalChannelId(params.channelId)),
   );
   const uploadedThumb = params.thumbFile
-    ? await client.uploadFile({ file: params.thumbFile, workers: 1 })
+    ? await withTelegramUploadRequestPermit(
+        params.advanced,
+        () => client.uploadFile({ file: params.thumbFile, workers: 1 }),
+      )
     : undefined;
   const request = new Api.messages.SendMedia({
     peer,
@@ -352,7 +408,10 @@ async function sendBackupDocumentWithStableRandomId(params: {
     ),
     entities: [],
   });
-  const updates = await client.invoke(request);
+  const updates = await withTelegramUploadRequestPermit(
+    params.advanced,
+    () => client.invoke(request),
+  );
   // GramJS uses this exact response mapper internally after sendFile's
   // messages.SendMedia call. Keep it so update variants resolve to a Message.
   return client._getResponseMessage(request, updates, peer);
@@ -640,43 +699,27 @@ async function uploadFileToTelegramAttempt(
           let partStartedAt = 0;
           await withTelegramRetry(
             async () => {
-              const releaseSlot = await telegramNetworkTuner.acquire(
-                "upload",
-                advanced?.signal,
-                advanced?.backupUploadId ? "background" : "foreground",
-              );
-              try {
-                if (advanced?.signal?.aborted) {
-                  throw new DOMException("Upload aborted", "AbortError");
-                }
-                await advanced?.waitForTelegramUploadPermit?.();
-                if (advanced?.signal?.aborted) {
-                  throw new DOMException("Upload aborted", "AbortError");
-                }
+              const client = await getReadyClient();
+              const request = isBigSeg
+                ? new Api.upload.SaveBigFilePart({
+                    fileId: segFileId,
+                    filePart: partIndex,
+                    fileTotalParts: segTotalParts,
+                    bytes: Buffer.from(wireBytes),
+                  })
+                : new Api.upload.SaveFilePart({
+                    fileId: segFileId,
+                    filePart: partIndex,
+                    bytes: Buffer.from(wireBytes),
+                  });
+              return await withTelegramUploadRequestPermit(advanced, () => {
                 partStartedAt = Date.now();
-                return await withTimeout(
-                  isBigSeg
-                    ? (await getReadyClient()).invoke(
-                        new Api.upload.SaveBigFilePart({
-                          fileId: segFileId,
-                          filePart: partIndex,
-                          fileTotalParts: segTotalParts,
-                          bytes: Buffer.from(wireBytes),
-                        })
-                      )
-                    : (await getReadyClient()).invoke(
-                        new Api.upload.SaveFilePart({
-                          fileId: segFileId,
-                          filePart: partIndex,
-                          bytes: Buffer.from(wireBytes),
-                        })
-                      ),
+                return withTimeout(
+                  client.invoke(request),
                   CHUNK_TIMEOUT_MS,
-                  chunkLabel
+                  chunkLabel,
                 );
-              } finally {
-                releaseSlot();
-              }
+              });
             },
             chunkLabel,
             5,
@@ -924,8 +967,9 @@ async function uploadFileToTelegramAttempt(
             );
             if (committed) return committed;
           }
-          const finalize = advanced?.backupUploadId
-            ? sendBackupDocumentWithStableRandomId({
+          if (advanced?.backupUploadId) {
+            return withTimeout(
+              sendBackupDocumentWithStableRandomId({
                 channelId,
                 file: inputFile,
                 fileName: baseTelegramFileName,
@@ -933,23 +977,29 @@ async function uploadFileToTelegramAttempt(
                 backupUploadId: advanced.backupUploadId,
                 segmentIndex: i,
                 thumbFile: thumbFile as File | Buffer | undefined,
-              })
-            : (await getReadyClient()).sendFile(canonicalChannelId(channelId), {
+                advanced,
+              }),
+              SENDFILE_TIMEOUT_MS,
+              finalizeLabel,
+            );
+          }
+
+          const client = await getReadyClient();
+          return withTelegramTransferSlot(
+            "upload",
+            () => withTimeout(
+              client.sendFile(canonicalChannelId(channelId), {
                 file: inputFile,
                 forceDocument: true,
                 caption,
                 parseMode: false,
                 ...(thumbFile ? { thumb: thumbFile as any } : {}),
-              });
-          return withTelegramTransferSlot(
-            "upload",
-            () => withTimeout(
-              finalize,
+              }),
               SENDFILE_TIMEOUT_MS,
               finalizeLabel,
             ),
             advanced?.signal,
-            advanced?.backupUploadId ? "background" : "foreground",
+            "foreground",
           );
         },
         finalizeLabel,
