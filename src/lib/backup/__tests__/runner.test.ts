@@ -245,6 +245,38 @@ describe("backup runner", () => {
     expect(result.error).toContain("FILE_PARTS_INVALID");
   });
 
+  it("processes all 4,223 files when one file has a terminal file-specific error", async () => {
+    vi.useFakeTimers();
+    const totalFiles = 4223;
+    const failingName = "file-002111.bin";
+    const files = Array.from({ length: totalFiles }, (_, index) => ({
+      relPath: `file-${String(index).padStart(6, "0")}.bin`,
+    }));
+    files[2111].relPath = failingName;
+    walkMock.mockResolvedValue(walk(files));
+
+    let uploadCalls = 0;
+    uploadMock.mockImplementation(async (_channelId, fileName) => {
+      uploadCalls++;
+      if (fileName === failingName) {
+        throw new Error("FILE_PARTS_INVALID");
+      }
+      return { id: 20_000 + uploadCalls } as any;
+    });
+
+    const run = runBackup({ triggeredBy: "manual" });
+    await vi.runAllTimersAsync();
+    const result = await run;
+
+    expect(result.totalFound).toBe(totalFiles);
+    expect(uploadCalls).toBe(totalFiles);
+    expect(result.filesUploaded).toBe(totalFiles - 1);
+    expect(result.filesFailed).toBe(1);
+    expect(result.status).toBe("partial");
+    expect(result.error).toContain(failingName);
+    expect(result.error).toContain("FILE_PARTS_INVALID");
+  }, 60_000);
+
   it("stops the remaining batch when the Telegram session is invalid", async () => {
     walkMock.mockResolvedValue(
       walk([
