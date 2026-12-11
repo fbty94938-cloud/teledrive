@@ -82,7 +82,11 @@ import { getPlatform, isMobilePlatform } from "@/lib/platform";
 import { hasAndroidBackupStoragePermission } from "./androidStorage";
 import type { TeleFile } from "../types";
 import { buildUploadCheckpointKey, clearUploadRecoveryState } from "../upload/uploadCheckpoints";
-import { AdaptiveBackupPacer, BACKUP_BATCH_SIZE } from "./pacing";
+import {
+  AdaptiveBackupPacer,
+  BACKUP_BATCH_SIZE,
+  BACKUP_FILE_CONCURRENCY,
+} from "./pacing";
 import i18n from "@/i18n";
 
 /**
@@ -756,31 +760,38 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
 
   const uploadFiles = diff.toUpload.filter((file) => !movedDestinations.has(file.absPath));
   const totalToUpload = uploadFiles.length;
-  for (let i = 0; indexReady && !indexPaused && i < totalToUpload; i++) {
-    if (opts.signal?.aborted) {
-      firstError ??= i18n.t("messages:backup.errors.cancelled");
-      break;
-    }
-    if (!isIndexReady()) {
-      indexPaused = true;
-      firstError ??= i18n.t("messages:indexLoad.changesPaused");
-      break;
-    }
 
-    const file = uploadFiles[i];
-    useBackupProgressStore.getState().setPhase("comparing", i, totalToUpload);
+  // Telegram uploads can complete out of order, but backup manifest and
+  // drive-index commits must remain single-writer and durable.
+  let manifestCommitTail: Promise<void> = Promise.resolve();
+  const commitManifestSerially = async <T>(operation: () => Promise<T>): Promise<T> => {
+    const previous = manifestCommitTail;
+    let release!: () => void;
+    manifestCommitTail = new Promise<void>((resolve) => { release = resolve; });
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+    }
+  };
+
+  let nextFileIndex = 0;
+  let stopSchedulingFiles = false;
+  let fatalRunError = false;
+
+  const processBackupFile = async (
+    file: (typeof walk.files)[number],
+    index: number,
+  ): Promise<void> => {
+    useBackupProgressStore.getState().setPhase("comparing", index, totalToUpload);
     let target: { fileName: string; folderPath: string };
     try {
-      target = computeUploadTarget(
-        file,
-        folders.paths,
-        rootDisplayBasename,
-        deviceRoot,
-      );
+      target = computeUploadTarget(file, folders.paths, rootDisplayBasename, deviceRoot);
     } catch (err) {
       filesFailed++;
       firstError ??= err instanceof Error ? err.message : String(err);
-      continue;
+      return;
     }
 
     const priorMatch = findManifestEntry(manifest, file.absPath);
@@ -790,307 +801,234 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       try {
         const localHash = await hashLocalFile(file.absPath);
         if (localHash === prior.hash) {
-          const touched = updateEntryStats(prior, {
-            mtimeMs: file.mtimeMs,
-            size: file.size,
+          const touched = updateEntryStats(prior, { mtimeMs: file.mtimeMs, size: file.size });
+          await commitManifestSerially(async () => {
+            await appendManifestEntry(channelId, manifest.generation, file.absPath, touched);
+            const nextEntries = { ...manifest.entries };
+            if (priorMatch && priorMatch.absPath !== file.absPath) delete nextEntries[priorMatch.absPath];
+            nextEntries[file.absPath] = touched;
+            manifest = { ...manifest, entries: nextEntries };
           });
-          await appendManifestEntry(
-            channelId,
-            manifest.generation,
-            file.absPath,
-            touched,
-          );
-          const nextEntries = { ...manifest.entries };
-          if (priorMatch && priorMatch.absPath !== file.absPath) {
-            delete nextEntries[priorMatch.absPath];
-          }
-          nextEntries[file.absPath] = touched;
-          manifest = { ...manifest, entries: nextEntries };
           filesSkipped++;
-          continue;
+          opts.onProgress?.({ uploaded: filesUploaded + filesSkipped, total: totalToUpload, currentFile: target.fileName });
+          return;
         }
       } catch (err) {
-        logger.warn(
-          `[backup.runner] hash comparison failed for ${target.fileName}; uploading:`,
-          err,
-        );
+        logger.warn(`[backup.runner] hash comparison failed for ${target.fileName}; uploading:`, err);
       }
     }
 
     if (!prior) {
-      const adopted = await adoptExistingUpload(
-        channelId,
-        target.folderPath,
-        target.fileName,
-        file,
-        hashSizeCap,
-      );
-      if (adopted) {
-        try {
-          await appendManifestEntry(
-            channelId,
-            manifest.generation,
-            file.absPath,
-            adopted,
-          );
-          manifest = {
-            ...manifest,
-            entries: { ...manifest.entries, [file.absPath]: adopted },
-          };
+      try {
+        const adopted = await adoptExistingUpload(channelId, target.folderPath, target.fileName, file, hashSizeCap);
+        if (adopted) {
+          await commitManifestSerially(async () => {
+            await appendManifestEntry(channelId, manifest.generation, file.absPath, adopted);
+            manifest = { ...manifest, entries: { ...manifest.entries, [file.absPath]: adopted } };
+          });
           filesSkipped++;
-          continue;
-        } catch (err) {
-          filesFailed++;
-          firstError ??= err instanceof Error ? err.message : String(err);
-          continue;
+          opts.onProgress?.({ uploaded: filesUploaded + filesSkipped, total: totalToUpload, currentFile: target.fileName });
+          return;
         }
+      } catch (err) {
+        filesFailed++;
+        firstError ??= err instanceof Error ? err.message : String(err);
+        logger.warn(`[backup.runner] could not adopt existing upload for ${target.fileName}:`, err);
+        return;
       }
     }
 
     if (file.size === 0) {
-      // Empty files cannot be transferred over Telegram MTProto document uploads.
-      // Skip safely to avoid infinite retry loops.
       filesSkipped++;
-      continue;
+      return;
     }
 
     const hashUpload = file.size <= hashSizeCap;
-    let activeFileCheckpointKey: string | null = null;
-    try {
-      opts.onProgress?.({
-        uploaded: i,
-        total: totalToUpload,
-        currentFile: target.fileName,
-      });
-      const checkpointKey = buildUploadCheckpointKey({
-        channelId,
-        folderPath: target.folderPath,
-        name: target.fileName,
-        size: file.size,
-        sourceKey: `backup:${file.absPath}:${file.mtimeMs}`,
-      });
-      activeFileCheckpointKey = checkpointKey;
-      const backupUploadId = buildBackupUploadId({
-        channelId,
-        folderPath: target.folderPath,
-        fileName: target.fileName,
-        absPath: file.absPath,
-        size: file.size,
-        mtimeMs: file.mtimeMs,
-      });
-      const upload = await uploadFileToTelegram(
-        channelId,
-        target.fileName,
-        file.size,
-        file.absPath,
-        target.folderPath,
-        (sent, total) => useBackupProgressStore.getState().setTransfer(sent, total),
-        (e) => {
-          backupPacer.noteFloodWait(e.floodSeconds);
-          useBackupProgressStore.getState().setRetry({
-            attempt: e.attempt,
-            maxAttempts: e.maxAttempts,
-            waitMs: e.waitMs,
-            floodSeconds: e.floodSeconds,
-          });
-        },
-        hashUpload,
-        undefined,
-        {
-          checkpointKey,
-          backupUploadId,
-          retainCheckpoint: true,
-          signal: opts.signal,
-        },
-      );
-      const wrapped = isHashedUploadResult(upload) ? upload : null;
-      const message = wrapped ? wrapped.message : upload;
-      const contentHash = wrapped?.hash ?? null;
-      const segments = wrapped?.segments;
-      const messageId = Number((message as { id?: unknown })?.id);
-      if (!Number.isFinite(messageId) || messageId <= 0) {
-        throw new Error(
-          `upload returned no usable message id: ${JSON.stringify(message).slice(0, 120)}`,
+    const checkpointKey = buildUploadCheckpointKey({
+      channelId,
+      folderPath: target.folderPath,
+      name: target.fileName,
+      size: file.size,
+      sourceKey: `backup:${file.absPath}:${file.mtimeMs}`,
+    });
+    const backupUploadId = buildBackupUploadId({
+      channelId,
+      folderPath: target.folderPath,
+      fileName: target.fileName,
+      absPath: file.absPath,
+      size: file.size,
+      mtimeMs: file.mtimeMs,
+    });
+
+    while (!opts.signal?.aborted) {
+      try {
+        opts.onProgress?.({ uploaded: filesUploaded + filesSkipped, total: totalToUpload, currentFile: target.fileName });
+        const upload = await uploadFileToTelegram(
+          channelId,
+          target.fileName,
+          file.size,
+          file.absPath,
+          target.folderPath,
+          (sent, total) => useBackupProgressStore.getState().setTransfer(sent, total),
+          (e) => {
+            backupPacer.noteFloodWait(e.floodSeconds);
+            useBackupProgressStore.getState().setRetry({
+              attempt: e.attempt,
+              maxAttempts: e.maxAttempts,
+              waitMs: e.waitMs,
+              floodSeconds: e.floodSeconds,
+            });
+          },
+          hashUpload,
+          undefined,
+          { checkpointKey, backupUploadId, retainCheckpoint: true, signal: opts.signal },
         );
-      }
+        const wrapped = isHashedUploadResult(upload) ? upload : null;
+        const message = wrapped ? wrapped.message : upload;
+        const contentHash = wrapped?.hash ?? null;
+        const segments = wrapped?.segments;
+        const messageId = Number((message as { id?: unknown })?.id);
+        if (!Number.isFinite(messageId) || messageId <= 0) {
+          throw new Error(`upload returned no usable message id: ${JSON.stringify(message).slice(0, 120)}`);
+        }
 
-      const { versions, previousMessageIds } = retireVersions(prior ?? undefined, messageId);
-      const entry: ManifestEntryV2 = {
-        mtimeMs: file.mtimeMs,
-        size: file.size,
-        messageId,
-        folderPath: target.folderPath,
-        uploadedAt: new Date().toISOString(),
-        ...(contentHash ? { hash: contentHash } : {}),
-        ...(segments ? { segments } : {}),
-        ...(previousMessageIds.length > 0 ? { previousMessageIds } : {}),
-        ...(versions.length > 0 ? { versions } : {}),
-      };
-      await appendManifestEntry(
-        channelId,
-        manifest.generation,
-        file.absPath,
-        entry,
-      );
-      const nextEntries = { ...manifest.entries };
-      if (priorMatch && priorMatch.absPath !== file.absPath) {
-        delete nextEntries[priorMatch.absPath];
-      }
-      nextEntries[file.absPath] = entry;
-      manifest = {
-        ...manifest,
-        lastAttemptAt: Date.now(),
-        entries: nextEntries,
-      };
-      // This is the commit boundary: until the durable manifest journal has
-      // the message id, retain the checkpoint so a restart can reconcile it.
-      clearUploadRecoveryState(checkpointKey);
+        const { versions, previousMessageIds } = retireVersions(prior ?? undefined, messageId);
+        const entry: ManifestEntryV2 = {
+          mtimeMs: file.mtimeMs,
+          size: file.size,
+          messageId,
+          folderPath: target.folderPath,
+          uploadedAt: new Date().toISOString(),
+          ...(contentHash ? { hash: contentHash } : {}),
+          ...(segments ? { segments } : {}),
+          ...(previousMessageIds.length > 0 ? { previousMessageIds } : {}),
+          ...(versions.length > 0 ? { versions } : {}),
+        };
 
-      const newTeleFile: TeleFile = {
-        id: `backup_${messageId}`,
-        name: target.fileName,
-        size: file.size,
-        mime: guessMimeFromName(target.fileName),
-        folderPath: target.folderPath,
-        messageId,
-        channelId,
-        uploadedAt: Date.now(),
-        ...(contentHash ? { hash: contentHash } : {}),
-        ...(segments ? { segments } : {}),
-        starred: false,
-        trashed: false,
-      };
-      const replacedIds = new Set([
-        ...previousMessageIds,
-        ...versions.map((v) => v.messageId),
-      ]);
-      const existingFiles = useFileStore.getState().files;
-      const kept = existingFiles.filter(
-        (f) =>
-          !replacedIds.has(Number(f.messageId)) &&
-          f.id !== newTeleFile.id &&
-          !(f.messageId === messageId && f.channelId === channelId),
-      );
-      const { healedFiles } = reconstructMissingFolders(
-        [...kept, newTeleFile],
-        channelId,
-      );
-      useFileStore.getState().setFiles(healedFiles);
-      queueBackupIndexSave(channelId, healedFiles);
+        await commitManifestSerially(async () => {
+          await appendManifestEntry(channelId, manifest.generation, file.absPath, entry);
+          const nextEntries = { ...manifest.entries };
+          if (priorMatch && priorMatch.absPath !== file.absPath) delete nextEntries[priorMatch.absPath];
+          nextEntries[file.absPath] = entry;
+          manifest = { ...manifest, lastAttemptAt: Date.now(), entries: nextEntries };
+          clearUploadRecoveryState(checkpointKey);
 
-      filesUploaded++;
-      backupPacer.noteSuccessfulFile();
-      uploadRetryAttempts.delete(file.absPath);
-      opts.onProgress?.({
-        uploaded: i + 1,
-        total: totalToUpload,
-        currentFile: target.fileName,
-      });
-
-      const queueRateLimited = Boolean(isChannelQueueRateLimited?.(channelId));
-      if (queueRateLimited && i < totalToUpload - 1) {
-        // Telegram rate limit active on the index queue; give it a breather to cool down
-        await interruptibleSleep(Math.min(backupPacer.delayAfterBatch() * 2, 5_000), opts.signal);
-      } else if (
-        filesUploaded > 0 &&
-        filesUploaded % BACKUP_BATCH_SIZE === 0 &&
-        i < totalToUpload - 1
-      ) {
-        await interruptibleSleep(backupPacer.delayAfterBatch(), opts.signal);
-      }
-    } catch (err) {
-      if (opts.signal?.aborted) break;
-      const floodSeconds = parseFloodWaitSeconds(err);
-      if (isHardError(err)) {
-        filesFailed++;
-        const message = describeUploadError(err);
-        firstError ??= `${target.fileName}: ${message}`;
-        if (isBackupWideFatalError(err)) {
-          filesFailed += totalToUpload - i - 1;
-          logger.error(
-            `[backup.runner] account/channel-level upload failure for ${target.fileName}; stopping the remaining batch:`,
-            err,
+          const newTeleFile: TeleFile = {
+            id: `backup_${messageId}`,
+            name: target.fileName,
+            size: file.size,
+            mime: guessMimeFromName(target.fileName),
+            folderPath: target.folderPath,
+            messageId,
+            channelId,
+            uploadedAt: Date.now(),
+            ...(contentHash ? { hash: contentHash } : {}),
+            ...(segments ? { segments } : {}),
+            starred: false,
+            trashed: false,
+          };
+          const replacedIds = new Set([...previousMessageIds, ...versions.map((v) => v.messageId)]);
+          const existingFiles = useFileStore.getState().files;
+          const kept = existingFiles.filter(
+            (f) =>
+              !replacedIds.has(Number(f.messageId)) &&
+              f.id !== newTeleFile.id &&
+              !(f.messageId === messageId && f.channelId === channelId),
           );
-          break;
-        }
-
-        // Examples include FILE_PARTS_INVALID, FILE_PART_INVALID and a
-        // permanently unusable per-file upload id. These do not imply that
-        // the Telegram account/channel is broken, so do not abandon 4,000
-        // unrelated files because one item cannot be uploaded.
-        if (activeFileCheckpointKey) {
-          clearUploadRecoveryState(activeFileCheckpointKey);
-        }
-        logger.warn(
-          `[backup.runner] terminal file-specific upload failure for ${target.fileName}; continuing with the next file:`,
-          err,
-        );
-        opts.onProgress?.({
-          uploaded: i + 1,
-          total: totalToUpload,
-          currentFile: target.fileName,
+          const { healedFiles } = reconstructMissingFolders([...kept, newTeleFile], channelId);
+          useFileStore.getState().setFiles(healedFiles);
+          queueBackupIndexSave(channelId, healedFiles);
         });
-        continue;
-      }
 
-      if (floodSeconds !== null) {
-        // Telegram's server deadline is authoritative. Never count a
-        // FLOOD_WAIT as a failed file or stop after an arbitrary number of waits.
-        const until = Date.now() + (floodSeconds + 2) * 1000;
-        logger.warn(
-          `[backup.runner] Telegram asked to wait ${floodSeconds}s; pausing the backup until ${new Date(until).toISOString()}`,
-        );
-        useBackupProgressStore.getState().setWaitingUntil(until);
-        await interruptibleSleep(until - Date.now(), opts.signal);
-        useBackupProgressStore.getState().setWaitingUntil(null);
-        if (!opts.signal?.aborted) {
-          i--; // retry this exact file with its existing upload checkpoint
+        filesUploaded++;
+        backupPacer.noteSuccessfulFile();
+        uploadRetryAttempts.delete(file.absPath);
+        opts.onProgress?.({ uploaded: filesUploaded + filesSkipped, total: totalToUpload, currentFile: target.fileName });
+
+        const remaining = filesUploaded + filesSkipped < totalToUpload;
+        if (remaining && isChannelQueueRateLimited?.(channelId)) {
+          await interruptibleSleep(Math.min(backupPacer.delayAfterBatch() * 2, 5_000), opts.signal);
+        } else if (remaining && filesUploaded > 0 && filesUploaded % BACKUP_BATCH_SIZE === 0) {
+          await interruptibleSleep(backupPacer.delayAfterBatch(), opts.signal);
+        }
+        return;
+      } catch (err) {
+        if (opts.signal?.aborted) return;
+        const floodSeconds = parseFloodWaitSeconds(err);
+        if (isHardError(err)) {
+          filesFailed++;
+          const message = describeUploadError(err);
+          firstError ??= `${target.fileName}: ${message}`;
+          if (isBackupWideFatalError(err)) {
+            fatalRunError = true;
+            stopSchedulingFiles = true;
+            logger.error(`[backup.runner] account/channel-level upload failure for ${target.fileName}; stopping new file uploads:`, err);
+          } else {
+            clearUploadRecoveryState(checkpointKey);
+            logger.warn(`[backup.runner] terminal file-specific upload failure for ${target.fileName}; continuing with other files:`, err);
+          }
+          opts.onProgress?.({ uploaded: filesUploaded + filesSkipped, total: totalToUpload, currentFile: target.fileName });
+          return;
+        }
+
+        if (floodSeconds !== null) {
+          backupPacer.noteFloodWait(floodSeconds);
+          const until = Date.now() + (floodSeconds + 2) * 1000;
+          logger.warn(`[backup.runner] Telegram asked to wait ${floodSeconds}s; pausing this file until ${new Date(until).toISOString()}`);
+          useBackupProgressStore.getState().setWaitingUntil(until);
+          await interruptibleSleep(until - Date.now(), opts.signal);
+          useBackupProgressStore.getState().setWaitingUntil(null);
+          if (opts.signal?.aborted) return;
           continue;
         }
-        break;
-      }
 
-      if (isTransientError(err)) {
-        const attempt = (uploadRetryAttempts.get(file.absPath) ?? 0) + 1;
-        uploadRetryAttempts.set(file.absPath, attempt);
-        const waitMs = backupRetryDelay(attempt);
-        const until = Date.now() + waitMs;
-        const msg = err instanceof Error ? err.message : String(err);
-        logger.warn(
-          `[backup.runner] transient upload failure for ${target.fileName}; retry ${attempt} in ${Math.ceil(waitMs / 1000)}s:`,
-          msg,
-        );
-        useBackupProgressStore.getState().setWaitingUntil(until);
-        opts.onProgress?.({
-          uploaded: i,
-          total: totalToUpload,
-          currentFile: target.fileName,
-        });
-        // A browser online event wakes the wait early; otherwise the bounded
-        // exponential timer retries automatically. Abort remains responsive.
-        await interruptibleSleep(waitMs, opts.signal, true);
-        useBackupProgressStore.getState().setWaitingUntil(null);
-        if (!opts.signal?.aborted) {
-          i--; // same source file, same buildUploadCheckpointKey
+        if (isTransientError(err)) {
+          const attempt = (uploadRetryAttempts.get(file.absPath) ?? 0) + 1;
+          uploadRetryAttempts.set(file.absPath, attempt);
+          const waitMs = backupRetryDelay(attempt);
+          const until = Date.now() + waitMs;
+          const message = err instanceof Error ? err.message : String(err);
+          logger.warn(`[backup.runner] transient upload failure for ${target.fileName}; retry ${attempt} in ${Math.ceil(waitMs / 1000)}s:`, message);
+          useBackupProgressStore.getState().setWaitingUntil(until);
+          opts.onProgress?.({ uploaded: filesUploaded + filesSkipped, total: totalToUpload, currentFile: target.fileName });
+          await interruptibleSleep(waitMs, opts.signal, true);
+          useBackupProgressStore.getState().setWaitingUntil(null);
+          if (opts.signal?.aborted) return;
           continue;
         }
-        break;
-      }
 
-      filesFailed++;
-      const msg = err instanceof Error ? err.message : String(err);
-      firstError ??= msg;
-      logger.warn(
-        `[backup.runner] failed to upload ${target.fileName}:`,
-        msg,
-      );
-      opts.onProgress?.({
-        uploaded: i + 1,
-        total: totalToUpload,
-        currentFile: target.fileName,
-      });
+        filesFailed++;
+        const message = err instanceof Error ? err.message : String(err);
+        firstError ??= `${target.fileName}: ${message}`;
+        logger.warn(`[backup.runner] failed to upload ${target.fileName}:`, message);
+        opts.onProgress?.({ uploaded: filesUploaded + filesSkipped, total: totalToUpload, currentFile: target.fileName });
+        return;
+      }
     }
-  }
+  };
+
+  const backupFileWorker = async (): Promise<void> => {
+    while (!opts.signal?.aborted && !stopSchedulingFiles) {
+      if (!isIndexReady()) {
+        indexPaused = true;
+        stopSchedulingFiles = true;
+        firstError ??= i18n.t("messages:indexLoad.changesPaused");
+        return;
+      }
+      const index = nextFileIndex++;
+      if (index >= totalToUpload) return;
+      await processBackupFile(uploadFiles[index], index);
+    }
+  };
+
+  const workerCount = indexReady && !indexPaused
+    ? Math.min(BACKUP_FILE_CONCURRENCY, totalToUpload)
+    : 0;
+  await Promise.all(Array.from({ length: workerCount }, () => backupFileWorker()));
+
+  // Already-started workers settle and journal successful uploads before we
+  // account for the files that a channel-wide fatal error prevented starting.
+  if (fatalRunError) filesFailed += Math.max(0, totalToUpload - nextFileIndex);
 
   const cancelled = Boolean(opts.signal?.aborted);
   if (!cancelled) useBackupProgressStore.getState().setPhase("saving");
