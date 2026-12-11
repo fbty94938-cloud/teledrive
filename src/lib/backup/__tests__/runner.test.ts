@@ -405,7 +405,12 @@ describe("backup runner", () => {
   it("does not upload when the active-run marker cannot be saved", async () => {
     walkMock.mockResolvedValue(walk([{ relPath: "must-not-start.txt" }]));
     vi.mocked(h.backend!.invoke).mockImplementation(async (command: string, args: any = {}) => {
-      if (command === "save_backup_manifest") throw new Error("manifest disk write failed");
+      if (command === "load_backup_manifest") {
+        return { base: null, generation: 0, journal: [] };
+      }
+      if (command === "save_backup_manifest") {
+        throw new Error("manifest disk write failed");
+      }
       return null;
     });
 
