@@ -11,6 +11,7 @@ import {
   IndexNotReadyError,
 } from "../indexQueue";
 import { isCurrentOptimisticState } from "../../../hooks/useFileActions";
+import { writePendingMarker, clearPendingMarker } from "../pendingIndex";
 import type { TeleFile } from "../../types";
 
 const CHANNEL = "chan_queue_test";
@@ -58,6 +59,42 @@ afterEach(() => {
 });
 
 describe("IndexQueue integrity", () => {
+  it("keeps backup paused while a durable catalog replay marker survives an app restart", () => {
+    // There is no in-memory queue, FloodWait timer, or server deadline here.
+    // The pending marker alone means the local catalog still needs replay.
+    writePendingMarker({
+      channelId: CHANNEL,
+      baseSavedAt: 10,
+      at: Date.now(),
+    });
+
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    // Bootstrap may prove the remote epoch already contains the change and
+    // discard the marker without creating a queue entry.
+    clearPendingMarker(CHANNEL);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
+  it("closes the gate until the optimistic catalog snapshot commits", async () => {
+    let finishCommit!: () => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    setCommitImplForTests(CHANNEL, async () => {
+      markStarted();
+      await new Promise<void>((resolve) => { finishCommit = resolve; });
+    });
+
+    const saved = enqueueSave(CHANNEL, [A]);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+    await started;
+
+    finishCommit();
+    await expect(saved).resolves.toBeUndefined();
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
+
   it("does not replay the catalog before the persisted Telegram deadline after restart", async () => {
     vi.useFakeTimers();
     const stored = new Map<string, string>();
