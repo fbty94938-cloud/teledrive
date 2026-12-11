@@ -884,7 +884,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         );
       }
 
-      const { versions, previousMessageIds } = retireVersions(prior, messageId);
+      const { versions, previousMessageIds } = retireVersions(prior ?? undefined, messageId);
       const entry: ManifestEntryV2 = {
         mtimeMs: file.mtimeMs,
         size: file.size,
