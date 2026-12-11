@@ -295,21 +295,23 @@ describe("backup runner", () => {
     expect(result.status).toBe("failed");
   });
 
-  it("keeps going when one file's folder path is too long", async () => {
+  it("preserves deep folder placement instead of rejecting paths longer than Telegram captions", async () => {
+    const deepPath = `${"x".repeat(1_100)}/f.txt`;
     walkMock.mockResolvedValue(
       walk([
         { relPath: "ok1.txt" },
-        { relPath: `${"x".repeat(950)}/f.txt` },
+        { relPath: deepPath },
         { relPath: "ok2.txt" },
       ]),
     );
 
     const result = await runBackup({ triggeredBy: "manual" });
 
-    expect(result.filesUploaded).toBe(2);
-    expect(result.filesFailed).toBe(1);
-    expect(result.status).toBe("partial");
-    expect(uploadMock).toHaveBeenCalledTimes(2);
+    expect(result.filesUploaded).toBe(3);
+    expect(result.filesFailed).toBe(0);
+    expect(result.status).toBe("success");
+    expect(uploadMock).toHaveBeenCalledTimes(3);
+    expect(uploadMock.mock.calls[1][4]).toHaveLength(1_000 + "x".length + "/f".length + 40); // long source hierarchy remains attached
   });
 
   it("replaces a changed file without leaving a duplicate", async () => {
