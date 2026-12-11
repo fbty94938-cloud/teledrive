@@ -8,6 +8,9 @@
 // dynamically increases the pause through AdaptiveBackupPacer below.
 export const BACKUP_BATCH_SIZE = 8;
 export const BACKUP_BASE_BREATHER_MS = 150;
+// Two files at once adds real parallelism for small files while the shared
+// Telegram scheduler still caps total MTProto requests and reserves UI slots.
+export const BACKUP_FILE_CONCURRENCY = 2;
 export const BACKUP_MAX_BREATHER_PENALTY_MS = 5_000;
 
 export class AdaptiveBackupPacer {
