@@ -81,7 +81,7 @@ import { isWebRuntime } from "../runtime/bridge";
 import { getPlatform, isMobilePlatform } from "@/lib/platform";
 import { hasAndroidBackupStoragePermission } from "./androidStorage";
 import type { TeleFile } from "../types";
-import { buildUploadCheckpointKey, clearUploadCheckpoint } from "../upload/uploadCheckpoints";
+import { buildUploadCheckpointKey, clearUploadRecoveryState } from "../upload/uploadCheckpoints";
 import { AdaptiveBackupPacer, BACKUP_BATCH_SIZE } from "./pacing";
 import i18n from "@/i18n";
 
@@ -131,18 +131,10 @@ function describeUploadError(err: unknown): string {
 }
 
 /**
- * Hard cap on the channel-side folderPath string. Telegram documents
- * cap the caption at 1024 chars; the `teledrive_file:${JSON.stringify(
- * {folder})}:` wrapper adds ~30 chars on top of the path, so we cap
- * the path at 900 to leave headroom. A path this long means the
- * source tree is deeply nested (50+ levels) — almost always a
- * missing exclude (e.g. user picked a folder that includes
- * node_modules or .git). The runner surfaces the cap violation as a
- * per-file error so the rest of the run continues; the user sees the
- * specific file path in the overlay's error and can either add an
- * exclude or shorten the source tree.
+ * Telegram captions are optional metadata, not the source of truth for
+ * folder placement. Deep folder paths stay intact in the durable backup
+ * manifest and drive index even when their caption is too long for Telegram.
  */
-const FOLDER_PATH_MAX_LENGTH = 900;
 
 /**
  * Files above this size are never read locally just to compare a hash.
@@ -952,7 +944,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       };
       // This is the commit boundary: until the durable manifest journal has
       // the message id, retain the checkpoint so a restart can reconcile it.
-      clearUploadCheckpoint(checkpointKey);
+      clearUploadRecoveryState(checkpointKey);
 
       const newTeleFile: TeleFile = {
         id: `backup_${messageId}`,
@@ -1027,7 +1019,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         // the Telegram account/channel is broken, so do not abandon 4,000
         // unrelated files because one item cannot be uploaded.
         if (activeFileCheckpointKey) {
-          clearUploadCheckpoint(activeFileCheckpointKey);
+          clearUploadRecoveryState(activeFileCheckpointKey);
         }
         logger.warn(
           `[backup.runner] terminal file-specific upload failure for ${target.fileName}; continuing with the next file:`,
@@ -1282,12 +1274,6 @@ function computeUploadTarget(
     channelFolderSegments.length > 0
       ? `${deviceRoot}/${channelFolderSegments.join("/")}`
       : deviceRoot;
-  if (folderPath.length > FOLDER_PATH_MAX_LENGTH) {
-    throw new Error(
-      `folder path exceeds ${FOLDER_PATH_MAX_LENGTH} chars (source tree too deep); ` +
-        `add an exclude pattern or shorten the source tree.`,
-    );
-  }
   return { fileName, folderPath };
 }
 
