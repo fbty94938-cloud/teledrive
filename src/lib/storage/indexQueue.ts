@@ -27,7 +27,7 @@
 
 import { Api } from "telegram";
 import bigInt from "big-integer";
-import { withTelegramRequestPriority } from "../telegram/networkTuning";
+import { withTelegramChannelRequest } from "../telegram/channelRequest";
 import { getReadyClient } from "../telegram/client";
 import { canonicalChannelId } from "../telegram/peerId";
 import { withTimeout, discoverIndex } from "./metadataStore";
@@ -53,7 +53,6 @@ import {
   getTelegramFloodWaitUntil,
   isTelegramFloodWaitActive,
   recordTelegramFloodWait,
-  waitForTelegramFloodWait,
 } from "../telegram/floodWaitGate";
 
 export { IndexNotReadyError } from "../telegram/indexReadiness";
@@ -1286,28 +1285,11 @@ class ChannelQueue {
    * a timed-out send may still have landed, so a retry can at worst create a
    * harmless orphan, never a corrupted epoch.
    */
-  private async withChannelRequestPriority<T>(
+  private withChannelRequestPriority<T>(
     priority: "interactive" | "background",
     operation: () => Promise<T>,
   ): Promise<T> {
-    while (true) {
-      await waitForTelegramFloodWait(this.channelId);
-      let deferred = false;
-      try {
-        const result = await withTelegramRequestPriority(priority, () => {
-          if (isTelegramFloodWaitActive(this.channelId)) {
-            deferred = true;
-            return Promise.resolve(undefined as T);
-          }
-          return operation();
-        });
-        if (!deferred) return result;
-      } catch (err) {
-        const seconds = parseFloodWaitSeconds(err);
-        if (seconds !== null) recordTelegramFloodWait(this.channelId, seconds);
-        throw err;
-      }
-    }
+    return withTelegramChannelRequest(this.channelId, priority, operation);
   }
 
   private async rpc<T>(fn: () => Promise<T>, label: string): Promise<T> {

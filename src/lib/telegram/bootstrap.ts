@@ -1,5 +1,5 @@
 import { getClient } from "./client";
-import { withTelegramRequestPriority } from "./networkTuning";
+import { withTelegramChannelRequest } from "./channelRequest";
 import { logger } from "@/lib/logger";
 import { ensureStorageChannel } from "./channelManager";
 import {
@@ -317,7 +317,7 @@ async function bootstrapTeleDriveInner(
     let recentMessages: any[] = [];
     try {
       recentMessages = await withTimeout(
-        withTelegramRequestPriority("background", () =>
+        withTelegramChannelRequest(channelId, "background", () =>
           client.getMessages(channelId, { limit: 400 }),
         ),
         12000,
@@ -327,7 +327,7 @@ async function bootstrapTeleDriveInner(
       logger.warn("[bootstrap] Standard orphan scan timed out, attempting fast fallback:", fetchErr);
       try {
         recentMessages = await withTimeout(
-          withTelegramRequestPriority("background", () =>
+          withTelegramChannelRequest(channelId, "background", () =>
             client.getMessages(channelId, { limit: 150 }),
           ),
           5000,
@@ -515,7 +515,7 @@ async function bootstrapTeleDriveInner(
     // scan re-add an old id that the manifest already replaced.
     try {
       const manifest = await ensureManifest(channelId, async (ids) => {
-        const messages = await withTelegramRequestPriority("background", () =>
+        const messages = await withTelegramChannelRequest(channelId, "background", () =>
           client.getMessages(channelId, { ids }),
         );
         const live = new Set<number>();
@@ -660,7 +660,7 @@ async function mergeBackupManifestSync(
   try {
     manifest = await ensureManifest(channelId, async (ids) => {
       const client = getClient();
-      const messages = await withTelegramRequestPriority("background", () =>
+      const messages = await withTelegramChannelRequest(channelId, "background", () =>
           client.getMessages(channelId, { ids }),
         );
       const live = new Set<number>();

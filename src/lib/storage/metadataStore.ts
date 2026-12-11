@@ -11,7 +11,7 @@ import { normalizeFolderFullPath, normalizeFolderPath } from "../utils";
 import { folderIdForPath } from "./folderIdentity";
 export { folderIdForPath } from "./folderIdentity";
 import { withTelegramRetry } from "../telegram/rateLimit";
-import { withTelegramRequestPriority } from "../telegram/networkTuning";
+import { withTelegramChannelRequest } from "../telegram/channelRequest";
 import {
   epochTimestamp,
   isManifestChunkCompatible,
@@ -310,7 +310,7 @@ export async function resolveChannelInputPeer(
     // deadline. Once granted, the scheduler slot remains held until the RPC settles.
     const abortTimer = setTimeout(() => controller.abort(), 5000);
     return withTimeout(
-      withTelegramRequestPriority(priority, operation, controller.signal),
+      withTelegramChannelRequest(channelId, priority, operation, controller.signal),
       5000,
       label,
     ).finally(() => clearTimeout(abortTimer));
@@ -733,7 +733,7 @@ export async function discoverIndex(channelId: string): Promise<DiscoveryResult>
   ): Promise<any[]> =>
     withTelegramRetry(async () => {
       const current = await getCurrentClientAndPeer();
-      return withTelegramRequestPriority("interactive", () =>
+      return withTelegramChannelRequest(channelId, "interactive", () =>
         withTimeout(
           current.client.getMessages(current.peer, params),
           timeoutMs,
@@ -1181,7 +1181,7 @@ export async function hasIndexRevisionChanged(
 
   let messages: any[] = [];
   try {
-    messages = await withTelegramRequestPriority("background", () =>
+    messages = await withTelegramChannelRequest(channelId, "background", () =>
       withTimeout(
         client.getMessages(peer, { ids: known.ids }),
         5000,
@@ -1265,7 +1265,7 @@ export async function loadIndexIncremental(
 
   let msgs: any[] = [];
   try {
-    msgs = await withTelegramRequestPriority("background", () =>
+    msgs = await withTelegramChannelRequest(channelId, "background", () =>
       withTimeout(
         client.getMessages(peer, {
           minId: sinceMsgId,
@@ -1401,7 +1401,7 @@ export async function deleteTelegramMessage(
   const peer = await resolveChannelInputPeer(channelId, client, priority);
   await withTelegramRetry(
     () =>
-      withTelegramRequestPriority(priority, () =>
+      withTelegramChannelRequest(priority === "interactive" ? channelId : channelId, priority, () =>
         withTimeout(
           client.deleteMessages(peer, [messageId], { revoke: true }),
           10_000,
