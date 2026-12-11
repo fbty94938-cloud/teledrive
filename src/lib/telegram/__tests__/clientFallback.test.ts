@@ -105,6 +105,7 @@ import {
   disconnectClient,
   ensureConnected,
   getClient,
+  getReadyClient,
   initClient,
   isClientConnected,
   reconnectAfterTransportError,
@@ -234,6 +235,39 @@ describe("initClient silent automatic route fallback", () => {
     // One initial connection plus exactly one shared reconstruction.
     expect(connectAttempts).toHaveLength(2);
     expect(isClientConnected()).toBe(true);
+  });
+
+  it("waits for the replacement client during transport recovery instead of exposing an uninitialized gap", async () => {
+    await initClient(12345, "hash", "");
+    const staleClient = getClient() as any;
+    staleClient.simulateDeadTransport();
+
+    let releaseConnect!: () => void;
+    blockedConnectGate = new Promise<void>((resolve) => {
+      releaseConnect = resolve;
+    });
+    const connectStarted = new Promise<void>((resolve) => {
+      connectStartedCallback = resolve;
+    });
+    holdNextConnect = true;
+
+    const recovery = reconnectAfterTransportError();
+    await connectStarted;
+
+    let readySettled = false;
+    const readyPromise = getReadyClient().then((client) => {
+      readySettled = true;
+      return client;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(readySettled).toBe(false);
+
+    releaseConnect();
+    const replacement = await recovery;
+    expect(await readyPromise).toBe(replacement);
+    expect(replacement).not.toBe(staleClient);
+    expect(replacement.connected).toBe(true);
   });
 
   it("rebuilds the Telegram transport when the stale socket never finishes disconnecting", async () => {

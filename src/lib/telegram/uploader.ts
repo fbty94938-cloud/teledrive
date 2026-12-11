@@ -1,6 +1,6 @@
 import { Api } from "telegram";
 import { logger } from "@/lib/logger";
-import { getClient } from "./client";
+import { getReadyClient } from "./client";
 import { canonicalChannelId } from "./peerId";
 // NOTE: we deliberately do NOT import @tauri-apps/plugin-fs here. Its
 // `open()` is gated by capability scopes (`fs:allow-open` etc.) — those
@@ -172,7 +172,7 @@ export async function detectAccountIsPremium(): Promise<boolean | null> {
     return cachedPremium.isPremium;
   }
   try {
-    const client = getClient() as any;
+    const client = await getReadyClient() as any;
     if (typeof client?.getMe !== "function") {
       return null;
     }
@@ -325,7 +325,7 @@ async function sendBackupDocumentWithStableRandomId(params: {
   segmentIndex: number;
   thumbFile?: File | Buffer;
 }): Promise<any> {
-  const client = getClient() as any;
+  const client = await getReadyClient() as any;
   const peer = await client.getInputEntity(
     canonicalChannelId(params.channelId),
   );
@@ -388,10 +388,10 @@ async function findCommittedBackupSegment(
   const messages = await withTimeout(
     withTelegramRequestPriority(
       "background",
-      () => getClient().getMessages(canonicalChannelId(channelId), {
+      () => getReadyClient().then((client) => client.getMessages(canonicalChannelId(channelId), {
         search: backupUploadId,
         limit: 20,
-      }),
+      })),
       signal,
     ),
     BACKUP_UPLOAD_LOOKUP_TIMEOUT_MS,
@@ -650,7 +650,7 @@ async function uploadFileToTelegramAttempt(
                 partStartedAt = Date.now();
                 return await withTimeout(
                   isBigSeg
-                    ? getClient().invoke(
+                    ? (await getReadyClient()).invoke(
                         new Api.upload.SaveBigFilePart({
                           fileId: segFileId,
                           filePart: partIndex,
@@ -658,7 +658,7 @@ async function uploadFileToTelegramAttempt(
                           bytes: Buffer.from(wireBytes),
                         })
                       )
-                    : getClient().invoke(
+                    : (await getReadyClient()).invoke(
                         new Api.upload.SaveFilePart({
                           fileId: segFileId,
                           filePart: partIndex,
@@ -924,7 +924,7 @@ async function uploadFileToTelegramAttempt(
                 segmentIndex: i,
                 thumbFile: thumbFile as File | Buffer | undefined,
               })
-            : getClient().sendFile(canonicalChannelId(channelId), {
+            : (await getReadyClient()).sendFile(canonicalChannelId(channelId), {
                 file: inputFile,
                 forceDocument: true,
                 caption,

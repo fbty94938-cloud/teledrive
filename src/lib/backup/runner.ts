@@ -44,7 +44,7 @@ import { useFileStore } from "@/stores/fileStore";
 import { useLicenseStore } from "@/stores/licenseStore";
 import { useAuthStore } from "@/stores/authStore";
 import { useBackupProgressStore } from "@/stores/backupProgressStore";
-import { ensureConnected, getClient } from "../telegram/client";
+import { getReadyClient } from "../telegram/client";
 import { restoreSession } from "../telegram/restoreSession";
 import { withTelegramRequestPriority } from "../telegram/networkTuning";
 import { getSecret, VAULT_KEY_CHANNEL_ID, channelIdKey } from "../secure/vault";
@@ -226,16 +226,15 @@ async function waitForBackupConnection(signal?: AbortSignal): Promise<boolean> {
   let attempt = 0;
   while (!signal?.aborted) {
     try {
-      let client: Awaited<ReturnType<typeof ensureConnected>>;
+      let client: Awaited<ReturnType<typeof getReadyClient>>;
       try {
-        client = await ensureConnected();
+        client = await getReadyClient();
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         // The app can render from its saved-account snapshot before the
         // background startup restore has installed the in-memory GramJS
-        // client. In that state ensureConnected() cannot reconnect because
-        // there is no client instance yet. Rehydrate the saved session once
-        // here, then continue through the normal connection checks.
+        // client. getReadyClient() waits for an initialization already underway;
+        // if no client exists at all, rehydrate the saved session once here.
         if (!/TelegramClient not initialized\. Call initClient first\./i.test(message)) {
           throw err;
         }
@@ -248,7 +247,7 @@ async function waitForBackupConnection(signal?: AbortSignal): Promise<boolean> {
             "Telegram's saved session could not be restored. Reconnect your Telegram account, then try the backup again.",
           );
         }
-        client = await ensureConnected();
+        client = await getReadyClient();
       }
       if (client.connected) {
         useBackupProgressStore.getState().setWaitingUntil(null);
@@ -526,7 +525,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
     );
 
   const verifyMessageIds = async (ids: number[]): Promise<Set<number>> => {
-    const client = getClient();
+    const client = await getReadyClient();
     const messages = await withTelegramRequestPriority(
       "background",
       () => client.getMessages(channelId, { ids }),

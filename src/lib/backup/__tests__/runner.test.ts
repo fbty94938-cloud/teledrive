@@ -47,11 +47,16 @@ vi.mock("../../telegram/uploader", () => ({
     "hash" in value,
 }));
 vi.mock("../../telegram/client", () => ({
-  ensureConnected: vi.fn(async () => {
+  getReadyClient: vi.fn(async () => {
     h.connectionCalls += 1;
     const error = h.connectionErrors.shift();
     if (error) throw error;
-    return { connected: h.connectionStates.shift() ?? true };
+    return {
+      connected: h.connectionStates.shift() ?? true,
+      getMessages: vi.fn(async (_peer: unknown, opts?: { ids?: number[] }) =>
+        (opts?.ids ?? []).filter((id) => h.liveIds?.has(id)).map((id) => ({ id })),
+      ),
+    };
   }),
   getClient: () => ({
     connected: true,
