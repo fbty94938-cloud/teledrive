@@ -726,6 +726,7 @@ export async function streamFileToLocalPath(
   await acquireWakeLock();
   try {
     for await (const chunk of iterateTelegramPlainChunks({
+      channelId,
       peer,
       segments,
       enc: options?.enc,
