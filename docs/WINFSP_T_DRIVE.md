@@ -8,6 +8,16 @@
 
 The Windows installer and native build have passed GitHub Actions. That proves the code compiles and packages; it does not prove a live Telegram account can mount and browse the drive on every Windows PC. The real-machine acceptance steps below are still required before calling the feature production-ready.
 
+## Windows prerequisite
+
+The TeleDrive NSIS installer does **not** bundle the WinFsp driver. Install the WinFsp 2.2 x64 runtime separately before opening TeleDrive's T: drive controls:
+
+- Official WinFsp 2.2 release: https://github.com/winfsp/winfsp/releases/tag/v2.2
+- The verified MSI used by CI: `winfsp-2.2.26323.msi`
+- CI verifies MSI SHA-256: `36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19`
+
+After the WinFsp installation finishes, install TeleDrive and restart it. Settings → Storage should report **WinFsp detected**. The Mount T: control stays disabled until WinFsp is found and the Telegram catalog is ready.
+
 ## Implemented path
 
 - The Windows-only Rust WinFsp host provides status, explicit mount, unmount, and a request/response broker.
@@ -54,8 +64,9 @@ The workflow does **not** yet prove a full live-account mount/read cycle through
 
 Run these checks on a Windows 10/11 x64 machine with WinFsp 2.2 installed:
 
-1. Install the generated TeleDrive x64 NSIS installer.
-2. Start TeleDrive and sign in to the Telegram account containing the files to test.
+1. Install WinFsp 2.2 x64 using the official installer linked above.
+2. Install the generated TeleDrive x64 NSIS installer.
+3. Start TeleDrive and sign in to the Telegram account containing the files to test.
 3. Open **Settings → Storage** and wait until the initial index/bootstrap is complete.
 4. Select **Mount T:**. Confirm that Windows reports the T: volume.
 5. In File Explorer, open `T:\\` and browse several folders. Confirm the names and sizes match the TeleDrive catalog.
