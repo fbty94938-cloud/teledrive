@@ -104,7 +104,7 @@ export async function takeSnapshot(
           : null;
         const id = Number(sentMessage?.id ?? (updates as any)?.id);
         if (!Number.isFinite(id) || id <= 0) {
-          throw new Error(`sendMessage returned no usable id: ${JSON.stringify(result).slice(0, 120)}`);
+          throw new Error(`sendMessage returned no usable id: ${JSON.stringify(updates).slice(0, 120)}`);
         }
 
         // Best-effort pin. If pinning fails (PEER_ID_INVALID-style error),
@@ -113,7 +113,7 @@ export async function takeSnapshot(
           await withTelegramChannelRequest(channelId, "background", () => client.invoke(
             new Api.messages.UpdatePinnedMessage({
               peer,
-              id: Number(result.id),
+              id,
               unpin: false,
               silent: true,
             }),
