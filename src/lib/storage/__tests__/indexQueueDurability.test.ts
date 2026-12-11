@@ -59,7 +59,7 @@ afterEach(() => {
 });
 
 describe("IndexQueue integrity", () => {
-  it("keeps the catalog cooldown active after recreating a queue from its persisted deadline", () => {
+  it("does not replay the catalog before the persisted Telegram deadline after restart", async () => {
     vi.useFakeTimers();
     const stored = new Map<string, string>();
     vi.stubGlobal("localStorage", {
@@ -67,15 +67,45 @@ describe("IndexQueue integrity", () => {
       setItem: (key: string, value: string) => stored.set(key, String(value)),
       removeItem: (key: string) => { stored.delete(key); },
     });
-    const retryAt = Date.now() + 4_000;
+    const retryAt = Date.now() + 596_000;
     localStorage.setItem(`teledrive_index_flood_until:${CHANNEL}`, String(retryAt));
+    const commit = vi.fn(async () => {});
 
-    // Simulate a fresh app process: no in-memory retry timer or queue survives.
-    getIndexQueue(CHANNEL);
+    // Simulate a fresh app process and a pending optimistic catalog replay.
+    setCommitImplForTests(CHANNEL, commit);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+    const saved = enqueueSave(CHANNEL, [A]);
+
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(commit).not.toHaveBeenCalled();
     expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
 
-    vi.advanceTimersByTime(4_001);
+    await vi.advanceTimersByTimeAsync(297_000);
+    await expect(saved).resolves.toBeUndefined();
+    expect(commit).toHaveBeenCalledTimes(1);
     expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
+  it("honors Telegram catalog FloodWaits longer than five minutes", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    setCommitImplForTests(CHANNEL, async () => {
+      calls++;
+      if (calls === 1) throw new Error("A wait of 596 seconds is required");
+    });
+
+    const saved = enqueueSave(CHANNEL, [A]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(calls).toBe(1);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(297_000);
+    await expect(saved).resolves.toBeUndefined();
+    expect(calls).toBe(2);
   });
 
   it("keeps workers paused while the post-cooldown catalog retry is in flight", async () => {
