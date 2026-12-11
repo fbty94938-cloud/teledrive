@@ -85,7 +85,7 @@ async function scoreStorageChannelCandidate(
       }
     }
     if (!sawIndex) {
-      const pinned = await withTelegramRequestPriority("background", () => client.getMessages(target, {
+      const pinned = await withTelegramChannelRequest(id, "background", () => client.getMessages(target, {
         filter: new Api.InputMessagesFilterPinned(),
         limit: 10,
       }));
@@ -192,7 +192,7 @@ export async function ensureStorageChannel(phone: string): Promise<string> {
     if (legacyId) {
       const canonical = canonicalChannelId(legacyId);
       try {
-        const peer = await withTelegramRequestPriority("interactive", () => client.getEntity(canonical));
+        const peer = await withTelegramChannelRequest(canonical, "interactive", () => client.getEntity(canonical));
         if (peer) {
           // Migrate: write under the phone-specific key so future lookups are fast
           await saveSecret(phoneKey, canonical);
