@@ -696,6 +696,17 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         useBackupProgressStore.getState().setWaitingUntil(until);
         await interruptibleSleep(until - Date.now(), opts.signal);
         useBackupProgressStore.getState().setWaitingUntil(null);
+        if (opts.signal?.aborted) {
+          return {
+            ...baseResult,
+            totalFound: walk.files.length,
+            missingFolders,
+            status: "cancelled",
+            error: i18n.t("messages:backup.errors.cancelled"),
+            durationMs: Date.now() - startedAt,
+            finishedAt: Date.now(),
+          };
+        }
         continue;
       }
 
@@ -710,6 +721,17 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         useBackupProgressStore.getState().setWaitingUntil(until);
         await interruptibleSleep(waitMs, opts.signal, true);
         useBackupProgressStore.getState().setWaitingUntil(null);
+        if (opts.signal?.aborted) {
+          return {
+            ...baseResult,
+            totalFound: walk.files.length,
+            missingFolders,
+            status: "cancelled",
+            error: i18n.t("messages:backup.errors.cancelled"),
+            durationMs: Date.now() - startedAt,
+            finishedAt: Date.now(),
+          };
+        }
         continue;
       }
 
