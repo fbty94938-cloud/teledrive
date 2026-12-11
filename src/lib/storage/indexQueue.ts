@@ -511,7 +511,7 @@ class ChannelQueue {
           : this.lastError?.message ?? String(this.lastError)
       );
       store.setIndexQueueRetryInSec(0);
-    } else if (this.retryTimer != null || this.stuckTimer != null) {
+    } else if (this.retryPending || this.retryTimer != null || this.stuckTimer != null) {
       store.setIndexQueueState("retrying");
       // Error message stays so users can see *why* we're retrying.
       if (this.lastError) {
