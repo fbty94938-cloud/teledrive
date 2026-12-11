@@ -457,7 +457,9 @@ class ChannelQueue {
       entry.resolve();
       this.successCount++;
       this.retryAttempt = 0;
-      this.retryPending = false;
+      if (!this.pending && !this.retryingEntry && !this.stuckEntry) {
+        this.retryPending = false;
+      }
       this.lastError = null;
       this.clearMarkerIfSettled(entry);
       this.updateStoreState();
@@ -558,7 +560,9 @@ class ChannelQueue {
             entry.resolve();
             this.successCount++;
             this.retryAttempt = 0;
-            this.retryPending = false;
+            if (!this.pending && !this.retryingEntry && !this.stuckEntry) {
+              this.retryPending = false;
+            }
             this.clearMarkerIfSettled(entry);
           } catch (err: any) {
             this.lastError = err;
@@ -567,7 +571,9 @@ class ChannelQueue {
               // still gets its turn.
               entry.reject(err);
               this.retryAttempt = 0;
-              this.retryPending = false;
+              if (!this.pending && !this.retryingEntry && !this.stuckEntry) {
+                this.retryPending = false;
+              }
               this.updateStoreState();
               continue;
             }
@@ -575,6 +581,9 @@ class ChannelQueue {
             this.scheduleRetry(err);
             return;
           }
+        }
+        if (!this.pending && !this.retryingEntry && !this.stuckEntry) {
+          this.retryPending = false;
         }
       } finally {
         this.inflight = null;
