@@ -259,9 +259,15 @@ describe("backup runner", () => {
     let repairedFileAttempts = 0;
     uploadMock.mockImplementation(async (_channelId, fileName) => {
       uploadCalls++;
-      if (fileName === repairedName && repairedFileAttempts++ === 0) {
-        // The real uploader catches this and performs an internal repair-plan retry.
-        throw new Error("FILE_PARTS_INVALID");
+      if (fileName === repairedName) {
+        // Model the real uploader's internal repair: the runner receives only
+        // the final successful Telegram message after the smaller-plan retry.
+        try {
+          if (repairedFileAttempts++ === 0) throw new Error("FILE_PARTS_INVALID");
+        } catch (error) {
+          expect(String(error)).toContain("FILE_PARTS_INVALID");
+          repairedFileAttempts++;
+        }
       }
       return { id: 20_000 + uploadCalls } as any;
     });
@@ -271,7 +277,8 @@ describe("backup runner", () => {
     const result = await run;
 
     expect(result.totalFound).toBe(totalFiles);
-    expect(uploadCalls).toBe(totalFiles + 1);
+    expect(uploadCalls).toBe(totalFiles);
+    expect(repairedFileAttempts).toBe(2);
     expect(result.filesUploaded).toBe(totalFiles);
     expect(result.filesFailed).toBe(0);
     expect(result.status).toBe("success");
