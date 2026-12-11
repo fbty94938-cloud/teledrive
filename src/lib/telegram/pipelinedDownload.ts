@@ -1,5 +1,4 @@
 import bigInt from "big-integer";
-import { logger } from "@/lib/logger";
 import { Api, errors, utils } from "telegram";
 import { parseFloodWaitSeconds, FLOOD_WAIT_CAP_SECONDS } from "./rateLimit";
 import { observeTelegramRequestLatency, telegramNetworkTuner } from "./networkTuning";
