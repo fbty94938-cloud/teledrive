@@ -253,7 +253,7 @@ export async function withTelegramRetry<T>(
         error: err,
       });
       if (signal?.aborted) throw createAbortError();
-      if (/disconnect|socket|network|fetch|timeout|reset/i.test(err?.message || String(err))) {
+      if (/disconnect|socket|network|fetch|timeout|reset/i.test(telegramErrorText(err))) {
         try {
           await reconnectAfterTransportError();
         } catch {
