@@ -38,6 +38,15 @@ function committedStates(calls: TeleFile[][]): string[][] {
   return calls.map((files) => files.map((f) => f.id));
 }
 
+function stubPendingIndexStorage(): void {
+  const values = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, String(value)),
+    removeItem: (key: string) => { values.delete(key); },
+  });
+}
+
 beforeEach(() => {
   resetQueuesForTests();
   useFileStore.setState({
@@ -62,6 +71,12 @@ describe("IndexQueue integrity", () => {
   it("keeps backup paused while a durable catalog replay marker survives an app restart", () => {
     // There is no in-memory queue, FloodWait timer, or server deadline here.
     // The pending marker alone means the local catalog still needs replay.
+    const stored = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, String(value)),
+      removeItem: (key: string) => { stored.delete(key); },
+    });
     writePendingMarker({
       channelId: CHANNEL,
       baseSavedAt: 10,
@@ -77,6 +92,7 @@ describe("IndexQueue integrity", () => {
   });
 
   it("closes the gate until the optimistic catalog snapshot commits", async () => {
+    stubPendingIndexStorage();
     let finishCommit!: () => void;
     let markStarted!: () => void;
     const started = new Promise<void>((resolve) => { markStarted = resolve; });
