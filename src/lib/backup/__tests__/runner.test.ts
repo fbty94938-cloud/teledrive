@@ -583,9 +583,12 @@ describe("backup runner", () => {
     vi.useFakeTimers();
     walkMock.mockResolvedValue(walk([{ relPath: "a.txt" }, { relPath: "b.txt" }]));
     let calls = 0;
-    uploadMock.mockImplementation(async () => {
+    const callsByFile = new Map<string, number>();
+    uploadMock.mockImplementation(async (_channelId, fileName) => {
       calls++;
-      if (calls <= 5) {
+      const fileCalls = (callsByFile.get(fileName) ?? 0) + 1;
+      callsByFile.set(fileName, fileCalls);
+      if (fileName === "a.txt" && fileCalls <= 5) {
         throw new Error("[upload] Failed after 5 attempts: A wait of 1 seconds is required");
       }
       return { id: 100 + calls } as any;
@@ -598,9 +601,11 @@ describe("backup runner", () => {
     expect(result.status).toBe("success");
     expect(result.filesUploaded).toBe(2);
     expect(result.filesFailed).toBe(0);
-    expect(uploadMock.mock.calls.map((c) => c[1])).toEqual([
-      "a.txt", "a.txt", "a.txt", "a.txt", "a.txt", "a.txt", "b.txt",
-    ]);
+    // File-level workers can interleave; all five retries must belong to a.txt,
+    // while b.txt is allowed to complete independently in parallel.
+    expect(callsByFile.get("a.txt")).toBe(6);
+    expect(callsByFile.get("b.txt")).toBe(1);
+    expect(calls).toBe(7);
   }, 15_000);
 
   it("keeps the same file queued through repeated transient network failures", async () => {
