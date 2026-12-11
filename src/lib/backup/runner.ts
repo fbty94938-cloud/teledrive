@@ -55,6 +55,7 @@ import {
   diffAgainstManifest,
   emptyManifest,
   ensureManifest,
+  findManifestEntry,
   guessMimeFromName,
   isManifestCorrupt,
   KEEP_VERSIONS,
@@ -599,7 +600,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   const movedDestinations = new Set<string>();
   if (indexReady && moveCandidates.size) {
     const possibleMoves = diff.toUpload.filter((file) =>
-      !manifest.entries[file.absPath] && file.size <= hashSizeCap &&
+      !findManifestEntry(manifest, file.absPath) && file.size <= hashSizeCap &&
       moveCandidates.has(moveCandidateKey(file.absPath, file.size)));
     for (const [i, file] of possibleMoves.entries()) {
       if (opts.signal?.aborted || !isIndexReady()) break;
@@ -754,7 +755,8 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       continue;
     }
 
-    const prior = manifest.entries[file.absPath];
+    const priorMatch = findManifestEntry(manifest, file.absPath);
+    const prior = priorMatch?.entry ?? null;
 
     if (prior?.hash && file.size <= hashSizeCap) {
       try {
@@ -770,10 +772,12 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
             file.absPath,
             touched,
           );
-          manifest = {
-            ...manifest,
-            entries: { ...manifest.entries, [file.absPath]: touched },
-          };
+          const nextEntries = { ...manifest.entries };
+          if (priorMatch && priorMatch.absPath !== file.absPath) {
+            delete nextEntries[priorMatch.absPath];
+          }
+          nextEntries[file.absPath] = touched;
+          manifest = { ...manifest, entries: nextEntries };
           filesSkipped++;
           continue;
         }
@@ -898,10 +902,15 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         file.absPath,
         entry,
       );
+      const nextEntries = { ...manifest.entries };
+      if (priorMatch && priorMatch.absPath !== file.absPath) {
+        delete nextEntries[priorMatch.absPath];
+      }
+      nextEntries[file.absPath] = entry;
       manifest = {
         ...manifest,
         lastAttemptAt: Date.now(),
-        entries: { ...manifest.entries, [file.absPath]: entry },
+        entries: nextEntries,
       };
       // This is the commit boundary: until the durable manifest journal has
       // the message id, retain the checkpoint so a restart can reconcile it.
@@ -1039,9 +1048,9 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   else status = "success";
 
   if (walkHealthy && !cancelled) {
-    const seen = new Set(walk.files.map((f) => f.absPath));
+    const seen = new Set(walk.files.map((f) => backupPathKey(f.absPath)));
     for (const [absPath, entry] of Object.entries(manifest.entries)) {
-      const missing = !seen.has(absPath);
+      const missing = !seen.has(backupPathKey(absPath));
       if (entry.sourceMissing !== missing) {
         manifest.entries[absPath] = { ...entry, sourceMissing: missing };
       }
@@ -1298,7 +1307,7 @@ async function deleteBackedUpFiles(
       .map((f) => [Number(f.messageId), f]),
   );
   const candidates = files.filter((f) => {
-    const entry = manifest.entries[f.absPath];
+    const entry = findManifestEntry(manifest, f.absPath)?.entry;
     return (
       entry &&
       f.size > 0 &&
@@ -1316,7 +1325,10 @@ async function deleteBackedUpFiles(
   ];
   const live = new Set<number>();
   try {
-    const ids = [...new Set(candidates.flatMap((f) => messageIdsFor(manifest.entries[f.absPath])))];
+    const ids = [...new Set(candidates.flatMap((f) => {
+      const entry = findManifestEntry(manifest, f.absPath)?.entry;
+      return entry ? messageIdsFor(entry) : [];
+    }))];
     for (let i = 0; i < ids.length; i += 100) {
       for (const id of await verifyMessageIds(ids.slice(i, i + 100))) live.add(id);
     }
@@ -1324,7 +1336,10 @@ async function deleteBackedUpFiles(
     logger.warn("[backup.runner] could not confirm copies in Telegram; nothing deleted:", err);
     return 0;
   }
-  const confirmed = candidates.filter((f) => messageIdsFor(manifest.entries[f.absPath]).every((id) => live.has(id)));
+  const confirmed = candidates.filter((f) => {
+    const entry = findManifestEntry(manifest, f.absPath)?.entry;
+    return Boolean(entry && messageIdsFor(entry).every((id) => live.has(id)));
+  });
   if (confirmed.length === 0) return 0;
 
   try {
