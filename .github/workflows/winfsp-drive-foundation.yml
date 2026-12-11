@@ -1,6 +1,7 @@
 name: WinFsp drive foundation
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - feature/teledrive-t-drive
