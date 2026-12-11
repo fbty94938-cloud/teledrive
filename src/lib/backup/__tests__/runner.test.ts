@@ -499,6 +499,7 @@ describe("backup runner", () => {
 
     expect(result.status).toBe("cancelled");
     expect(result.filesUploaded).toBe(2);
+    expect(uploadMock.mock.calls.every((call) => call[9]?.signal === controller.signal)).toBe(true);
     expect(deleteMock).not.toHaveBeenCalled();
   });
 
