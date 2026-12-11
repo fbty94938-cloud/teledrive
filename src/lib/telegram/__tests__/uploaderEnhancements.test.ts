@@ -150,11 +150,11 @@ describe("uploadFileToTelegram enhancements", () => {
     expect(sendFileMock.mock.calls[0][1].caption).toBe('teledrive_file:{"folder":"/Movies"}');
   });
 
-  it("pipelines multi-part small/medium uploads (<=10 MB) up to 4 concurrent SaveFilePart RPCs and preserves SHA-256", async () => {
-    expect(DEFAULT_BIG_PART_CONCURRENCY).toBe(4);
+  it("pipelines multi-part uploads up to 6 concurrent SaveFilePart RPCs and preserves SHA-256", async () => {
+    expect(DEFAULT_BIG_PART_CONCURRENCY).toBe(6);
 
     // 2.5 MiB -> 5 parts using SaveFilePart (not SaveBigFilePart)
-    const size = 2 * 1024 * 1024 + 512 * 1024;
+    const size = 6 * 1024 * 1024 + 512 * 1024;
     const payload = new Uint8Array(size);
     for (let i = 0; i < size; i += 251) {
       payload[i] = i & 0xff;
@@ -185,8 +185,8 @@ describe("uploadFileToTelegram enhancements", () => {
       true
     );
 
-    expect(maxInFlight).toBe(4);
-    expect(uploadedParts.size).toBe(5);
+    expect(maxInFlight).toBe(6);
+    expect(uploadedParts.size).toBe(13);
     expect(res.hash).toBe(expectedHash);
   }, 15_000);
 
