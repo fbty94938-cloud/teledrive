@@ -29,10 +29,9 @@
  * Two layers:
  *   - The Promise-chain mutex (T3.1) serializes concurrent `runBackup`
  *     invocations so they cannot race on file uploads.
- *   - The AbortSignal exposed via `useBackupRunner` lets the user cancel
- *     cleanly between uploads. Aborting mid-upload lets the current
- *     upload finish (can't safely kill a Telegram upload mid-stream)
- *     and then bails.
+ *   - The AbortSignal exposed via `useBackupRunner` stops new upload parts
+ *     from being scheduled, drains requests already accepted by Telegram,
+ *     persists resumable checkpoints, then exits without starting another file.
  */
 
 import { invoke } from "@tauri-apps/api/core";
@@ -46,6 +45,7 @@ import { useLicenseStore } from "@/stores/licenseStore";
 import { useAuthStore } from "@/stores/authStore";
 import { useBackupProgressStore } from "@/stores/backupProgressStore";
 import { ensureConnected, getClient } from "../telegram/client";
+import { withTelegramRequestPriority } from "../telegram/networkTuning";
 import { getSecret, VAULT_KEY_CHANNEL_ID, channelIdKey } from "../secure/vault";
 import { logEvent } from "../events";
 import {
@@ -470,7 +470,11 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
 
   const verifyMessageIds = async (ids: number[]): Promise<Set<number>> => {
     const client = getClient();
-    const messages = await client.getMessages(channelId, { ids });
+    const messages = await withTelegramRequestPriority(
+      "background",
+      () => client.getMessages(channelId, { ids }),
+      opts.signal,
+    );
     const live = new Set<number>();
     for (const message of messages ?? []) {
       const id = Number((message as { id?: unknown })?.id);
