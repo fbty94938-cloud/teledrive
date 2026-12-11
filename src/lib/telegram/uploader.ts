@@ -172,7 +172,7 @@ export async function detectAccountIsPremium(): Promise<boolean | null> {
     if (typeof client?.getMe !== "function") {
       return null;
     }
-    const me = await client.getMe();
+    const me = await withTelegramRequestPriority("interactive", () => client.getMe());
     const isPremium = typeof me?.premium === "boolean" ? me.premium : null;
     cachedPremium = { isPremium, checkedAt: now };
     return isPremium;
