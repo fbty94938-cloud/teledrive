@@ -37,14 +37,18 @@ vi.mock("../../telegram/uploader", () => ({
     "message" in value &&
     "hash" in value,
 }));
-vi.mock("../../telegram/client", () => ({
-  getClient: () => ({
+vi.mock("../../telegram/client", () => {
+  const client = {
     connected: true,
     connect: vi.fn(async () => {}),
     getMessages: vi.fn(async () => []),
     deleteMessages: vi.fn(async () => {}),
-  }),
-}));
+  };
+  return {
+    getClient: () => client,
+    ensureConnected: vi.fn(async () => client),
+  };
+});
 vi.mock("../../secure/vault", () => ({
   getSecret: vi.fn(async (key: string) =>
     key.startsWith("telegram_channel_id") ? "chan_hash" : null,
