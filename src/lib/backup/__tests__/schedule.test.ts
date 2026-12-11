@@ -72,9 +72,18 @@ describe("isBackupDue", () => {
     ).toBe(false);
   });
 
-  it("resumes an interrupted run even when scheduled backups are disabled", () => {
+  it("does not auto-resume an interrupted run when scheduled backups are disabled", () => {
     expect(
       isBackupDue(base({ intervalMinutes: null, activeRunId: "backup-resume-me" })),
+    ).toBe(false);
+    expect(
+      isBackupDue(base({ intervalMinutes: 0, activeRunId: "backup-resume-me" })),
+    ).toBe(false);
+  });
+
+  it("resumes an interrupted run when scheduled backups are enabled", () => {
+    expect(
+      isBackupDue(base({ intervalMinutes: 60, activeRunId: "backup-resume-me" })),
     ).toBe(true);
   });
 
