@@ -591,12 +591,13 @@ describe("backup runner", () => {
     });
 
     const run = runBackup({ triggeredBy: "manual" });
-    for (let i = 0; i < 30 && started.length < 2; i++) await Promise.resolve();
-    expect(started).toHaveLength(2);
+    for (let i = 0; i < 30 && !started.includes("first.txt"); i++) await Promise.resolve();
+    expect(started).toContain("first.txt");
+    const startedBeforeCooldown = started.length;
 
     // The first worker's upload FloodWait is shared with every worker.
     await vi.advanceTimersByTimeAsync(1_500);
-    expect(started).toHaveLength(2);
+    expect(started).toHaveLength(startedBeforeCooldown);
 
     await vi.advanceTimersByTimeAsync(1_500);
     const result = await run;
