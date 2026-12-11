@@ -329,6 +329,7 @@ function buildBackupTelegramRandomId(
 async function withTelegramUploadRequestPermit<T>(
   advanced: UploadAdvancedOptions | undefined,
   operation: () => Promise<T>,
+  observeLatency = false,
 ): Promise<T> {
   const priority = advanced?.backupUploadId ? "background" : "foreground";
   while (true) {
@@ -362,7 +363,7 @@ async function withTelegramUploadRequestPermit<T>(
       return result;
     } finally {
       releaseSlot();
-      if (completed) {
+      if (completed && observeLatency) {
         void observeTelegramRequestLatency(Date.now() - startedAt);
       }
     }
@@ -411,6 +412,7 @@ async function sendBackupDocumentWithStableRandomId(params: {
   const updates = await withTelegramUploadRequestPermit(
     params.advanced,
     () => client.invoke(request),
+    true,
   );
   // GramJS uses this exact response mapper internally after sendFile's
   // messages.SendMedia call. Keep it so update variants resolve to a Message.
@@ -950,7 +952,6 @@ async function uploadFileToTelegramAttempt(
       let finalizeAttempts = 0;
       const sentMsg = await withTelegramRetry(
         async () => {
-          await advanced?.waitForTelegramUploadPermit?.();
           if (advanced?.signal?.aborted) {
             throw new DOMException("Upload aborted", "AbortError");
           }
@@ -959,6 +960,7 @@ async function uploadFileToTelegramAttempt(
             advanced?.backupUploadId &&
             (finalizeAttempts > 1 || activeCheckpoint)
           ) {
+            await advanced.waitForTelegramUploadPermit?.();
             const committed = await findCommittedBackupSegment(
               channelId,
               advanced.backupUploadId,
