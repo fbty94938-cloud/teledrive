@@ -63,6 +63,7 @@ export class IndexRetryExhaustedError extends Error {
 import type { RemoteVaultMetadata, TeleFile } from "../types";
 import {
   writePendingMarker,
+  readPendingMarker,
   clearPendingMarker,
 } from "./pendingIndex";
 
@@ -294,13 +295,16 @@ class ChannelQueue {
   }
 
   isRateLimited(): boolean {
-    // A persisted FLOOD_WAIT deadline survives app restarts before a retry
-    // timer is rehydrated. Treat that server deadline as active too, so backup
-    // workers never resume just because the app was reopened mid-cooldown.
+    // The server FloodWait deadline, retry timer, and in-flight retry all keep
+    // the gate closed. Also inspect the durable pending-index marker: after a
+    // restart, the deadline can expire before bootstrap has replayed the
+    // optimistic catalog snapshot. The marker is removed only when bootstrap
+    // proves the remote epoch already contains it or a queue commit succeeds.
     return this.serverRetryAt > Date.now() ||
       this.retryTimer != null ||
       this.stuckTimer != null ||
-      this.retryPending;
+      this.retryPending ||
+      readPendingMarker(this.channelId) !== null;
   }
 
   /**
