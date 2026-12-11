@@ -1,6 +1,6 @@
 import { Api } from "telegram";
 import { logger } from "@/lib/logger";
-import { getClient } from "../telegram/client";
+import { ensureConnected, getClient } from "../telegram/client";
 import { canonicalChannelId } from "../telegram/peerId";
 import { TeleFile } from "../types";
 import { useFileStore } from "../../stores/fileStore";
@@ -297,8 +297,7 @@ export async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, lab
   }
 }
 
-export async function resolveChannelInputPeer(channelId: string) {
-  const client = getClient();
+export async function resolveChannelInputPeer(channelId: string, client = getClient()) {
   const id = canonicalChannelId(channelId);
   try {
     // Session cache is normally instant. Bound it anyway: a half-open
@@ -685,10 +684,48 @@ const MAX_MANIFEST_ATTEMPTS = 3;
  */
 export async function discoverIndex(channelId: string): Promise<DiscoveryResult> {
   logger.log("INDEX_DISCOVERY_START");
-  const client = getClient();
-  let peer: any;
+
+  // A reconnect replaces TelegramClient. Cache the resolved peer only for
+  // the client instance that produced it, and reacquire both inside each
+  // retry so a long index scan never stays pinned to a dead socket.
+  let peerClient: any = null;
+  let peer: any = null;
+  let peerResolution: Promise<void> | null = null;
+
+  const getCurrentClientAndPeer = async (): Promise<{ client: any; peer: any }> => {
+    const currentClient = await ensureConnected();
+    if (currentClient !== peerClient || !peer) {
+      if (!peerResolution) {
+        peerResolution = (async () => {
+          const resolvedPeer = await resolveChannelInputPeer(channelId, currentClient);
+          peerClient = currentClient;
+          peer = resolvedPeer;
+        })().finally(() => {
+          peerResolution = null;
+        });
+      }
+      await peerResolution;
+      if (currentClient !== peerClient) return getCurrentClientAndPeer();
+    }
+    return { client: currentClient, peer };
+  };
+
+  const fetchMessages = async (
+    params: any,
+    label: string,
+    timeoutMs: number,
+  ): Promise<any[]> =>
+    withTelegramRetry(async () => {
+      const current = await getCurrentClientAndPeer();
+      return withTimeout(
+        current.client.getMessages(current.peer, params),
+        timeoutMs,
+        label,
+      );
+    }, label, 3);
+
   try {
-    peer = await resolveChannelInputPeer(channelId);
+    await getCurrentClientAndPeer();
   } catch (err) {
     logger.warn("[metadataStore] discoverIndex: resolve failed:", err);
     return { status: "incomplete", reason: "network" };
@@ -718,18 +755,15 @@ export async function discoverIndex(channelId: string): Promise<DiscoveryResult>
   };
 
   const [pinnedRes, recentRes] = await Promise.allSettled([
-    withTimeout(
-      client.getMessages(peer, {
-        filter: new Api.InputMessagesFilterPinned(),
-        limit: 100,
-      }),
+    fetchMessages(
+      { filter: new Api.InputMessagesFilterPinned(), limit: 100 },
+      "client.getMessages(pinned)",
       INITIAL_FETCH_TIMEOUT_MS,
-      "client.getMessages(pinned)"
     ),
-    withTimeout(
-      client.getMessages(peer, { limit: 100 }),
+    fetchMessages(
+      { limit: 100 },
+      "client.getMessages(recent)",
       INITIAL_FETCH_TIMEOUT_MS,
-      "client.getMessages(recent)"
     ),
   ]);
 
@@ -769,10 +803,10 @@ export async function discoverIndex(channelId: string): Promise<DiscoveryResult>
       await Promise.allSettled(
         windowBatches.map(async (batch) => {
           try {
-            const result = await withTimeout(
-              client.getMessages(peer, { ids: batch }),
+            const result = await fetchMessages(
+              { ids: batch },
+              "client.getMessages(ids)",
               MANIFEST_FETCH_TIMEOUT_MS,
-              "client.getMessages(ids)"
             );
             if (Array.isArray(result)) addMessages(result);
           } catch (err) {
@@ -855,14 +889,14 @@ export async function discoverIndex(channelId: string): Promise<DiscoveryResult>
   for (let page = 0; page < SEARCH_MAX_PAGES && Date.now() < searchDeadline; page++) {
     let pageMessages: any[] = [];
     try {
-      pageMessages = await withTimeout(
-        client.getMessages(peer, {
+      pageMessages = await fetchMessages(
+        {
           search: "teledrive_index",
           limit: 100,
           ...(searchOffset > 0 ? { offsetId: searchOffset } : {}),
-        }),
+        },
+        "client.getMessages(search)",
         INITIAL_FETCH_TIMEOUT_MS,
-        "client.getMessages(search)"
       );
     } catch (err: any) {
       if (String(err?.message ?? err).includes("Timeout")) timedOut = true;
@@ -903,13 +937,13 @@ export async function discoverIndex(channelId: string): Promise<DiscoveryResult>
   while (scanned < HISTORY_MAX_MESSAGES && Date.now() < historyDeadline) {
     let pageMessages: any[] = [];
     try {
-      pageMessages = await withTimeout(
-        client.getMessages(peer, {
+      pageMessages = await fetchMessages(
+        {
           limit: 100,
           ...(historyOffset > 0 ? { offsetId: historyOffset } : {}),
-        }),
+        },
+        "client.getMessages(history)",
         INITIAL_FETCH_TIMEOUT_MS,
-        "client.getMessages(history)"
       );
     } catch (err: any) {
       if (String(err?.message ?? err).includes("Timeout")) timedOut = true;
