@@ -6,11 +6,42 @@ vi.mock("../client", () => ({
 
 import { reconnectAfterTransportError } from "../client";
 import {
+  clampFloodWait,
+  computeRetryDelay,
   isHardError,
   isTransientError,
   parseFloodWaitSeconds,
   withTelegramRetry,
 } from "../rateLimit";
+
+describe("Telegram server FloodWait duration", () => {
+  it("never shortens a server-requested wait longer than five minutes", () => {
+    const floodError = new Error("A wait of 596 seconds is required (caused by messages.SendMedia)");
+    expect(parseFloodWaitSeconds(floodError)).toBe(596);
+    expect(clampFloodWait(596)).toBe(596);
+    expect(computeRetryDelay(1, floodError)).toBeGreaterThanOrEqual(596_000);
+    expect(computeRetryDelay(1, floodError)).toBeLessThan(596_250);
+  });
+
+  it("does not retry an upload before a 596-second Telegram deadline", async () => {
+    vi.useFakeTimers();
+    const operation = vi.fn()
+      .mockRejectedValueOnce(new Error("A wait of 596 seconds is required"))
+      .mockResolvedValueOnce("uploaded");
+
+    const pending = withTelegramRetry(operation, "long flood wait", 3);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(operation).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(operation).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(297_000);
+    await expect(pending).resolves.toBe("uploaded");
+    expect(operation).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+});
 
 describe("Telegram retry cancellation", () => {
   it("treats AbortError as terminal and never retries it", async () => {
