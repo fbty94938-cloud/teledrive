@@ -60,6 +60,8 @@ export interface BackupManifestV2 {
   lastAttemptAt: number | null;
   lastSuccessAt: number | null;
   lastResult: BackupRunSummary | null;
+  /** Non-null while a backup process is active; survives app/PC interruption. */
+  activeRunId: string | null;
   entries: Record<string, ManifestEntryV2>;
   garbage: { messageId: number; folderPath: string; since: number }[];
 }
@@ -142,6 +144,7 @@ export function emptyManifest(channelId: string): BackupManifestV2 {
     lastAttemptAt: null,
     lastSuccessAt: null,
     lastResult: null,
+    activeRunId: null,
     entries: {},
     garbage: [],
   };
@@ -258,6 +261,10 @@ async function readManifest(
     lastAttemptAt: parsed.lastAttemptAt ?? null,
     lastSuccessAt: parsed.lastSuccessAt ?? null,
     lastResult: parsed.lastResult ?? null,
+    activeRunId:
+      typeof parsed.activeRunId === "string" && parsed.activeRunId.length > 0
+        ? parsed.activeRunId
+        : null,
   };
   replayJournal(manifest, loaded.journal ?? []);
 

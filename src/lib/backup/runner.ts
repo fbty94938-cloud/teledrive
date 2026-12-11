@@ -489,6 +489,33 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   const deviceRoot = resolveDeviceRoot(manifest);
   if (manifest.deviceRoot !== deviceRoot) manifest = { ...manifest, deviceRoot };
 
+  // Record an active-run marker before the first upload. If the app, process,
+  // or PC stops unexpectedly, startup catch-up can resume from the durable
+  // manifest and the per-file upload checkpoints instead of waiting a full
+  // schedule interval.
+  const activeRunId =
+    `backup-${startedAt.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  manifest = {
+    ...manifest,
+    activeRunId,
+    lastAttemptAt: startedAt,
+  };
+  try {
+    manifest.generation = await saveManifest(channelId, manifest);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.error("[backup.runner] could not persist active-run marker; refusing to upload:", err);
+    return {
+      ...baseResult,
+      totalFound: walk.files.length,
+      missingFolders,
+      error: `Backup paused because its restart marker could not be saved: ${message}`,
+      status: "failed",
+      durationMs: Date.now() - startedAt,
+      finishedAt: Date.now(),
+    };
+  }
+
   const hashSizeCap = opts.hashSizeCapBytes ?? DEFAULT_HASH_SIZE_CAP_BYTES;
   const diff = diffAgainstManifest(manifest, walk.files, opts.changedPaths);
   const moveCandidates = new Map<string, typeof diff.missing>();
@@ -987,6 +1014,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       : manifest.lastSuccessAt;
   manifest = {
     ...manifest,
+    activeRunId: null,
     lastAttemptAt: finishedAt,
     lastSuccessAt,
     lastResult: {

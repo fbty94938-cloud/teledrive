@@ -59,6 +59,17 @@ describe("manifest v2", () => {
     expect(loaded.entries["/b.txt"].messageId).toBe(101);
   });
 
+  it("persists and reloads the active-run marker", async () => {
+    const manifest = {
+      ...emptyManifest(CHANNEL),
+      activeRunId: "backup-resume-me",
+    };
+    manifest.generation = await saveManifest(CHANNEL, manifest);
+
+    const loaded = await loadManifest(CHANNEL);
+    expect(loaded.activeRunId).toBe("backup-resume-me");
+  });
+
   it("last journal line wins and stale generations are ignored", async () => {
     let manifest = emptyManifest(CHANNEL);
     manifest.generation = await saveManifest(CHANNEL, manifest);

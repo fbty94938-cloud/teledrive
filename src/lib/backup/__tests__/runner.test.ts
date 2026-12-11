@@ -12,7 +12,13 @@ import { uploadFileToTelegram } from "../../telegram/uploader";
 import { enqueueSave } from "../../storage/indexQueue";
 import { isIndexReady, waitForIndexReady } from "../../telegram/indexReadiness";
 import { deleteMessages } from "../telegramOps";
-import { emptyManifest, KEEP_VERSIONS, saveManifest, type ManifestEntryV2 } from "../manifest";
+import {
+  emptyManifest,
+  KEEP_VERSIONS,
+  loadManifest,
+  saveManifest,
+  type ManifestEntryV2,
+} from "../manifest";
 import { useFileStore } from "@/stores/fileStore";
 import { useLicenseStore } from "@/stores/licenseStore";
 import { useAuthStore } from "@/stores/authStore";
@@ -175,6 +181,22 @@ describe("WSL source path safety", () => {
 });
 
 describe("backup runner", () => {
+  it("persists an active-run marker before upload and clears it on completion", async () => {
+    walkMock.mockResolvedValue(walk([{ relPath: "restart-safe.txt" }]));
+    let markerDuringUpload: string | null = null;
+    uploadMock.mockImplementation(async () => {
+      markerDuringUpload = (await loadManifest(CHANNEL)).activeRunId ?? null;
+      return { id: 9901 } as any;
+    });
+
+    const result = await runBackup({ triggeredBy: "manual" });
+    const finalManifest = await loadManifest(CHANNEL);
+
+    expect(result.status).toBe("success");
+    expect(markerDuringUpload).toMatch(/^backup-/);
+    expect(finalManifest.activeRunId).toBeNull();
+  });
+
   it("keeps going when one file's folder path is too long", async () => {
     walkMock.mockResolvedValue(
       walk([
@@ -378,6 +400,20 @@ describe("backup runner", () => {
       retainCheckpoint: true,
     });
     vi.useRealTimers();
+  });
+
+  it("does not upload when the active-run marker cannot be saved", async () => {
+    walkMock.mockResolvedValue(walk([{ relPath: "must-not-start.txt" }]));
+    vi.mocked(h.backend!.invoke).mockImplementation(async (command: string, args: any = {}) => {
+      if (command === "save_backup_manifest") throw new Error("manifest disk write failed");
+      return null;
+    });
+
+    const result = await runBackup({ triggeredBy: "manual" });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toMatch(/restart marker could not be saved/i);
+    expect(uploadMock).not.toHaveBeenCalled();
   });
 
   it("does not upload when the durable backup manifest cannot be read", async () => {
