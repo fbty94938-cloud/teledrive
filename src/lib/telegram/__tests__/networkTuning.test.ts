@@ -1,0 +1,49 @@
+import { describe, expect, it } from "vitest";
+import { TelegramNetworkTuner } from "../networkTuning";
+
+describe("TelegramNetworkTuner", () => {
+  it("ramps concurrency up cautiously after clean acknowledgements", () => {
+    const tuner = new TelegramNetworkTuner();
+    expect(tuner.getConcurrency("download", 4, 6)).toBe(4);
+    for (let i = 0; i < 7; i++) {
+      tuner.recordSuccess("download", 512 * 1024, 100, 6);
+      expect(tuner.getConcurrency("download", 4, 6)).toBe(4);
+    }
+    tuner.recordSuccess("download", 512 * 1024, 100, 6);
+    expect(tuner.getConcurrency("download", 4, 6)).toBe(5);
+  });
+
+  it("cuts concurrency after flood wait and remembers the cooldown", () => {
+    const tuner = new TelegramNetworkTuner();
+    expect(tuner.getConcurrency("upload", 4, 4)).toBe(4);
+    expect(tuner.recordCongestion("upload", 4, 12_000)).toBe(2);
+    expect(tuner.snapshot("upload")?.cooldownUntil).toBeGreaterThan(Date.now());
+    expect(tuner.snapshot("upload")?.cleanAcknowledgements).toBe(0);
+  });
+
+  it("detects a latency spike before a flood wait arrives", () => {
+    const tuner = new TelegramNetworkTuner();
+    tuner.getConcurrency("download", 4, 6);
+    for (let i = 0; i < 4; i++) tuner.recordSuccess("download", 100_000, 100, 6);
+    expect(tuner.recordSuccess("download", 100_000, 1_200, 6)).toBe(2);
+    expect(tuner.snapshot("download")?.lastCongestionAt).toBeGreaterThan(0);
+  });
+
+  it("keeps upload and download budgets independently bounded", () => {
+    const tuner = new TelegramNetworkTuner();
+    expect(tuner.getConcurrency("upload", 4, 4)).toBe(4);
+    expect(tuner.getConcurrency("download", 4, 6)).toBe(4);
+    tuner.recordCongestion("download", 6);
+    expect(tuner.getConcurrency("download", 4, 6)).toBe(2);
+    expect(tuner.getConcurrency("upload", 4, 4)).toBe(4);
+  });
+
+  it("never exceeds a caller's requested ceiling", () => {
+    const tuner = new TelegramNetworkTuner();
+    tuner.getConcurrency("download", 4, 6);
+    for (let i = 0; i < 24; i++) {
+      tuner.recordSuccess("download", 512 * 1024, 100, 6);
+    }
+    expect(tuner.getConcurrency("download", 2, 2)).toBe(2);
+  });
+});

@@ -1,4 +1,5 @@
-import { getClient } from "./client";
+import { ensureConnected, getClient } from "./client";
+import { withTelegramRetry } from "./rateLimit";
 import { logger } from "@/lib/logger";
 import { canonicalChannelId } from "./peerId";
 import { getPlatform } from "../platform";
@@ -340,8 +341,7 @@ function toNumber(val: any): number {
 /**
  * Safely resolves a channel ID string to a peer entity for GramJS client queries.
  */
-async function resolvePeer(channelId: string): Promise<any> {
-  const client = getClient();
+async function resolvePeer(channelId: string, client = getClient()): Promise<any> {
   const id = canonicalChannelId(channelId);
   try {
     return await client.getInputEntity(id);
@@ -356,20 +356,18 @@ export async function resolveDownloadSegments(
   messageId: number,
   options?: DownloadFileOptions
 ): Promise<{ peer: any; segments: ResolvedDownloadSegment[]; totalSize: number }> {
-  const client = getClient();
-  if (!client.connected) {
-    await client.connect();
-  }
-
-  const peer = await resolvePeer(channelId);
+  const client = await ensureConnected();
+  const peer = await resolvePeer(channelId, client);
   const segSpecs =
     options?.segments && options.segments.length > 0
       ? options.segments
       : [{ messageId, size: 0 }];
 
-  const messages = await client.getMessages(peer, {
-    ids: segSpecs.map((s) => s.messageId),
-  });
+  const messages = await withTelegramRetry(
+    () => client.getMessages(peer, { ids: segSpecs.map((s) => s.messageId) }),
+    "resolve download segment metadata",
+    5,
+  );
   const byId = new Map<number, any>();
   for (const m of Array.isArray(messages) ? messages : []) {
     if (m?.id) byId.set(Number(m.id), m);

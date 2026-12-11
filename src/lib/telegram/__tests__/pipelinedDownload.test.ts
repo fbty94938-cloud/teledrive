@@ -1,4 +1,13 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { telegramNetworkTuner } from "../networkTuning";
+
+const { reconnectMock } = vi.hoisted(() => ({
+  reconnectMock: vi.fn(),
+}));
+
+vi.mock("../client", () => ({
+  reconnectAfterTransportError: reconnectMock,
+}));
 import { Api } from "telegram";
 import { errors } from "telegram";
 import bigInt from "big-integer";
@@ -23,6 +32,11 @@ function makeFakeDocMedia(size: number, dcId = 2): Api.MessageMediaDocument {
 }
 
 describe("iteratePipelinedDownloadParts", () => {
+  beforeEach(() => {
+    telegramNetworkTuner.reset();
+    reconnectMock.mockReset();
+  });
+
   it("pipelines up to 3 concurrent GetFile requests and emits bytes strictly in order", async () => {
     const partSize = 512 * 1024;
     const totalSize = partSize * 3 + 100_000;
@@ -74,6 +88,81 @@ describe("iteratePipelinedDownloadParts", () => {
     const out = Buffer.concat(collected);
     expect(out.length).toBe(totalSize);
     expect(new Uint8Array(out)).toEqual(payload);
+  }, 15_000);
+
+  it("reacquires the replacement Telegram client after a dead transport", async () => {
+    const partSize = 512 * 1024;
+    const payload = new Uint8Array(partSize).fill(42);
+    const oldClient = {
+      getSender: vi.fn(async (dcId: number) => ({ dcId, from: "old" })),
+      invokeWithSender: vi.fn(async () => { throw new Error("socket hang up"); }),
+    };
+    const replacementClient = {
+      getSender: vi.fn(async (dcId: number) => ({ dcId, from: "new" })),
+      invokeWithSender: vi.fn(async (req: Api.upload.GetFile) => new Api.upload.File({
+        type: new Api.storage.FileUnknown(),
+        mtime: 1700000000,
+        bytes: Buffer.from(payload.subarray(0, Number(req.limit))),
+      })),
+    };
+    reconnectMock.mockResolvedValue(replacementClient);
+    const chunks: Uint8Array[] = [];
+
+    for await (const chunk of iteratePipelinedDownloadParts({
+      client: oldClient,
+      media: makeFakeDocMedia(partSize),
+      fileSize: partSize,
+      requestSize: partSize,
+      concurrency: 1,
+    })) chunks.push(chunk);
+
+    expect(reconnectMock).toHaveBeenCalledTimes(1);
+    expect(oldClient.invokeWithSender).toHaveBeenCalledTimes(1);
+    expect(replacementClient.getSender).toHaveBeenCalledTimes(1);
+    expect(replacementClient.invokeWithSender).toHaveBeenCalledTimes(1);
+    expect(Buffer.concat(chunks.map((x) => Buffer.from(x)))).toEqual(payload);
+  });
+
+  it("ramps download concurrency back up after a transient FLOOD_WAIT", async () => {
+    const partSize = 512 * 1024;
+    const totalSize = partSize * 24;
+    let inFlight = 0;
+    let maxAfterRecovery = 0;
+    let flooded = false;
+    const client = {
+      getSender: vi.fn(async (dcId: number) => ({ dcId })),
+      invokeWithSender: vi.fn(async (req: Api.upload.GetFile) => {
+        const partIndex = Math.floor(Number(req.offset.toString()) / partSize);
+        if (!flooded) {
+          flooded = true;
+          const error = new Error("A wait of 1 seconds is required");
+          (error as any).seconds = 1;
+          throw error;
+        }
+        inFlight++;
+        if (partIndex >= 6) maxAfterRecovery = Math.max(maxAfterRecovery, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight--;
+        return new Api.upload.File({
+          type: new Api.storage.FileUnknown(),
+          mtime: 1700000000,
+          bytes: Buffer.alloc(Number(req.limit), 3),
+        });
+      }),
+    };
+
+    let yielded = 0;
+    for await (const _chunk of iteratePipelinedDownloadParts({
+      client,
+      media: makeFakeDocMedia(totalSize),
+      fileSize: totalSize,
+      requestSize: partSize,
+      concurrency: 4,
+    })) yielded++;
+
+    expect(yielded).toBeGreaterThan(8);
+    expect(maxAfterRecovery).toBeGreaterThan(1);
+    expect(maxAfterRecovery).toBeLessThanOrEqual(4);
   }, 15_000);
 
   it("switches DC on FileMigrateError and preserves exact byte-range slices across part boundaries", async () => {
@@ -190,6 +279,7 @@ describe("iteratePipelinedDownloadParts", () => {
     const partSize = 512 * 1024;
     const totalSize = partSize * 6;
     const runWithConcurrency = async (concurrency?: number) => {
+      telegramNetworkTuner.reset();
       let inFlight = 0;
       let maxInFlight = 0;
       const client = {

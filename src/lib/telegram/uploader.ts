@@ -13,6 +13,7 @@ import { Buffer } from "buffer";
 import { invoke } from "@tauri-apps/api/core";
 import { withTimeout } from "../storage/metadataStore";
 import { withTelegramRetry } from "./rateLimit";
+import { telegramNetworkTuner } from "./networkTuning";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex } from "@noble/hashes/utils";
 import i18n from "@/i18n";
@@ -560,7 +561,9 @@ export async function uploadFileToTelegram(
       const resumeFromPart = canResume ? activeCheckpoint!.completedParts : 0;
 
       const targetConcurrency = segTotalParts > 1 ? DEFAULT_BIG_PART_CONCURRENCY : 1;
-      let partConcurrency = targetConcurrency;
+      let partConcurrency = targetConcurrency > 1
+        ? telegramNetworkTuner.getConcurrency("upload", targetConcurrency, targetConcurrency)
+        : 1;
       let cleanAcksSinceDrop = 0;
       let wireSentBytes = 0;
       let abortedError: any = null;
@@ -585,7 +588,15 @@ export async function uploadFileToTelegram(
       };
 
       const dispatchPart = async (partIndex: number, wireBytes: Uint8Array) => {
-        while (inFlight.size >= partConcurrency && !abortedError) {
+        while (
+          inFlight.size >= Math.min(
+            partConcurrency,
+            targetConcurrency > 1
+              ? telegramNetworkTuner.getConcurrency("upload", targetConcurrency, targetConcurrency)
+              : 1,
+          ) &&
+          !abortedError
+        ) {
           await Promise.race(inFlight).catch(() => {});
         }
         if (abortedError) return;
@@ -594,6 +605,7 @@ export async function uploadFileToTelegram(
         let retriedThisPart = false;
         let task!: Promise<void>;
         task = (async () => {
+          const partStartedAt = Date.now();
           await withTelegramRetry(
             () =>
               withTimeout(
@@ -620,8 +632,19 @@ export async function uploadFileToTelegram(
             5,
             (e) => {
               retriedThisPart = true;
+              if (targetConcurrency > 1) {
+                telegramNetworkTuner.recordCongestion(
+                  "upload",
+                  targetConcurrency,
+                  e.floodSeconds !== null ? e.floodSeconds * 1000 : 0,
+                );
+                partConcurrency = Math.min(
+                  partConcurrency,
+                  telegramNetworkTuner.getConcurrency("upload", targetConcurrency, targetConcurrency),
+                );
+              }
               if (e.floodSeconds !== null && partConcurrency > 1) {
-                partConcurrency = nextConcurrencyAfterFlood(partConcurrency);
+                // The shared tuner has already applied multiplicative decrease.
                 cleanAcksSinceDrop = 0;
               }
               onRetry?.({
@@ -632,13 +655,22 @@ export async function uploadFileToTelegram(
           );
 
           if (!retriedThisPart) {
-            const recovered = nextConcurrencyAfterCleanAck(
-              partConcurrency,
-              targetConcurrency,
-              cleanAcksSinceDrop
-            );
-            partConcurrency = recovered.concurrency;
-            cleanAcksSinceDrop = recovered.cleanAcksSinceDrop;
+            if (targetConcurrency > 1) {
+              partConcurrency = telegramNetworkTuner.recordSuccess(
+                "upload",
+                wireBytes.length,
+                Date.now() - partStartedAt,
+                targetConcurrency,
+              );
+            } else {
+              const recovered = nextConcurrencyAfterCleanAck(
+                partConcurrency,
+                targetConcurrency,
+                cleanAcksSinceDrop
+              );
+              partConcurrency = recovered.concurrency;
+              cleanAcksSinceDrop = recovered.cleanAcksSinceDrop;
+            }
           }
 
           wireSentBytes += wireBytes.length;
