@@ -610,6 +610,55 @@ describe("backup runner", () => {
     vi.unstubAllGlobals();
   });
 
+  it("shares an exhausted file-part FloodWait with sibling workers before retrying the file", async () => {
+    vi.useFakeTimers();
+    const stored = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, String(value)),
+      removeItem: (key: string) => { stored.delete(key); },
+    });
+    walkMock.mockResolvedValue(walk([
+      { relPath: "first.txt" },
+      { relPath: "second.txt" },
+      { relPath: "third.txt" },
+    ]));
+
+    const started: string[] = [];
+    let firstAttempts = 0;
+    uploadMock.mockImplementation(async (...args: any[]) => {
+      const fileName = String(args[1]);
+      started.push(fileName);
+      if (fileName === "first.txt" && firstAttempts++ === 0) {
+        // Model the uploader exhausting its inner retries: the final error
+        // reaches runBackup's catch path without a last onRetry callback.
+        throw new Error("[SaveFilePart] Failed after 5 attempts: A wait of 2 seconds is required");
+      }
+      return { id: 9_700 + started.length } as any;
+    });
+
+    const run = runBackup({ triggeredBy: "manual" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(started).toContain("first.txt");
+    const beforeDeadline = started.length;
+
+    // The sibling worker may already have started, but no further file or
+    // retry is allowed to start while the shared deadline remains active.
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(started).toHaveLength(beforeDeadline);
+
+    await vi.advanceTimersByTimeAsync(1_500);
+    const result = await run;
+
+    expect(result.status).toBe("success");
+    expect(result.filesUploaded).toBe(3);
+    expect(firstAttempts).toBe(2);
+    expect(started.filter((name) => name === "first.txt")).toHaveLength(2);
+    expect(new Set(started)).toEqual(new Set(["first.txt", "second.txt", "third.txt"]));
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
   it("waits for Telegram to reconnect before beginning the backup", async () => {
     vi.useFakeTimers();
     h.connectionStates = [false, false, true];
