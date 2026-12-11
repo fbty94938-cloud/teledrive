@@ -147,6 +147,10 @@ export function BackupProgressOverlay() {
       if (state.lastResult.missingRoots.length > 0) {
         parts.push(t("backup.summaryMissing", { count: state.lastResult.missingRoots.length }));
       }
+      // A partial run must expose its first concrete file/error to the user.
+      // The title remains concise; the truncated sublabel keeps the full
+      // diagnostic in its title tooltip.
+      if (state.error) parts.push(state.error);
       return parts.join(" · ");
     }
     if (state.status === "failed" && state.error) return state.error;

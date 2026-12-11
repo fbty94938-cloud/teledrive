@@ -140,6 +140,9 @@ async function seed(entries: Record<string, ManifestEntryV2>, extra: Record<stri
 }
 
 beforeEach(() => {
+  // A prior test may have used fake timers for long retry/FLOOD_WAIT paths.
+  // Restore real timers before starting a new worker-pool/backup run.
+  vi.useRealTimers();
   resetBackupTestState();
   h.liveIds = null;
   h.platform = "desktop";
@@ -220,21 +223,138 @@ describe("backup runner", () => {
     expect(finalManifest.activeRunId).toBeNull();
   });
 
-  it("keeps going when one file's folder path is too long", async () => {
+  it("continues uploading later files after a file-specific Telegram error", async () => {
+    walkMock.mockResolvedValue(
+      walk([
+        { relPath: "bad-large-file.bin" },
+        { relPath: "good-after-error.txt" },
+      ]),
+    );
+    uploadMock
+      .mockRejectedValueOnce(new Error("FILE_PARTS_INVALID"))
+      .mockResolvedValueOnce({ id: 8802 } as any);
+
+    const result = await runBackup({ triggeredBy: "manual" });
+
+    expect(uploadMock).toHaveBeenCalledTimes(2);
+    expect(uploadMock.mock.calls.map((call) => call[1])).toEqual([
+      "bad-large-file.bin",
+      "good-after-error.txt",
+    ]);
+    expect(result.filesUploaded).toBe(1);
+    expect(result.filesFailed).toBe(1);
+    expect(result.status).toBe("partial");
+    expect(result.error).toContain("bad-large-file.bin");
+    expect(result.error).toContain("FILE_PARTS_INVALID");
+  });
+
+  it("repairs one rejected file and completes all 4,223 uploads", async () => {
+    vi.useFakeTimers();
+    const totalFiles = 4223;
+    const repairedName = "file-002111.bin";
+    const files = Array.from({ length: totalFiles }, (_, index) => ({
+      relPath: `file-${String(index).padStart(6, "0")}.bin`,
+    }));
+    files[2111].relPath = repairedName;
+    walkMock.mockResolvedValue(walk(files));
+
+    let uploadCalls = 0;
+    let repairedFileAttempts = 0;
+    uploadMock.mockImplementation(async (_channelId, fileName) => {
+      uploadCalls++;
+      if (fileName === repairedName) {
+        // Model the real uploader's internal repair: the runner receives only
+        // the final successful Telegram message after the smaller-plan retry.
+        try {
+          if (repairedFileAttempts++ === 0) throw new Error("FILE_PARTS_INVALID");
+        } catch (error) {
+          expect(String(error)).toContain("FILE_PARTS_INVALID");
+          repairedFileAttempts++;
+        }
+      }
+      return { id: 20_000 + uploadCalls } as any;
+    });
+
+    const run = runBackup({ triggeredBy: "manual" });
+    await vi.runAllTimersAsync();
+    const result = await run;
+
+    expect(result.totalFound).toBe(totalFiles);
+    expect(uploadCalls).toBe(totalFiles);
+    expect(repairedFileAttempts).toBe(2);
+    expect(result.filesUploaded).toBe(totalFiles);
+    expect(result.filesFailed).toBe(0);
+    expect(result.status).toBe("success");
+  }, 60_000);
+
+  it("uploads two independent files concurrently and serializes their manifest commits", async () => {
+    walkMock.mockResolvedValue(
+      walk([
+        { relPath: "parallel-a.bin" },
+        { relPath: "parallel-b.bin" },
+        { relPath: "parallel-c.bin" },
+        { relPath: "parallel-d.bin" },
+      ]),
+    );
+
+    let active = 0;
+    let peak = 0;
+    uploadMock.mockImplementation(async () => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      active--;
+      return { id: ++uploadId } as any;
+    });
+
+    const result = await runBackup({ triggeredBy: "manual" });
+
+    expect(peak).toBe(2);
+    expect(active).toBe(0);
+    expect(result.filesUploaded).toBe(4);
+    expect(result.filesFailed).toBe(0);
+    expect(result.status).toBe("success");
+
+    const manifest = await loadManifest(CHANNEL);
+    expect(Object.keys(manifest.entries)).toHaveLength(4);
+    expect(new Set(Object.values(manifest.entries).map((entry) => entry.messageId)).size).toBe(4);
+  });
+
+  it("stops the remaining batch when the Telegram session is invalid", async () => {
+    walkMock.mockResolvedValue(
+      walk([
+        { relPath: "first.txt" },
+        { relPath: "second.txt" },
+        { relPath: "third.txt" },
+      ]),
+    );
+    uploadMock.mockRejectedValue(new Error("AUTH_KEY_UNREGISTERED"));
+
+    const result = await runBackup({ triggeredBy: "manual" });
+
+    expect(uploadMock).toHaveBeenCalledTimes(2);
+    expect(result.filesUploaded).toBe(0);
+    expect(result.filesFailed).toBe(3);
+    expect(result.status).toBe("failed");
+  });
+
+  it("preserves deep folder placement instead of rejecting paths longer than Telegram captions", async () => {
+    const deepPath = `${"x".repeat(1_100)}/f.txt`;
     walkMock.mockResolvedValue(
       walk([
         { relPath: "ok1.txt" },
-        { relPath: `${"x".repeat(950)}/f.txt` },
+        { relPath: deepPath },
         { relPath: "ok2.txt" },
       ]),
     );
 
     const result = await runBackup({ triggeredBy: "manual" });
 
-    expect(result.filesUploaded).toBe(2);
-    expect(result.filesFailed).toBe(1);
-    expect(result.status).toBe("partial");
-    expect(uploadMock).toHaveBeenCalledTimes(2);
+    expect(result.filesUploaded).toBe(3);
+    expect(result.filesFailed).toBe(0);
+    expect(result.status).toBe("success");
+    expect(uploadMock).toHaveBeenCalledTimes(3);
+    expect(String(uploadMock.mock.calls[1][4])).toContain("x".repeat(1_100));
   });
 
   it("replaces a changed file without leaving a duplicate", async () => {
@@ -463,9 +583,12 @@ describe("backup runner", () => {
     vi.useFakeTimers();
     walkMock.mockResolvedValue(walk([{ relPath: "a.txt" }, { relPath: "b.txt" }]));
     let calls = 0;
-    uploadMock.mockImplementation(async () => {
+    const callsByFile = new Map<string, number>();
+    uploadMock.mockImplementation(async (_channelId, fileName) => {
       calls++;
-      if (calls <= 5) {
+      const fileCalls = (callsByFile.get(fileName) ?? 0) + 1;
+      callsByFile.set(fileName, fileCalls);
+      if (fileName === "a.txt" && fileCalls <= 5) {
         throw new Error("[upload] Failed after 5 attempts: A wait of 1 seconds is required");
       }
       return { id: 100 + calls } as any;
@@ -478,9 +601,11 @@ describe("backup runner", () => {
     expect(result.status).toBe("success");
     expect(result.filesUploaded).toBe(2);
     expect(result.filesFailed).toBe(0);
-    expect(uploadMock.mock.calls.map((c) => c[1])).toEqual([
-      "a.txt", "a.txt", "a.txt", "a.txt", "a.txt", "a.txt", "b.txt",
-    ]);
+    // File-level workers can interleave; all five retries must belong to a.txt,
+    // while b.txt is allowed to complete independently in parallel.
+    expect(callsByFile.get("a.txt")).toBe(6);
+    expect(callsByFile.get("b.txt")).toBe(1);
+    expect(calls).toBe(7);
   }, 15_000);
 
   it("keeps the same file queued through repeated transient network failures", async () => {

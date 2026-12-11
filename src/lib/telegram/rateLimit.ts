@@ -25,32 +25,49 @@ import { reconnectAfterTransportError } from "./client";
 export const FLOOD_WAIT_CAP_SECONDS = 300;
 
 /**
+ * Collect every useful error field. GramJS errors can expose a generic
+ * `message` while putting the actionable RPC text in `errorMessage` or
+ * `error.errorMessage`. Looking at only the first truthy field can turn a
+ * retryable network/FLOOD_WAIT into a permanent file failure.
+ */
+function telegramErrorText(err: any): string {
+  if (typeof err === "string") return err;
+  if (!err) return "";
+
+  const parts = [
+    err.message,
+    err.errorMessage,
+    err.error?.errorMessage,
+    err.error?.message,
+    err.code,
+    err.errorCode,
+    err.name,
+    err.constructor?.name,
+  ].filter((part): part is string => typeof part === "string" && part.length > 0);
+
+  return [...new Set(parts)].join(" | ");
+}
+
+/**
  * Returns the FLOOD_WAIT delay (in seconds) Telegram is asking for, or null
  * if this error is not a FLOOD_WAIT.
  */
 export function parseFloodWaitSeconds(err: any): number | null {
   if (!err) return null;
 
-  // 1. GramJS error.seconds (most reliable, set on FloodWaitError objects)
-  if (typeof err.seconds === "number" && err.seconds > 0) {
-    return err.seconds;
+  // GramJS may place the authoritative number on either the outer or nested error.
+  for (const seconds of [err.seconds, err.error?.seconds]) {
+    if (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0) {
+      return Math.ceil(seconds);
+    }
   }
 
-  // 2. Explicit class name "FloodWaitError" or similar with seconds
-  const className = err?.constructor?.name || err?.name || "";
-  if (/FloodWait/i.test(className) && typeof err.seconds === "number") {
-    return err.seconds;
-  }
-
-  // 3. Message pattern: "A wait of X seconds is required"
-  const msg: string = typeof err === "string"
-    ? err
-    : (err.message || err.errorMessage || err.error?.errorMessage || "");
-
+  const msg = telegramErrorText(err);
+  // "A wait of X seconds is required"
   const m1 = /A wait of (\d+) seconds? is required/i.exec(msg);
   if (m1) return Math.max(1, parseInt(m1[1], 10));
 
-  // 4. Compact pattern: "FLOOD_WAIT_30" or "FLOOD_WAIT (30)"
+  // "FLOOD_WAIT_30" or "FLOOD_WAIT (30)"
   const m2 = /FLOOD_WAIT[_ ]+(\d+)/i.exec(msg);
   if (m2) return Math.max(1, parseInt(m2[1], 10));
 
@@ -82,6 +99,9 @@ const TRANSIENT_PATTERNS: RegExp[] = [
   /handshake/i,
   /abort/i,
   /temporar(y|ily)/i,
+  /sharing violation/i,
+  /used by another process/i,
+  /resource busy/i,
   /try again/i,
   /429/,
   /flood/i,
@@ -95,10 +115,7 @@ const TRANSIENT_PATTERNS: RegExp[] = [
  */
 export function isTransientError(err: any): boolean {
   if (parseFloodWaitSeconds(err) != null) return true;
-  const msg: string =
-    typeof err === "string"
-      ? err
-      : (err?.message || err?.errorMessage || err?.error?.errorMessage || "");
+  const msg = telegramErrorText(err);
   return TRANSIENT_PATTERNS.some((p) => p.test(msg));
 }
 
@@ -121,10 +138,7 @@ const HARD_PATTERNS: RegExp[] = [
 export function isHardError(err: any): boolean {
   // Cancellation is a terminal control-flow signal, never a retryable network fault.
   if (err?.name === "AbortError" || err?.code === "ABORT_ERR") return true;
-  const msg: string =
-    typeof err === "string"
-      ? err
-      : (err?.message || err?.errorMessage || err?.error?.errorMessage || "");
+  const msg = telegramErrorText(err);
   return HARD_PATTERNS.some((p) => p.test(msg));
 }
 
@@ -222,7 +236,7 @@ export async function withTelegramRetry<T>(
       }
       if (attempt >= maxAttempts) {
         throw new Error(
-          `[${label}] Failed after ${maxAttempts} attempts: ${err?.message ?? err}`
+          `[${label}] Failed after ${maxAttempts} attempts: ${telegramErrorText(err) || String(err)}`
         );
       }
       const delay = computeRetryDelay(attempt, err);
@@ -239,7 +253,7 @@ export async function withTelegramRetry<T>(
         error: err,
       });
       if (signal?.aborted) throw createAbortError();
-      if (/disconnect|socket|network|fetch|timeout|reset/i.test(err?.message || String(err))) {
+      if (/disconnect|socket|network|fetch|timeout|reset/i.test(telegramErrorText(err))) {
         try {
           await reconnectAfterTransportError();
         } catch {

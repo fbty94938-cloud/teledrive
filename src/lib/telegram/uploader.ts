@@ -31,8 +31,12 @@ import {
 } from "../secure/e2ee";
 import {
   clearUploadCheckpoint,
+  clearUploadRecoveryState,
   loadUploadCheckpoint,
+  loadUploadRecoveryTier,
+  MAX_UPLOAD_REPAIR_TIERS,
   saveUploadCheckpoint,
+  saveUploadRecoveryTier,
   type UploadCheckpoint,
 } from "../upload/uploadCheckpoints";
 import { acquireWakeLock, releaseWakeLock } from "@/lib/runtime/wakeLock";
@@ -45,7 +49,7 @@ export const PREMIUM_MAX_FILE_PARTS = 8000; // ~4,000 MiB (3.91 GiB) Telegram Pr
 // (leaves >= 199 parts headroom below Telegram's cap for E2EE framing overhead).
 export const SAFE_FREE_SEGMENT_BYTES = 1_900 * 1024 * 1024;
 export const SAFE_PREMIUM_SEGMENT_BYTES = 3_800 * 1024 * 1024;
-export const DEFAULT_BIG_PART_CONCURRENCY = 4;
+export const DEFAULT_BIG_PART_CONCURRENCY = 6;
 export const MAX_BIG_PART_CONCURRENCY = 6;
 export const CLEAN_ACKS_FOR_CONCURRENCY_RECOVERY = 12;
 
@@ -409,7 +413,7 @@ function isStaleResumeError(err: any): boolean {
  * Supports pipelined chunks, resumable checkpoints, >2/4 GB multi-segment splitting,
  * and optional streaming client-side E2EE (`TDE1`).
  */
-export async function uploadFileToTelegram(
+async function uploadFileToTelegramAttempt(
   channelId: string,
   fileName: string,
   fileSize: number,
@@ -865,9 +869,28 @@ export async function uploadFileToTelegram(
               totalSegs,
               ...backupMarker,
             })}`;
-      // Telegram caps document captions at 1024 chars; extremely deep nested paths still
-      // preserve their full hierarchy in TeleDrive's encrypted/chunked index manifest.
-      const caption = rawCaption.length <= 1024 ? rawCaption : undefined;
+      // The catalog/manifest is the authoritative folder location. If a deep path
+      // makes the caption too large, keep a compact backup marker in Telegram so
+      // a lost send acknowledgement can still be reconciled by backupUploadId.
+      const compactCaption = advanced?.backupUploadId
+        ? i === 0
+          ? `teledrive_file:${JSON.stringify({
+              backupId: advanced.backupUploadId,
+              ...(isMulti ? { name: fileName, seg: 0, totalSegs } : {}),
+            })}`
+          : `teledrive_file_part:${JSON.stringify({
+              name: fileName,
+              seg: i,
+              totalSegs,
+              backupId: advanced.backupUploadId,
+            })}`
+        : undefined;
+      const caption =
+        rawCaption.length <= 1024
+          ? rawCaption
+          : compactCaption && compactCaption.length <= 1024
+            ? compactCaption
+            : undefined;
 
       const finalizeLabel = "client.sendFile";
       const thumbFile =
@@ -1007,5 +1030,127 @@ export async function uploadFileToTelegram(
     } satisfies HashedUploadResult;
   } finally {
     await releaseWakeLock();
+  }
+}
+
+
+/**
+ * Re-run a file with a newly inspected upload layout when Telegram rejects
+ * its part/file-id plan. Each repair uses a fresh checkpoint and stable
+ * per-tier backup marker, so it can survive a transient network retry or
+ * app restart and still be reconciled before the manifest commit.
+ */
+function uploadErrorText(err: any): string {
+  if (typeof err === "string") return err;
+  const parts = [
+    err?.message,
+    err?.errorMessage,
+    err?.error?.errorMessage,
+    err?.error?.message,
+    err?.code,
+  ].filter((part): part is string => typeof part === "string" && part.length > 0);
+  return [...new Set(parts)].join(" | ");
+}
+
+function isAdaptiveFileUploadError(err: unknown): boolean {
+  return /FILE_PARTS_INVALID|FILE_PART_INVALID|FILE_ID_INVALID|PART_INVALID|FILE_PART_TOO_BIG|FILE_PARTS_TOO_MUCH/i.test(
+    uploadErrorText(err),
+  );
+}
+
+/**
+ * Smaller segment budgets reduce each Telegram upload part-list to a
+ * conservative, server-friendly size. The budget is also bounded by the
+ * actual file size, so smaller files get a real split rather than a no-op.
+ */
+function adaptiveSegmentBudget(fileSize: number, tier: number): number {
+  const caps = [512, 128, 32].map((mib) => mib * 1024 * 1024);
+  const cap = caps[Math.max(0, Math.min(caps.length - 1, tier - 1))];
+  const sizeBound = Math.floor(fileSize / 2 ** tier);
+  const candidate = Math.min(cap, Math.max(CHUNK_SIZE, sizeBound));
+  return Math.max(CHUNK_SIZE, Math.floor(candidate / CHUNK_SIZE) * CHUNK_SIZE);
+}
+
+export async function uploadFileToTelegram(
+  channelId: string,
+  fileName: string,
+  fileSize: number,
+  filePathOrFile: string | File,
+  folderPath: string = "/",
+  onProgress?: UploadProgressCallback,
+  onRetry?: UploadRetryCallback,
+  hash = false,
+  thumbBytes?: Uint8Array | null,
+  advanced?: UploadAdvancedOptions,
+): Promise<any> {
+  const recoveryBaseKey = advanced?.checkpointKey ?? advanced?.backupUploadId ?? null;
+  let repairTier = recoveryBaseKey ? loadUploadRecoveryTier(recoveryBaseKey) : 0;
+
+  while (true) {
+    const repairKey = recoveryBaseKey
+      ? `${recoveryBaseKey}:repair:${repairTier}`
+      : null;
+    const attemptAdvanced: UploadAdvancedOptions | undefined =
+      repairTier === 0
+        ? advanced
+        : {
+            ...advanced,
+            checkpointKey: repairKey ?? undefined,
+            backupUploadId: advanced?.backupUploadId
+              ? `${advanced.backupUploadId}:repair:${repairTier}`
+              : repairKey ?? undefined,
+            maxSegmentBytesOverride: adaptiveSegmentBudget(fileSize, repairTier),
+          };
+
+    try {
+      const result = await uploadFileToTelegramAttempt(
+        channelId,
+        fileName,
+        fileSize,
+        filePathOrFile,
+        folderPath,
+        onProgress,
+        onRetry,
+        hash,
+        thumbBytes,
+        attemptAdvanced,
+      );
+      if (recoveryBaseKey && !advanced?.retainCheckpoint) {
+        clearUploadRecoveryState(recoveryBaseKey);
+      }
+      return result;
+    } catch (err) {
+      if (
+        !advanced?.backupUploadId ||
+        !recoveryBaseKey ||
+        advanced.signal?.aborted ||
+        !isAdaptiveFileUploadError(err) ||
+        repairTier >= MAX_UPLOAD_REPAIR_TIERS
+      ) {
+        throw err;
+      }
+
+      if (attemptAdvanced?.checkpointKey) {
+        clearUploadCheckpoint(attemptAdvanced.checkpointKey);
+      }
+      const nextTier = repairTier + 1;
+      saveUploadRecoveryTier(recoveryBaseKey, nextTier);
+      const nextBudget = adaptiveSegmentBudget(fileSize, nextTier);
+      const message = uploadErrorText(err) || "Telegram rejected this upload layout";
+
+      logger.warn(
+        `[uploader] Inspecting rejected file upload "${fileName}" (${fileSize} bytes). Rebuilding it with repair tier ${nextTier}/${MAX_UPLOAD_REPAIR_TIERS}, segment budget ${nextBudget} bytes, and the original destination folder.`,
+        err,
+      );
+      onRetry?.({
+        attempt: nextTier,
+        maxAttempts: MAX_UPLOAD_REPAIR_TIERS,
+        waitMs: 0,
+        floodSeconds: null,
+        label: `Inspecting and repairing ${fileName}: ${message}`,
+        error: err,
+      });
+      repairTier = nextTier;
+    }
   }
 }

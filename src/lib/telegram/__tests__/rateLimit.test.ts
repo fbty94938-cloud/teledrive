@@ -5,7 +5,12 @@ vi.mock("../client", () => ({
 }));
 
 import { reconnectAfterTransportError } from "../client";
-import { isHardError, withTelegramRetry } from "../rateLimit";
+import {
+  isHardError,
+  isTransientError,
+  parseFloodWaitSeconds,
+  withTelegramRetry,
+} from "../rateLimit";
 
 describe("Telegram retry cancellation", () => {
   it("treats AbortError as terminal and never retries it", async () => {
@@ -50,5 +55,61 @@ describe("Telegram retry cancellation", () => {
     });
 
     expect(isHardError(abortError)).toBe(true);
+  });
+});
+
+describe("Telegram nested RPC error classification", () => {
+  it("treats temporary Windows file-sharing locks as retryable", () => {
+    const error = new Error(
+      "open(C:\\Backup\\active.db) failed: The process cannot access the file because it is being used by another process",
+    );
+
+    expect(isTransientError(error)).toBe(true);
+  });
+
+  it("reconnects and retries when the network reason is nested under a generic RPC message", async () => {
+    vi.useFakeTimers();
+    vi.mocked(reconnectAfterTransportError).mockResolvedValue({} as any);
+    const nestedNetworkError = Object.assign(new Error("RPC_CALL_FAIL"), {
+      errorMessage: "network blip: connection reset",
+    });
+    const operation = vi.fn()
+      .mockRejectedValueOnce(nestedNetworkError)
+      .mockResolvedValueOnce("uploaded");
+
+    const pending = withTelegramRetry(operation, "nested network upload", 3);
+    await vi.runAllTimersAsync();
+
+    await expect(pending).resolves.toBe("uploaded");
+    expect(operation).toHaveBeenCalledTimes(2);
+    expect(reconnectAfterTransportError).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+  });
+
+  it("recognizes a transient network reason in errorMessage when message is generic", () => {
+    const error = Object.assign(new Error("RPC_CALL_FAIL"), {
+      errorMessage: "network blip: connection reset",
+    });
+
+    expect(isTransientError(error)).toBe(true);
+  });
+
+  it("extracts FLOOD_WAIT seconds from a nested RPC error", () => {
+    const error = {
+      message: "RPC_CALL_FAIL",
+      error: { errorMessage: "A wait of 42 seconds is required", seconds: 42 },
+    };
+
+    expect(parseFloodWaitSeconds(error)).toBe(42);
+    expect(isTransientError(error)).toBe(true);
+  });
+
+  it("recognizes nested file-specific hard errors", () => {
+    const error = {
+      message: "RPC_ERROR",
+      error: { errorMessage: "FILE_PARTS_INVALID" },
+    };
+
+    expect(isHardError(error)).toBe(true);
   });
 });
