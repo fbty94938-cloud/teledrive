@@ -76,6 +76,11 @@ jobs:
           src/lib/storage/__tests__/indexQueueDurability.test.ts
           src/stores/__tests__/fileStore.test.ts
           src/lib/telegram/__tests__/clientFallback.test.ts
+          src/lib/telegram/__tests__/channelManager.test.ts
+          src/lib/telegram/__tests__/networkTuning.test.ts
+          src/lib/telegram/__tests__/pipelinedDownload.test.ts
+          src/lib/telegram/__tests__/rateLimit.test.ts
+          src/lib/telegram/__tests__/uploaderEnhancements.test.ts
 
       - name: Build frontend
         run: npm run build
