@@ -27,7 +27,7 @@
 
 import { Api } from "telegram";
 import { withTelegramRequestPriority } from "../telegram/networkTuning";
-import { getClient } from "../telegram/client";
+import { getReadyClient } from "../telegram/client";
 import { canonicalChannelId } from "../telegram/peerId";
 import { withTimeout, discoverIndex } from "./metadataStore";
 import {
@@ -696,7 +696,7 @@ class ChannelQueue {
     state: TeleFile[],
     allowDiscover = true
   ): Promise<void> {
-    const client = getClient();
+    const client = await getReadyClient();
     const peer = await resolvePeerWithTimeout(client, this.channelId);
 
     if (!this.known && allowDiscover) {
