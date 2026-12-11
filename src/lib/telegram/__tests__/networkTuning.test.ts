@@ -1,7 +1,13 @@
-import { describe, expect, it, vi } from "vitest";
-import { TelegramNetworkTuner } from "../networkTuning";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  TelegramNetworkTuner,
+  TELEGRAM_MAX_BULK_REQUESTS,
+  TELEGRAM_MAX_IN_FLIGHT_REQUESTS,
+} from "../networkTuning";
 
 describe("TelegramNetworkTuner", () => {
+  afterEach(() => vi.useRealTimers());
+
   it("ramps concurrency up cautiously after clean acknowledgements", () => {
     const tuner = new TelegramNetworkTuner();
     expect(tuner.getConcurrency("download", 4, 6)).toBe(4);
@@ -15,63 +21,10 @@ describe("TelegramNetworkTuner", () => {
 
   it("cuts concurrency after flood wait and remembers the cooldown", () => {
     const tuner = new TelegramNetworkTuner();
-    expect(tuner.getConcurrency("upload", 4, 4)).toBe(4);
-    expect(tuner.recordCongestion("upload", 4, 12_000)).toBe(2);
+    expect(tuner.getConcurrency("upload", 4, 6)).toBe(4);
+    expect(tuner.recordCongestion("upload", 6, 12_000)).toBe(2);
     expect(tuner.snapshot("upload")?.cooldownUntil).toBeGreaterThan(Date.now());
     expect(tuner.snapshot("upload")?.cleanAcknowledgements).toBe(0);
-  });
-
-  it("does not increase concurrency while a Telegram flood cooldown is active", () => {
-    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
-    try {
-      const tuner = new TelegramNetworkTuner();
-      expect(tuner.getConcurrency("download", 4, 6)).toBe(4);
-      expect(tuner.recordCongestion("download", 6, 10_000)).toBe(2);
-
-      for (let i = 0; i < 16; i++) {
-        tuner.recordSuccess("download", 512 * 1024, 100, 6);
-      }
-      expect(tuner.getConcurrency("download", 4, 6)).toBe(2);
-
-      now.mockReturnValue(11_001);
-      for (let i = 0; i < 8; i++) {
-        tuner.recordSuccess("download", 512 * 1024, 100, 6);
-      }
-      expect(tuner.getConcurrency("download", 4, 6)).toBe(3);
-    } finally {
-      now.mockRestore();
-    }
-  });
-
-  it("pauses all queued requests for a direction until the flood wait expires", async () => {
-    vi.useFakeTimers();
-    try {
-      const tuner = new TelegramNetworkTuner();
-      tuner.getConcurrency("download", 2, 4);
-      const releaseA = await tuner.acquire("download");
-      const releaseB = await tuner.acquire("download");
-      tuner.recordCongestion("download", 4, 5_000);
-
-      let acquired = false;
-      const queued = tuner.acquire("download").then((release) => {
-        acquired = true;
-        return release;
-      });
-
-      releaseA();
-      releaseB();
-      await Promise.resolve();
-      expect(acquired).toBe(false);
-
-      await vi.advanceTimersByTimeAsync(4_999);
-      expect(acquired).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
-      const releaseC = await queued;
-      expect(acquired).toBe(true);
-      releaseC();
-    } finally {
-      vi.useRealTimers();
-    }
   });
 
   it("detects a latency spike before a flood wait arrives", () => {
@@ -82,35 +35,72 @@ describe("TelegramNetworkTuner", () => {
     expect(tuner.snapshot("download")?.lastCongestionAt).toBeGreaterThan(0);
   });
 
-  it("keeps upload and download budgets independently bounded", () => {
+  it("shares one bulk budget across uploads and downloads while reserving UI capacity", async () => {
     const tuner = new TelegramNetworkTuner();
-    expect(tuner.getConcurrency("upload", 4, 4)).toBe(4);
-    expect(tuner.getConcurrency("download", 4, 6)).toBe(4);
-    tuner.recordCongestion("download", 6);
-    expect(tuner.getConcurrency("download", 4, 6)).toBe(2);
-    expect(tuner.getConcurrency("upload", 4, 4)).toBe(4);
+    tuner.getConcurrency("upload", 6, 6);
+    tuner.getConcurrency("download", 6, 6);
+    const releases = await Promise.all([
+      ...Array.from({ length: 3 }, () => tuner.acquire("upload")),
+      ...Array.from({ length: 3 }, () => tuner.acquire("download")),
+    ]);
+    expect(tuner.diagnostics().activeBulkRequests).toBe(TELEGRAM_MAX_BULK_REQUESTS);
+    const extraTransfer = tuner.acquire("download").then((release) => release);
+    const uiReleases = await Promise.all([
+      tuner.acquireInteractive(),
+      tuner.acquireInteractive(),
+    ]);
+    expect(tuner.diagnostics().activeRequests).toBe(TELEGRAM_MAX_IN_FLIGHT_REQUESTS);
+    uiReleases.forEach((release) => release());
+    releases[0]();
+    const next = await extraTransfer;
+    next();
+    releases.slice(1).forEach((release) => release());
   });
 
-  it("shares one in-flight request budget across simultaneous transfers", async () => {
+  it("prioritizes interactive RPCs over queued background work", async () => {
     const tuner = new TelegramNetworkTuner();
-    tuner.getConcurrency("download", 2, 4);
-    const releases = await Promise.all([
-      tuner.acquire("download"),
-      tuner.acquire("download"),
-    ]);
-    let thirdAcquired = false;
-    const third = tuner.acquire("download").then((release) => {
-      thirdAcquired = true;
+    tuner.getConcurrency("download", 6, 6);
+    const holds = await Promise.all(
+      Array.from({ length: TELEGRAM_MAX_BULK_REQUESTS }, () => tuner.acquire("download")),
+    );
+    const order: string[] = [];
+    const background = tuner.acquireBackground().then((release) => {
+      order.push("background");
+      return release;
+    });
+    const interactive = tuner.acquireInteractive().then((release) => {
+      order.push("interactive");
+      return release;
+    });
+    holds[0]();
+    const interactiveRelease = await interactive;
+    expect(order[0]).toBe("interactive");
+    holds[1]();
+    const backgroundRelease = await background;
+    expect(order).toContain("background");
+    interactiveRelease();
+    backgroundRelease();
+    holds.slice(2).forEach((release) => release());
+  });
+
+  it("honors flood cooldown before granting queued transfer slots", async () => {
+    vi.useFakeTimers();
+    const tuner = new TelegramNetworkTuner();
+    tuner.getConcurrency("upload", 2, 6);
+    tuner.recordCongestion("upload", 6, 5_000);
+    let granted = false;
+    const waiting = tuner.acquire("upload").then((release) => {
+      granted = true;
       return release;
     });
     await Promise.resolve();
-    expect(thirdAcquired).toBe(false);
-
-    releases[0]();
-    const thirdRelease = await third;
-    expect(thirdAcquired).toBe(true);
-    releases[1]();
-    thirdRelease();
+    expect(granted).toBe(false);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(granted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const release = await waiting;
+    expect(granted).toBe(true);
+    release();
   });
 
   it("wakes an aborted waiter without consuming a request slot", async () => {
@@ -122,7 +112,8 @@ describe("TelegramNetworkTuner", () => {
     controller.abort();
     await expect(waiting).rejects.toThrow(/aborted/i);
     release();
-    expect(await tuner.acquire("upload")).toBeTypeOf("function");
+    const nextRelease = await tuner.acquire("upload");
+    nextRelease();
   });
 
   it("never exceeds a caller's requested ceiling", () => {

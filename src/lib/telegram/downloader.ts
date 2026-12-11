@@ -1,5 +1,6 @@
 import { ensureConnected, getClient } from "./client";
 import { withTelegramRetry } from "./rateLimit";
+import { withTelegramRequestPriority } from "./networkTuning";
 import { logger } from "@/lib/logger";
 import { canonicalChannelId } from "./peerId";
 import { getPlatform } from "../platform";
@@ -371,7 +372,9 @@ export async function resolveDownloadSegments(
       // lookups through the stale object captured before reconnection.
       client = await ensureConnected();
       peer = await resolvePeer(channelId, client);
-      return client.getMessages(peer, { ids: segSpecs.map((s) => s.messageId) });
+      return withTelegramRequestPriority("interactive", () =>
+        client.getMessages(peer, { ids: segSpecs.map((s) => s.messageId) }),
+      );
     },
     "resolve download segment metadata",
     5,
@@ -907,20 +910,17 @@ export async function downloadFileToBuffer(
     return concatChunks(chunks, received);
   }
 
-  const client = getClient();
+  const client = await ensureConnected();
   try {
-    if (!client.connected) {
-      await client.connect();
-    }
     if (signal?.aborted) {
       throw new DOMException("Download aborted", "AbortError");
     }
 
     onProgress?.(15);
     const peer = await resolvePeer(channelId);
-    const messages = await client.getMessages(peer, {
-      ids: [messageId],
-    });
+    const messages = await withTelegramRequestPriority("interactive", () =>
+      client.getMessages(peer, { ids: [messageId] }),
+    );
 
     const message = messages[0];
     if (!message || !message.media) {

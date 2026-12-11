@@ -26,6 +26,7 @@
  */
 
 import { Api } from "telegram";
+import { withTelegramRequestPriority } from "../telegram/networkTuning";
 import { getClient } from "../telegram/client";
 import { canonicalChannelId } from "../telegram/peerId";
 import { withTimeout, discoverIndex } from "./metadataStore";
@@ -1130,12 +1131,13 @@ class ChannelQueue {
    * harmless orphan, never a corrupted epoch.
    */
   private async rpc<T>(fn: () => Promise<T>, label: string): Promise<T> {
+    const prioritized = () => withTelegramRequestPriority("interactive", fn);
     try {
-      return await fn();
+      return await prioritized();
     } catch (err: any) {
       if (!isTimeoutError(err)) throw err;
       await this.log(`INDEX_RPC_TIMEOUT_RETRY label=${label}`);
-      return await fn();
+      return await prioritized();
     }
   }
 

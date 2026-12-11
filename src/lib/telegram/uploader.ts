@@ -41,6 +41,7 @@ export const PREMIUM_MAX_FILE_PARTS = 8000; // ~4,000 MiB (3.91 GiB) Telegram Pr
 export const SAFE_FREE_SEGMENT_BYTES = 1_900 * 1024 * 1024;
 export const SAFE_PREMIUM_SEGMENT_BYTES = 3_800 * 1024 * 1024;
 export const DEFAULT_BIG_PART_CONCURRENCY = 4;
+export const MAX_BIG_PART_CONCURRENCY = 6;
 export const CLEAN_ACKS_FOR_CONCURRENCY_RECOVERY = 12;
 
 export function nextConcurrencyAfterFlood(current: number): number {
@@ -561,8 +562,9 @@ export async function uploadFileToTelegram(
       const resumeFromPart = canResume ? activeCheckpoint!.completedParts : 0;
 
       const targetConcurrency = segTotalParts > 1 ? DEFAULT_BIG_PART_CONCURRENCY : 1;
+      const concurrencyCeiling = segTotalParts > 1 ? MAX_BIG_PART_CONCURRENCY : 1;
       let partConcurrency = targetConcurrency > 1
-        ? telegramNetworkTuner.getConcurrency("upload", targetConcurrency, targetConcurrency)
+        ? telegramNetworkTuner.getConcurrency("upload", targetConcurrency, concurrencyCeiling)
         : 1;
       let cleanAcksSinceDrop = 0;
       let wireSentBytes = 0;
@@ -592,7 +594,7 @@ export async function uploadFileToTelegram(
           inFlight.size >= Math.min(
             partConcurrency,
             targetConcurrency > 1
-              ? telegramNetworkTuner.getConcurrency("upload", targetConcurrency, targetConcurrency)
+              ? telegramNetworkTuner.getConcurrency("upload", targetConcurrency, concurrencyCeiling)
               : 1,
           ) &&
           !abortedError
@@ -642,12 +644,12 @@ export async function uploadFileToTelegram(
               if (targetConcurrency > 1) {
                 telegramNetworkTuner.recordCongestion(
                   "upload",
-                  targetConcurrency,
+                  concurrencyCeiling,
                   e.floodSeconds !== null ? e.waitMs : 0,
                 );
                 partConcurrency = Math.min(
                   partConcurrency,
-                  telegramNetworkTuner.getConcurrency("upload", targetConcurrency, targetConcurrency),
+                  telegramNetworkTuner.getConcurrency("upload", targetConcurrency, concurrencyCeiling),
                 );
               }
               if (e.floodSeconds !== null && partConcurrency > 1) {
@@ -668,7 +670,7 @@ export async function uploadFileToTelegram(
                 "upload",
                 wireBytes.length,
                 requestLatencyMs,
-                targetConcurrency,
+                concurrencyCeiling,
               );
               if (requestLatencyMs >= 900) {
                 void import("./client")

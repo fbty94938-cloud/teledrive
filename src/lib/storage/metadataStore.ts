@@ -11,6 +11,7 @@ import { normalizeFolderFullPath, normalizeFolderPath } from "../utils";
 import { folderIdForPath } from "./folderIdentity";
 export { folderIdForPath } from "./folderIdentity";
 import { withTelegramRetry } from "../telegram/rateLimit";
+import { withTelegramRequestPriority } from "../telegram/networkTuning";
 import {
   epochTimestamp,
   isManifestChunkCompatible,
@@ -717,10 +718,12 @@ export async function discoverIndex(channelId: string): Promise<DiscoveryResult>
   ): Promise<any[]> =>
     withTelegramRetry(async () => {
       const current = await getCurrentClientAndPeer();
-      return withTimeout(
-        current.client.getMessages(current.peer, params),
-        timeoutMs,
-        label,
+      return withTelegramRequestPriority("interactive", () =>
+        withTimeout(
+          current.client.getMessages(current.peer, params),
+          timeoutMs,
+          label,
+        ),
       );
     }, label, 3);
 
@@ -1163,10 +1166,12 @@ export async function hasIndexRevisionChanged(
 
   let messages: any[] = [];
   try {
-    messages = await withTimeout(
-      client.getMessages(peer, { ids: known.ids }),
-      5000,
-      "client.getMessages(index revision)",
+    messages = await withTelegramRequestPriority("background", () =>
+      withTimeout(
+        client.getMessages(peer, { ids: known.ids }),
+        5000,
+        "client.getMessages(index revision)",
+      ),
     );
   } catch (err) {
     logger.warn("[metadataStore] index revision: getMessages failed:", err);
@@ -1245,13 +1250,15 @@ export async function loadIndexIncremental(
 
   let msgs: any[] = [];
   try {
-    msgs = await withTimeout(
-      client.getMessages(peer, {
-        minId: sinceMsgId,
-        limit: 200,
-      }),
-      5000,
-      "client.getMessages(minId)"
+    msgs = await withTelegramRequestPriority("background", () =>
+      withTimeout(
+        client.getMessages(peer, {
+          minId: sinceMsgId,
+          limit: 200,
+        }),
+        5000,
+        "client.getMessages(minId)"
+      ),
     );
   } catch (err) {
     logger.warn("[metadataStore] loadIndexIncremental: getMessages failed:", err);

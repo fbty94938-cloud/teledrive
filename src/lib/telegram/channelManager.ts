@@ -3,6 +3,7 @@ import { logger } from "@/lib/logger";
 import { getClient } from "./client";
 import { getSecret, saveSecret, VAULT_KEY_CHANNEL_ID, channelIdKey } from "../secure/vault";
 import { canonicalChannelId } from "./peerId";
+import { withTelegramRequestPriority } from "./networkTuning";
 
 /**
  * Ensures the TeleDrive Storage channel exists for the given phone number.
@@ -52,7 +53,7 @@ async function scoreStorageChannelCandidate(
   const target = entity ?? id;
 
   try {
-    const recent = await client.getMessages(target, { limit: 20 });
+    const recent = await withTelegramRequestPriority("background", () => client.getMessages(target, { limit: 20 }));
     const list = Array.isArray(recent) ? recent : [];
     if (list.length > 0) score += 5;
     let sawIndex = false;
@@ -68,10 +69,10 @@ async function scoreStorageChannelCandidate(
       }
     }
     if (!sawIndex) {
-      const searched = await client.getMessages(target, {
+      const searched = await withTelegramRequestPriority("background", () => client.getMessages(target, {
         search: "teledrive_index",
         limit: 5,
-      });
+      }));
       if (
         Array.isArray(searched) &&
         searched.some((m: any) =>
@@ -83,10 +84,10 @@ async function scoreStorageChannelCandidate(
       }
     }
     if (!sawIndex) {
-      const pinned = await client.getMessages(target, {
+      const pinned = await withTelegramRequestPriority("background", () => client.getMessages(target, {
         filter: new Api.InputMessagesFilterPinned(),
         limit: 10,
-      });
+      }));
       if (
         Array.isArray(pinned) &&
         pinned.some((m: any) =>
