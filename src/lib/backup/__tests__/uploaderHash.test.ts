@@ -15,7 +15,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: any[]) =>
     args[0] === "read_file_chunk" ? h.readFile!(args[1]) : null,
 }));
-vi.mock("../../telegram/client", () => ({ getClient: () => h.client }));
+vi.mock("../../telegram/client", () => ({ getReadyClient: async () => h.client }));
 vi.mock("@noble/hashes/sha256", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@noble/hashes/sha256")>();
   return {
