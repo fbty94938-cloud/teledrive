@@ -476,8 +476,16 @@ class ChannelQueue {
       return { status: "committed" };
     } catch (err) {
       this.lastError = err;
-      this.stuckEntry = entry;
-      this.retryPending = true;
+      if (parseFloodWaitSeconds(err) !== null) {
+        // FLOOD_WAIT from the explicit flush path must be persisted and
+        // automatically retried just like a normal drain failure. Leaving it
+        // as a manual-only stuck entry loses the server deadline on restart.
+        this.retryingEntry = entry;
+        this.scheduleRetry(err);
+      } else {
+        this.stuckEntry = entry;
+        this.retryPending = true;
+      }
       entry.reject(err);
       this.updateStoreState();
       return { status: "failed", error: err };
