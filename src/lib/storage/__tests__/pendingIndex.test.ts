@@ -214,7 +214,7 @@ describe("queue pending-marker integration", () => {
     let commitObservedDurableSnapshot = false;
     setCommitImplForTests(CHANNEL, async () => {
       const written = readPendingMarker(CHANNEL);
-      const cached = JSON.parse(localStorage.getItem("teledrive_cached_files") ?? "[]") as TeleFile[];
+      const cached = JSON.parse(localStorage.getItem(`teledrive_cached_files:${CHANNEL}`) ?? "[]") as TeleFile[];
       commitObservedDurableSnapshot =
         written?.snapshotCount === files.length &&
         written?.snapshotFingerprint === fingerprintPendingFiles(files) &&
