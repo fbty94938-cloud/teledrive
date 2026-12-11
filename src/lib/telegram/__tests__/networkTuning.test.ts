@@ -43,6 +43,37 @@ describe("TelegramNetworkTuner", () => {
     }
   });
 
+  it("pauses all queued requests for a direction until the flood wait expires", async () => {
+    vi.useFakeTimers();
+    try {
+      const tuner = new TelegramNetworkTuner();
+      tuner.getConcurrency("download", 2, 4);
+      const releaseA = await tuner.acquire("download");
+      const releaseB = await tuner.acquire("download");
+      tuner.recordCongestion("download", 4, 5_000);
+
+      let acquired = false;
+      const queued = tuner.acquire("download").then((release) => {
+        acquired = true;
+        return release;
+      });
+
+      releaseA();
+      releaseB();
+      await Promise.resolve();
+      expect(acquired).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(acquired).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const releaseC = await queued;
+      expect(acquired).toBe(true);
+      releaseC();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("detects a latency spike before a flood wait arrives", () => {
     const tuner = new TelegramNetworkTuner();
     tuner.getConcurrency("download", 4, 6);

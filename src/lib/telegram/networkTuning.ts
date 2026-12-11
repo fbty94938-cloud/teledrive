@@ -32,6 +32,10 @@ export class TelegramNetworkTuner {
   private readonly states = new Map<TelegramTransferDirection, TelegramTransferSnapshot>();
   private readonly activeSlots = new Map<TelegramTransferDirection, number>();
   private readonly slotQueues = new Map<TelegramTransferDirection, SlotWaiter[]>();
+  private readonly cooldownTimers = new Map<
+    TelegramTransferDirection,
+    ReturnType<typeof setTimeout>
+  >();
 
   private state(
     direction: TelegramTransferDirection,
@@ -174,6 +178,24 @@ export class TelegramNetworkTuner {
     const queue = this.slotQueues.get(direction);
     if (!queue?.length) return;
     const state = this.states.get(direction);
+    const cooldownRemaining = (state?.cooldownUntil ?? 0) - Date.now();
+    if (cooldownRemaining > 0) {
+      // A server-directed FLOOD_WAIT is a shared per-direction pause. Do not
+      // let other files consume queued slots while one request is rate-limited.
+      if (!this.cooldownTimers.has(direction)) {
+        const timer = setTimeout(() => {
+          this.cooldownTimers.delete(direction);
+          this.drainSlotQueue(direction);
+        }, cooldownRemaining);
+        this.cooldownTimers.set(direction, timer);
+      }
+      return;
+    }
+    const pendingTimer = this.cooldownTimers.get(direction);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.cooldownTimers.delete(direction);
+    }
     const limit = Math.max(1, state?.concurrency ?? 1);
     let active = this.activeSlots.get(direction) ?? 0;
 
@@ -209,6 +231,9 @@ export class TelegramNetworkTuner {
     if (direction) {
       this.states.delete(direction);
       this.activeSlots.delete(direction);
+      const timer = this.cooldownTimers.get(direction);
+      if (timer) clearTimeout(timer);
+      this.cooldownTimers.delete(direction);
       const queue = this.slotQueues.get(direction) ?? [];
       this.slotQueues.delete(direction);
       for (const waiter of queue) {
@@ -220,6 +245,8 @@ export class TelegramNetworkTuner {
     } else {
       this.states.clear();
       this.activeSlots.clear();
+      for (const timer of this.cooldownTimers.values()) clearTimeout(timer);
+      this.cooldownTimers.clear();
       for (const [key, queue] of this.slotQueues) {
         for (const waiter of queue) {
           if (waiter.signal && waiter.onAbort) {
