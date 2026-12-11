@@ -417,6 +417,9 @@ export async function uploadFileToTelegram(
   thumbBytes?: Uint8Array | null,
   advanced?: UploadAdvancedOptions,
 ): Promise<any> {
+  if (advanced?.signal?.aborted) {
+    throw new DOMException("Upload aborted", "AbortError");
+  }
   if (fileSize <= 0) {
     throw new Error(`Cannot upload 0-byte file "${fileName}": Telegram MTProto requires at least 1 byte.`);
   }
@@ -609,9 +612,14 @@ export async function uploadFileToTelegram(
               ? telegramNetworkTuner.getConcurrency("upload", targetConcurrency, concurrencyCeiling)
               : 1,
           ) &&
-          !abortedError
+          !abortedError &&
+          !advanced?.signal?.aborted
         ) {
           await Promise.race(inFlight).catch(() => {});
+        }
+        if (advanced?.signal?.aborted) {
+          abortedError ??= new DOMException("Upload aborted", "AbortError");
+          return;
         }
         if (abortedError) return;
 
@@ -736,7 +744,11 @@ export async function uploadFileToTelegram(
           !abortedError &&
           !advanced?.signal?.aborted
         ) {
-          while (pendingCipher.length < CHUNK_SIZE && plainCursor < seg.size) {
+          while (
+            pendingCipher.length < CHUNK_SIZE &&
+            plainCursor < seg.size &&
+            !advanced?.signal?.aborted
+          ) {
             const take = Math.min(E2EE_BLOCK_SIZE, seg.size - plainCursor);
             const rawBlock = await readUploadChunk(
               filePathOrFile,
@@ -759,6 +771,7 @@ export async function uploadFileToTelegram(
             pendingCipher = appendChunkBytes(pendingCipher, encryptedFrame);
           }
 
+          if (advanced?.signal?.aborted) break;
           const emitLen = Math.min(CHUNK_SIZE, pendingCipher.length);
           const wirePart = pendingCipher.slice(0, emitLen);
           pendingCipher = pendingCipher.slice(emitLen);
