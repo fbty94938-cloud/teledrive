@@ -429,14 +429,25 @@ export async function ensureConnected(): Promise<TelegramClient> {
     try {
       await connectClientBounded(client, "Telegram reconnect");
       isConnectedStatus = true;
+      return client;
     } catch (err) {
       logger.warn("[TelegramClient] Direct reconnection failed, trying route fallback:", err);
       sessionPreferredRoute = undefined;
       try {
-        await reconnectActiveClient();
-        return getClient();
+        const restored = await reconnectActiveClient();
+        if (!restored) {
+          throw new Error("Telegram reconnect is unavailable: no active session credentials");
+        }
+        const replacement = getClient();
+        if (!replacement.connected) {
+          throw new Error("Telegram fallback reconnect returned a disconnected client");
+        }
+        return replacement;
       } catch (fallbackErr) {
         logger.warn("[TelegramClient] Fallback reconnection attempt failed:", fallbackErr);
+        // Do not hide the actual failure. The caller can distinguish a
+        // transient transport problem from revoked/invalid session errors.
+        throw fallbackErr;
       }
     }
   }

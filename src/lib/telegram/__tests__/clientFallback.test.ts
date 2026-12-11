@@ -99,6 +99,7 @@ vi.mock("telegram", () => {
 import { Api } from "telegram";
 import {
   disconnectClient,
+  ensureConnected,
   getClient,
   initClient,
   isClientConnected,
@@ -134,6 +135,16 @@ describe("initClient silent automatic route fallback", () => {
     await initClient(12345, "hash", "");
     expect(isClientConnected()).toBe(true);
     expect(connectAttempts).toEqual([{ useWSS: true, hasSocket: false, hasProxy: false }]);
+  });
+
+  it("surfaces a failed reconnect instead of returning a disconnected client", async () => {
+    await initClient(12345, "hash", "");
+    const client = getClient() as any;
+    client.connected = false;
+    failWss = true;
+
+    await expect(ensureConnected()).rejects.toThrow(/WebSocket connect failed/);
+    expect(isClientConnected()).toBe(false);
   });
 
   it("retries failed RPCs through one replacement client when connected is true but the socket is dead", async () => {
