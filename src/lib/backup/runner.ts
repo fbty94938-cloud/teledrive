@@ -793,6 +793,17 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
     return !opts.signal?.aborted && !stopSchedulingFiles;
   };
 
+  // Also gate each MTProto file-part and finalize request from uploads that
+  // were already in progress when the catalog entered its FloodWait window.
+  const waitForCatalogTelegramRequest = async (): Promise<void> => {
+    while (isChannelQueueRateLimited(channelId) && !opts.signal?.aborted) {
+      await interruptibleSleep(1_000, opts.signal, true);
+    }
+    if (opts.signal?.aborted) {
+      throw new DOMException("Upload aborted", "AbortError");
+    }
+  };
+
   const processBackupFile = async (
     file: (typeof walk.files)[number],
     index: number,
@@ -895,7 +906,13 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
           },
           hashUpload,
           undefined,
-          { checkpointKey, backupUploadId, retainCheckpoint: true, signal: opts.signal },
+          {
+            checkpointKey,
+            backupUploadId,
+            retainCheckpoint: true,
+            signal: opts.signal,
+            waitForTelegramUploadPermit: waitForCatalogTelegramRequest,
+          },
         );
         const wrapped = isHashedUploadResult(upload) ? upload : null;
         const message = wrapped ? wrapped.message : upload;
