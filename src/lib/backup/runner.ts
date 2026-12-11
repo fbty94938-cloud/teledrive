@@ -45,7 +45,7 @@ import { useFileStore } from "@/stores/fileStore";
 import { useLicenseStore } from "@/stores/licenseStore";
 import { useAuthStore } from "@/stores/authStore";
 import { useBackupProgressStore } from "@/stores/backupProgressStore";
-import { getClient } from "../telegram/client";
+import { ensureConnected, getClient } from "../telegram/client";
 import { getSecret, VAULT_KEY_CHANNEL_ID, channelIdKey } from "../secure/vault";
 import { logEvent } from "../events";
 import {
@@ -80,18 +80,14 @@ import { getPlatform, isMobilePlatform } from "@/lib/platform";
 import { hasAndroidBackupStoragePermission } from "./androidStorage";
 import type { TeleFile } from "../types";
 import { buildUploadCheckpointKey } from "../upload/uploadCheckpoints";
+import { AdaptiveBackupPacer, BACKUP_BATCH_SIZE } from "./pacing";
 import i18n from "@/i18n";
 
 /**
- * Breather between batches. After every BACKUP_BATCH_SIZE successful
- * uploads, the runner pauses for BACKUP_BREATHER_MS to let Telegram's
- * per-second flood counter reset. Without this, a 218-file backup
- * hits FLOOD_WAIT on the ~17th file (the user has been seeing this
- * exact pattern). The values are tuned for Telegram's published rate
- * window (a few seconds wide). 3 files / 2s gives a comfortable margin
- * for SaveFilePart + SaveBigFilePart + sendFile RPC triplets.
+ * Adaptive backpressure between upload batches. The pacer starts with a
+ * short pause when Telegram is healthy and increases the pause only after
+ * actual FLOOD_WAIT responses.
  */
-const BACKUP_BATCH_SIZE = 3;
 /**
  * Backup retries use a longer, capped exponential backoff than individual
  * MTProto part retries. Once uploadFileToTelegram has exhausted its short
@@ -100,7 +96,6 @@ const BACKUP_BATCH_SIZE = 3;
  */
 const BACKUP_RETRY_BASE_MS = 1_000;
 const BACKUP_RETRY_MAX_MS = 300_000;
-const BACKUP_BREATHER_MS = 2_000;
 
 /**
  * Hard cap on the channel-side folderPath string. Telegram documents
@@ -130,7 +125,7 @@ async function hashLocalFile(absPath: string): Promise<string> {
 /**
  * Sleep that can be cancelled by an AbortSignal. Used by the
  * per-batch breather so a user-initiated cancel doesn't wait up
- * to BACKUP_BREATHER_MS for the breather to finish.
+ * to adaptive breather for the breather to finish.
  */
 function interruptibleSleep(
   ms: number,
@@ -357,19 +352,9 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   }
 
   try {
-    const client = getClient();
+    const client = await ensureConnected();
     if (!client.connected) {
-      let timeout: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          client.connect(),
-          new Promise<never>((_, reject) => {
-            timeout = setTimeout(() => reject(new Error("Telegram connection timed out")), 15_000);
-          }),
-        ]);
-      } finally {
-        clearTimeout(timeout);
-      }
+      throw new Error("Telegram connection could not be restored");
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -481,6 +466,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   // Per-source-file attempts survive the loop's i-- retry so a transient
   // upload failure resumes the same Telegram upload checkpoint.
   const uploadRetryAttempts = new Map<string, number>();
+  const backupPacer = new AdaptiveBackupPacer();
 
   const indexReady = await waitForIndexReady(8000);
   if (!indexReady) {
@@ -731,6 +717,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         target.folderPath,
         (sent, total) => useBackupProgressStore.getState().setTransfer(sent, total),
         (e) => {
+          backupPacer.noteFloodWait(e.floodSeconds);
           useBackupProgressStore.getState().setRetry({
             attempt: e.attempt,
             maxAttempts: e.maxAttempts,
@@ -816,6 +803,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       queueBackupIndexSave(channelId, healedFiles);
 
       filesUploaded++;
+      backupPacer.noteSuccessfulFile();
       uploadRetryAttempts.delete(file.absPath);
       opts.onProgress?.({
         uploaded: i + 1,
@@ -826,13 +814,13 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       const queueRateLimited = Boolean(isChannelQueueRateLimited?.(channelId));
       if (queueRateLimited && i < totalToUpload - 1) {
         // Telegram rate limit active on the index queue; give it a breather to cool down
-        await interruptibleSleep(Math.min(BACKUP_BREATHER_MS * 2, 5_000), opts.signal);
+        await interruptibleSleep(Math.min(backupPacer.delayAfterBatch() * 2, 5_000), opts.signal);
       } else if (
         filesUploaded > 0 &&
         filesUploaded % BACKUP_BATCH_SIZE === 0 &&
         i < totalToUpload - 1
       ) {
-        await interruptibleSleep(BACKUP_BREATHER_MS, opts.signal);
+        await interruptibleSleep(backupPacer.delayAfterBatch(), opts.signal);
       }
     } catch (err) {
       if (opts.signal?.aborted) break;

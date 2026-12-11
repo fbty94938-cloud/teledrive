@@ -192,8 +192,10 @@ async function readManifest(
       channelId,
     });
   } catch (err) {
-    logger.warn("[backup.manifest] load failed; starting empty:", err);
-    return { manifest: emptyManifest(channelId), exists: false };
+    logger.error("[backup.manifest] load failed; refusing to assume an empty backup:", err);
+    throw new Error(
+      `Backup manifest could not be read safely; backup paused to prevent duplicate uploads: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 
   // Upgrading from the raw positive channel id to the marked `-100…` id
@@ -211,7 +213,10 @@ async function readManifest(
         migratedFrom = legacyChannelId;
       }
     } catch (err) {
-      logger.warn("[backup.manifest] legacy manifest load failed:", err);
+      logger.error("[backup.manifest] legacy manifest lookup failed; refusing to assume no previous backup:", err);
+      throw new Error(
+        `Legacy backup manifest could not be checked safely; backup paused to prevent duplicate uploads: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 

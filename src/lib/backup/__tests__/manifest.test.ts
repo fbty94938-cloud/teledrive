@@ -108,6 +108,18 @@ describe("manifest v2", () => {
     expect(loaded.entries["/c.txt"].messageId).toBe(102);
   });
 
+  it("fails closed when the durable manifest cannot be read", async () => {
+    h.backend!.invoke.mockImplementation(async (command: string) => {
+      if (command === "load_backup_manifest") throw new Error("disk temporarily unavailable");
+      return null;
+    });
+
+    await expect(ensureManifest(CHANNEL)).rejects.toThrow(
+      /paused to prevent duplicate uploads/i,
+    );
+    expect(isManifestCorrupt(CHANNEL)).toBe(false);
+  });
+
   it("quarantines a corrupt base and gates that channel", async () => {
     h.backend!.manifests.set(CHANNEL, {
       base: "{not json",

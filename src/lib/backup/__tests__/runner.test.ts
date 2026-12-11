@@ -352,6 +352,21 @@ describe("backup runner", () => {
     expect(uploadMock.mock.calls[0][4]).toBe("/TeleDrive Backups/Old Name (macos)/root");
   });
 
+  it("does not upload when the durable backup manifest cannot be read", async () => {
+    walkMock.mockResolvedValue(walk([{ relPath: "must-not-duplicate.txt" }]));
+    h.backend!.invoke.mockImplementation(async (command: string) => {
+      if (command === "load_backup_manifest") {
+        throw new Error("backup manifest storage unavailable");
+      }
+      return null;
+    });
+
+    await expect(runBackup({ triggeredBy: "manual" })).rejects.toThrow(
+      /paused to prevent duplicate uploads/i,
+    );
+    expect(uploadMock).not.toHaveBeenCalled();
+  });
+
   it("waits through more than three Telegram FLOOD_WAIT responses and retries the same file", async () => {
     vi.useFakeTimers();
     walkMock.mockResolvedValue(walk([{ relPath: "a.txt" }, { relPath: "b.txt" }]));
