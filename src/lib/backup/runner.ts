@@ -912,6 +912,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
             retainCheckpoint: true,
             signal: opts.signal,
             waitForTelegramUploadPermit: waitForCatalogTelegramRequest,
+            isTelegramUploadPermitted: () => !isChannelQueueRateLimited(channelId),
           },
         );
         const wrapped = isHashedUploadResult(upload) ? upload : null;
