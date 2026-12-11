@@ -1,4 +1,5 @@
 import bigInt from "big-integer";
+import { canonicalChannelId } from "./peerId";
 import { parseFloodWaitSeconds } from "./rateLimit";
 import {
   isTelegramFloodWaitActive,
@@ -59,7 +60,7 @@ export function stableTelegramRandomId(
   channelId: string,
   payload: string,
 ): ReturnType<typeof bigInt> {
-  const input = `${channelId}\\0${payload}`;
+  const input = `${canonicalChannelId(channelId)}\\0${payload}`;
   let high = 0x811c9dc5;
   let low = 0x9e3779b9;
   for (let i = 0; i < input.length; i++) {
