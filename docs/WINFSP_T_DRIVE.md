@@ -1,123 +1,97 @@
 # TeleDrive WinFsp Drive (T:)
 
-## Objective
+## Current status
 
-Expose the existing TeleDrive Schema v3 catalog as a Windows file-system drive using WinFsp. Reuse the authenticated GramJS client, current catalog/index writer, existing upload/download pipelines, and optional TDE1 encryption. Do not create a second Telegram storage format or require users to paste credentials into a helper process.
+**Implemented today:** an explicitly mounted, read-only Windows file drive backed by the active TeleDrive Telegram catalog.
 
-## Critical storage boundary
+**Not implemented:** writes, create/truncate, flush/commit, rename, delete, or a production-grade cache. Do not treat T: as a writable disk or place a live WSL virtual disk on it.
 
-This is a file-level remote filesystem, not a block device. Telegram-backed storage has network latency, rate limits, message/chunk boundaries, and eventual upload commit semantics. Do not place a live WSL2 `ext4.vhdx` on T: or claim that WSL can boot from the remote drive. The first useful goal is an on-demand file drive for cold data and archives. WSL can access files exposed on T:; the active WSL root remains on a local filesystem.
+The Windows installer and native build have passed GitHub Actions. That proves the code compiles and packages; it does not prove a live Telegram account can mount and browse the drive on every Windows PC. The real-machine acceptance steps below are still required before calling the feature production-ready.
 
-## Existing TeleDrive components to reuse
+## Implemented path
+
+- The Windows-only Rust WinFsp host provides status, explicit mount, unmount, and a request/response broker.
+- The mount point is currently fixed to **T:**. Mounting is user initiated from **Settings → Storage**; it does not auto-mount at app startup.
+- The WinFsp host sends `stat`, `list`, and `read` requests to the authenticated Tauri app process. It does not read Telegram sessions, API hashes, or vault keys itself.
+- The frontend waits for the initial catalog bootstrap, indexes the active TeleDrive catalog, and excludes trashed/archived entries.
+- Directory listing and file metadata are served from the existing catalog.
+- File reads use the existing Telegram downloader and segment resolver. Reads are on demand and bounded to 512 KiB per request; they do not require downloading the entire file first.
+- Multi-segment files and TDE1 encrypted files use the existing segment and random-access decryption paths.
+- WinFsp is configured with a read-only volume. There are no write/flush/rename/delete callbacks, and the UI explicitly tells users that writes are not supported.
+
+## Storage boundary
+
+This is a **file-level remote filesystem**, not a block device. Telegram-backed storage has network latency, rate limits, message/chunk boundaries, and eventual upload commit semantics. Do not place a live WSL2 `ext4.vhdx` on T: or claim that WSL can boot from the remote drive.
+
+The useful current goal is read-only access to cold files and archives. Keep the active WSL root on a local filesystem.
+
+## Existing TeleDrive components reused
 
 - `src/lib/telegram/client.ts`: active authenticated GramJS client and connection lifecycle.
-- `src/lib/telegram/uploader.ts`: existing 512 KiB chunk uploads, concurrency, retry/FloodWait handling, segmenting, and optional encryption.
-- `src/lib/telegram/downloader.ts`: existing chunk/segment resolution, streaming downloads, random-access chunk iteration, and encryption handling.
-- `src/lib/storage/indexFormat.ts`: Schema v3 catalog serialization/parsing and `TeleFile` records.
-- `src/lib/storage/indexQueue.ts`: serialized per-channel single-writer index commits.
-- `src-tauri/src/lib.rs`: Tauri command registration, native file I/O helpers, backup manifests, and filesystem watching.
+- `src/lib/telegram/downloader.ts`: Telegram chunk/segment resolution and download support.
+- `src/lib/telegram/pipelinedDownload.ts`: bounded chunk-range reads.
+- `src/lib/secure/e2ee.ts`: TDE1 header parsing, seek planning, and stream decryption.
+- `src/lib/storage/indexFormat.ts` and `src/stores/fileStore.ts`: existing catalog model and loaded catalog state.
+- `src/lib/winfspBridge.ts`: catalog lookup, stat/list/read handlers, and Tauri event response bridge.
+- `src-tauri/src/winfsp_drive.rs`: Windows WinFsp host, path validation, and request broker.
+- `src/components/settings/StorageSection.tsx`: readiness-gated mount/unmount controls.
 
-The adapter must call these paths via an explicit bridge; it must not directly mutate Telegram messages or write an alternate catalog.
+The adapter does not create a second Telegram storage format or directly mutate Telegram messages.
 
-## Proposed implementation
+## Verification status
 
-1. **Windows WinFsp host:** a Windows-only Rust module owns mount/unmount and implements WinFsp callbacks. Use the WinFsp 2.x Rust bindings or the official C API. Keep all non-Windows/mobile builds unaffected.
-2. **Authenticated bridge:** filesystem requests are forwarded to the already-authenticated TeleDrive app process. The mount helper must not read or persist `teledrive_session.json`, Stronghold snapshots, API hashes, or vault keys.
-3. **Catalog operations:** path resolution and metadata are performed against the existing Schema v3 catalog. Every mutation is serialized through `IndexQueue`.
-4. **Read path:** resolve entry -> fetch requested Telegram chunk/segment(s) -> verify/decrypt -> fill caller buffer at requested offset. Do not download a whole large file for a small read.
-5. **Write path:** write to a bounded staging object -> hash -> upload through the existing uploader -> commit catalog metadata through `IndexQueue` -> only then acknowledge durable flush.
-6. **Cache:** bounded, configurable LRU chunk cache. Track integrity and encryption state; do not retain plaintext for encrypted files longer than required.
-7. **Failure handling:** offline, session switch, FloodWait, timeouts, cancellation, stale metadata and interrupted uploads must return explicit filesystem errors. Never report success for an uncommitted write.
-8. **Lifecycle:** mounting is explicit; status and logs are observable; shutdown unmounts cleanly. A missing or disconnected backend must not appear as an empty successful filesystem.
+The current Windows workflow verifies the following:
 
-## Phased acceptance criteria
+- Verified WinFsp 2.2 MSI download and SHA-256 before installation.
+- Rust formatting and Windows native backend compilation.
+- Windows Rust library tests.
+- Full frontend Vitest suite and the production TypeScript/Vite build.
+- Windows NSIS installer generation and artifact upload.
 
-### Phase 0 — isolated Windows mount scaffold
-- Add WinFsp only to the Windows target.
-- Add an explicit start/stop/status interface.
-- Add Windows CI that installs WinFsp and compiles the Windows target.
-- No automatic mount at app startup.
+The workflow does **not** yet prove a full live-account mount/read cycle through Explorer or a WSL process. That requires running the application on Windows with a signed-in Telegram account and a populated catalog. It also does not test writes, because the drive is intentionally read-only.
 
-### Phase 1 — read-only fixture
-- Mount an explicit drive letter (default T:, configurable).
-- Enumerate a deterministic fixture catalog.
-- Read small files and multi-chunk files by offset.
-- All mutation callbacks return access denied.
-- Mount/unmount and application restart tests pass.
+## Real-machine acceptance checklist
 
-### Phase 2 — TeleDrive read integration
-- Wait for account, channel and catalog bootstrap readiness.
-- Use existing downloader and TDE1 decrypt code.
-- Support directory pagination, account switching, offline and FloodWait states.
-- Verify random reads across chunk/segment boundaries.
+Run these checks on a Windows 10/11 x64 machine with WinFsp 2.2 installed:
 
-### Phase 3 — write integration
-- Implement create/write/truncate/flush/rename/delete through staged transfers.
-- A successful flush requires completed Telegram upload and successful Schema v3 index commit.
-- Recover interrupted staging and orphaned uploaded chunks.
+1. Install the generated TeleDrive x64 NSIS installer.
+2. Start TeleDrive and sign in to the Telegram account containing the files to test.
+3. Open **Settings → Storage** and wait until the initial index/bootstrap is complete.
+4. Select **Mount T:**. Confirm that Windows reports the T: volume.
+5. In File Explorer, open `T:\\` and browse several folders. Confirm the names and sizes match the TeleDrive catalog.
+6. Open representative small and large files. Include a file larger than one 512 KiB chunk and, when available, a multi-segment file and a TDE1-encrypted file.
+7. Close and reopen a file to exercise repeated reads. Disconnect/reconnect Telegram and confirm failures are surfaced rather than being reported as successful reads.
+8. Select **Unmount T:** and confirm the drive disappears.
+9. Optional WSL visibility check, after Windows mount succeeds: `ls -la /mnt/t`. If needed, use `sudo mount -t drvfs T: /mnt/t` and later `sudo umount /mnt/t`.
 
-### Phase 4 — WSL access and cold-data offload
-- Verify T: visibility from WSL using the supported Windows/WSL bridge.
-- Test Linux open/read/write/fsync/rename behavior.
-- Offload only selected cold data after restore tests.
-- Keep the live WSL VHDX local; do not host it on Telegram.
+Use non-sensitive test files. Keep the original files in Telegram and do not delete them as part of this read-only acceptance test.
 
-## Required automated tests
+## Remaining implementation phases
 
-- Path normalization and case-insensitive lookup.
-- Directory enumeration and pagination.
-- Offset reads across 512 KiB boundaries and multi-segment files.
-- Partial writes, append, truncate, flush, rename and delete.
-- FloodWait, network loss, duplicate retries and cancellation.
-- TDE1 enabled and disabled.
-- Cache eviction, process restart, account switching.
-- WinFsp Windows CI and integration tests proving catalog mutations pass through the existing single-writer `IndexQueue`.
+### Read-only acceptance
 
-## Developer-machine status recorded during setup
+The live Telegram-backed read path is implemented in code. Remaining work is real Windows acceptance with a signed-in account, especially large/segmented/encrypted files, reconnect behavior, and WSL visibility.
 
-The development machine has WinFsp 2.2 runtime and developer files installed. A temporary 64 MiB MEMFS T: mount was successfully created, written, read, SHA-256 verified, and unmounted. This validates the WinFsp installation only; it does not imply the TeleDrive adapter has been implemented.
+### Writable drive
 
-## Using the mounted T: drive inside Ubuntu WSL2
+Not implemented. A safe writable phase must use bounded staging, upload through the existing uploader, and commit catalog metadata through the existing serialized `IndexQueue`. A successful filesystem flush must not be acknowledged until both upload and index commit succeed. Interrupted uploads and orphaned Telegram chunks also need recovery handling.
 
-WSL2 normally mounts Windows drive letters below `/mnt`. After TeleDrive has successfully mounted T: in Windows, check from Ubuntu:
+### Production hardening
 
-```bash
-ls -la /mnt/t
-```
+Not yet verified end to end: sustained concurrent Explorer reads, large-directory pagination, account/channel switching while mounted, mount cleanup after app crash, a bounded cache policy, and long-duration network/FloodWait behavior.
 
-If `/mnt/t` is not present, mount the Windows drive manually:
+### WSL cold-data workflows
 
-```bash
-sudo mkdir -p /mnt/t
-sudo mount -t drvfs T: /mnt/t
-ls -la /mnt/t
-```
+WSL can consume files from a mounted Windows drive through DrvFs, but this still needs real-machine testing. It is not a block device and must not host the active Ubuntu `ext4.vhdx`.
 
-To disconnect it:
+## WSL backup cautions
 
-```bash
-sudo umount /mnt/t
-```
-
-This exposes the **TeleDrive file catalog** to Linux processes. It does not convert Telegram into a block device and does not move or replace the Ubuntu `ext4.vhdx`. Keep the active WSL distribution local. Do not delete the original WSL files just because the T: directory is visible; first verify that every required file can be opened and restored from Telegram.
-
-Microsoft's WSL documentation describes default Windows-drive mount points under `/mnt` and the manual `mount -t drvfs T: /mnt/t` form: https://learn.microsoft.com/windows/wsl/wsl2-mount-disk
-
-## Backing up Ubuntu WSL files to Telegram without duplicating them on C:
-
-The desktop Backup settings now include **Add Ubuntu WSL home**. It configures this source path:
+The optional **Add Ubuntu WSL home** backup preset uses:
 
 ```text
 \\wsl.localhost\Ubuntu\home\user
 ```
 
-The preset excludes credential/key directories (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`), environment/credential files, the TwinMind vault, and common build/cache folders. It also turns the app's global automatic source deletion setting **off**. Review the exclude list before running the backup.
+Review its exclusions before running. The native backup scanner caps each source root at 250,000 entries, skips symlinks, and excludes common build/cache folders including Git `.git` data and `node_modules`. Large WSL home directories may need to be split into smaller top-level source folders. Run the backup explicitly and wait for each source to report complete. Keep originals until remote backup completion and a restore test have been verified.
 
-Important limits of the existing native backup scanner:
-- It caps each source root at 250,000 entries. The previously inventoried Ubuntu home had roughly 1.5 million files, so a single home-root scan will be truncated.
-- It skips symlinks and the default backup excludes include Git `.git` data and `node_modules`.
-- A truncated/unreadable scan is not a complete backup. Split the WSL home into smaller top-level source folders; rerun until each source reports complete.
-- Use **Run now** explicitly. Adding the preset does not start an upload.
-- Do not delete the originals based on the first run. Keep source data until the remote backup is complete and a restore test has opened representative files successfully.
-
-This path-based backup reads each source file in place through Windows/WSL filesystem access and streams it using TeleDrive's existing Telegram uploader; it does not first make a second full copy on C:. It is a file backup, not a WSL disk image and not a way to boot Ubuntu from Telegram.
+This is a file backup streamed through TeleDrive's existing Telegram uploader. It does not create a WSL disk image, move the WSL VHDX, or make Ubuntu boot from Telegram.
