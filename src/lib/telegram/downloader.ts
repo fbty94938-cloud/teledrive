@@ -346,10 +346,10 @@ function toNumber(val: any): number {
 async function resolvePeer(channelId: string, client = getClient()): Promise<any> {
   const id = canonicalChannelId(channelId);
   try {
-    return await client.getInputEntity(id);
+    return await withTelegramRequestPriority("interactive", () => client.getInputEntity(id));
   } catch (err) {
     logger.warn(`[downloader] getInputEntity failed for ${id}, trying getEntity:`, err);
-    return await client.getEntity(id);
+    return await withTelegramRequestPriority("interactive", () => client.getEntity(id));
   }
 }
 
