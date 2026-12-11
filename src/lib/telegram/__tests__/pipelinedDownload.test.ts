@@ -123,6 +123,51 @@ describe("iteratePipelinedDownloadParts", () => {
     expect(new Uint8Array(Buffer.concat(chunks.map((x) => Buffer.from(x))))).toEqual(payload);
   });
 
+  it("releases the shared Telegram request slot while sleeping through FLOOD_WAIT", async () => {
+    vi.useFakeTimers();
+    const partSize = 512 * 1024;
+    const payload = Buffer.alloc(partSize, 5);
+    let calls = 0;
+    const client = {
+      getSender: vi.fn(async (dcId: number) => ({ dcId })),
+      invokeWithSender: vi.fn(async (req: Api.upload.GetFile) => {
+        calls++;
+        if (calls === 1) {
+          throw new Error("A wait of 596 seconds is required");
+        }
+        return new Api.upload.File({
+          type: new Api.storage.FileUnknown(),
+          mtime: 1700000000,
+          bytes: payload.subarray(0, Number(req.limit)),
+        });
+      }),
+    };
+
+    const iterator = iteratePipelinedDownloadParts({
+      client,
+      media: makeFakeDocMedia(partSize),
+      fileSize: partSize,
+      requestSize: partSize,
+      concurrency: 1,
+    });
+    const pending = iterator.next();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(calls).toBe(1);
+    // The download is asleep for Telegram's wait, but it must not own one of
+    // the shared scheduler slots while unrelated requests need them.
+    expect(telegramNetworkTuner.diagnostics().activeRequests).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(597_000);
+    const first = await pending;
+    expect(first.done).toBe(false);
+    expect(first.value).toEqual(new Uint8Array(payload));
+    expect(calls).toBe(2);
+    expect(telegramNetworkTuner.diagnostics().activeRequests).toBe(0);
+    await iterator.return(undefined);
+    vi.useRealTimers();
+  });
+
   it("ramps download concurrency back up after a transient FLOOD_WAIT", async () => {
     const partSize = 512 * 1024;
     const totalSize = partSize * 24;
