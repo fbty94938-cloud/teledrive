@@ -15,6 +15,7 @@ export interface TelegramTransferSnapshot {
 export interface TelegramNetworkDiagnostics {
   activeRequests: number;
   activeBulkRequests: number;
+  activeBackgroundRequests: number;
   queuedInteractive: number;
   queuedTransfers: number;
   queuedForegroundTransfers: number;
@@ -33,6 +34,7 @@ const LATENCY_SPIKE_RATIO = 2.5;
 // Six slots are available to bulk transfers; two stay available for UI work.
 export const TELEGRAM_MAX_IN_FLIGHT_REQUESTS = 8;
 export const TELEGRAM_MAX_BULK_REQUESTS = 6;
+export const TELEGRAM_MAX_BACKGROUND_REQUESTS = 4;
 const MAX_INTERACTIVE_BURST = 3;
 const DEFAULT_TRANSFER_CONCURRENCY = 4;
 const DEFAULT_TRANSFER_CEILING = 6;
@@ -64,6 +66,7 @@ export class TelegramNetworkTuner {
   private readonly backgroundQueue: SlotWaiter[] = [];
   private activeRequests = 0;
   private activeBulkRequests = 0;
+  private activeBackgroundRequests = 0;
   private interactiveGrantsSinceBulk = 0;
   private nextTransferDirection: TelegramTransferDirection = "upload";
   private draining = false;
@@ -236,10 +239,17 @@ export class TelegramNetworkTuner {
     }
   }
 
-  private canGrantTransfer(direction: TelegramTransferDirection): boolean {
+  private canGrantTransfer(
+    direction: TelegramTransferDirection,
+    priority: TelegramTransferPriority,
+  ): boolean {
     if (
       this.activeRequests >= TELEGRAM_MAX_IN_FLIGHT_REQUESTS ||
       this.activeBulkRequests >= TELEGRAM_MAX_BULK_REQUESTS
+    ) return false;
+    if (
+      priority === "background" &&
+      this.activeBackgroundRequests >= TELEGRAM_MAX_BACKGROUND_REQUESTS
     ) return false;
     const state = this.state(direction, DEFAULT_TRANSFER_CONCURRENCY, DEFAULT_TRANSFER_CEILING);
     if (state.cooldownUntil > Date.now()) {
@@ -281,7 +291,7 @@ export class TelegramNetworkTuner {
     for (const direction of [first, second]) {
       const queue = queues.get(direction);
       if (!queue?.length) continue;
-      const waiter = this.takeEligible(queue, () => this.canGrantTransfer(direction));
+      const waiter = this.takeEligible(queue, () => this.canGrantTransfer(direction, priority));
       if (waiter) {
         this.nextTransferDirection = direction === "upload" ? "download" : "upload";
         if (queue.length === 0) queues.delete(direction);
@@ -294,7 +304,11 @@ export class TelegramNetworkTuner {
   private grant(waiter: SlotWaiter): void {
     this.activeRequests += 1;
     const isInteractive = waiter.queueClass === "interactive";
+    const isBackground =
+      waiter.queueClass === "background" ||
+      waiter.queueClass === "background-transfer";
     if (!isInteractive) this.activeBulkRequests += 1;
+    if (isBackground) this.activeBackgroundRequests += 1;
     if (waiter.direction) {
       this.activeSlots.set(waiter.direction, (this.activeSlots.get(waiter.direction) ?? 0) + 1);
     }
@@ -306,6 +320,9 @@ export class TelegramNetworkTuner {
       this.activeRequests = Math.max(0, this.activeRequests - 1);
       if (!isInteractive) {
         this.activeBulkRequests = Math.max(0, this.activeBulkRequests - 1);
+      }
+      if (isBackground) {
+        this.activeBackgroundRequests = Math.max(0, this.activeBackgroundRequests - 1);
       }
       if (waiter.direction) {
         this.activeSlots.set(
@@ -329,8 +346,12 @@ export class TelegramNetworkTuner {
         const hasBackgroundTransfer =
           (this.backgroundTransferQueues.get("upload")?.length ?? 0) > 0 ||
           (this.backgroundTransferQueues.get("download")?.length ?? 0) > 0;
-        const hasEligibleTransfer =
-          this.canGrantTransfer("upload") || this.canGrantTransfer("download");
+        const hasEligibleForegroundTransfer =
+          this.canGrantTransfer("upload", "foreground") ||
+          this.canGrantTransfer("download", "foreground");
+        const hasEligibleBackgroundTransfer =
+          this.canGrantTransfer("upload", "background") ||
+          this.canGrantTransfer("download", "background");
         const hasBackground =
           this.backgroundQueue.length > 0 &&
           this.activeBulkRequests < TELEGRAM_MAX_BULK_REQUESTS;
@@ -340,24 +361,30 @@ export class TelegramNetworkTuner {
           hasInteractive &&
           (
             this.interactiveGrantsSinceBulk < MAX_INTERACTIVE_BURST ||
-            (!hasEligibleTransfer && !hasBackgroundTransfer && !hasBackground)
+            (
+              !hasEligibleForegroundTransfer &&
+              !hasEligibleBackgroundTransfer &&
+              !hasBackgroundTransfer &&
+              !hasBackground
+            )
           )
         ) {
           next = this.takeEligible(this.interactiveQueue, () => true);
           if (next) this.interactiveGrantsSinceBulk += 1;
         }
-        if (!next && hasForegroundTransfer && hasEligibleTransfer) {
+        if (!next && hasForegroundTransfer && hasEligibleForegroundTransfer) {
           next = this.takeEligibleTransfer("foreground");
           if (next) this.interactiveGrantsSinceBulk = 0;
         }
-        if (!next && hasBackgroundTransfer && hasEligibleTransfer) {
+        if (!next && hasBackgroundTransfer && hasEligibleBackgroundTransfer) {
           next = this.takeEligibleTransfer("background");
           if (next) this.interactiveGrantsSinceBulk = 0;
         }
         if (!next && hasBackground) {
           next = this.takeEligible(this.backgroundQueue, () =>
             this.activeRequests < TELEGRAM_MAX_IN_FLIGHT_REQUESTS &&
-            this.activeBulkRequests < TELEGRAM_MAX_BULK_REQUESTS
+            this.activeBulkRequests < TELEGRAM_MAX_BULK_REQUESTS &&
+            this.activeBackgroundRequests < TELEGRAM_MAX_BACKGROUND_REQUESTS
           );
           if (next) this.interactiveGrantsSinceBulk = 0;
         }
@@ -397,6 +424,7 @@ export class TelegramNetworkTuner {
     return {
       activeRequests: this.activeRequests,
       activeBulkRequests: this.activeBulkRequests,
+      activeBackgroundRequests: this.activeBackgroundRequests,
       queuedInteractive: this.interactiveQueue.length,
       queuedTransfers:
         (this.foregroundTransferQueues.get("upload")?.length ?? 0) +

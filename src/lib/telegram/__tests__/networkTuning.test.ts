@@ -57,17 +57,21 @@ describe("TelegramNetworkTuner", () => {
     releases.slice(1).forEach((release) => release());
   });
 
-  it("prioritizes a user download over a queued background backup upload", async () => {
+  it("reserves foreground bulk capacity while background backup uploads are active", async () => {
     const tuner = new TelegramNetworkTuner();
     tuner.getConcurrency("upload", 6, 6);
     tuner.getConcurrency("download", 6, 6);
     const occupied = await Promise.all(
-      Array.from({ length: TELEGRAM_MAX_BULK_REQUESTS }, () =>
+      Array.from({ length: TELEGRAM_MAX_BACKGROUND_REQUESTS }, () =>
         tuner.acquire("upload", undefined, "background"),
       ),
     );
+    expect(tuner.diagnostics().activeBackgroundRequests).toBe(
+      TELEGRAM_MAX_BACKGROUND_REQUESTS,
+    );
+
     const order: string[] = [];
-    const backupWaiter = tuner.acquire("upload", undefined, "background").then((release) => {
+    const waitingBackup = tuner.acquire("upload", undefined, "background").then((release) => {
       order.push("backup-upload");
       return release;
     });
@@ -75,17 +79,29 @@ describe("TelegramNetworkTuner", () => {
       order.push("user-download");
       return release;
     });
+    const manualUpload = tuner.acquire("upload", undefined, "foreground").then((release) => {
+      order.push("manual-upload");
+      return release;
+    });
+
+    const [downloadRelease, manualUploadRelease] = await Promise.all([
+      userDownload,
+      manualUpload,
+    ]);
+    expect(order.slice(0, 2)).toEqual(["user-download", "manual-upload"]);
+    expect(tuner.diagnostics().activeBulkRequests).toBe(TELEGRAM_MAX_BULK_REQUESTS);
+    expect(tuner.diagnostics().activeBackgroundRequests).toBe(
+      TELEGRAM_MAX_BACKGROUND_REQUESTS,
+    );
 
     occupied[0]();
-    const downloadRelease = await userDownload;
-    expect(order[0]).toBe("user-download");
-    occupied[1]();
-    const backupRelease = await backupWaiter;
-    expect(order).toContain("backup-upload");
+    const backupRelease = await waitingBackup;
+    expect(order[2]).toBe("backup-upload");
 
     downloadRelease();
+    manualUploadRelease();
     backupRelease();
-    occupied.slice(2).forEach((release) => release());
+    occupied.slice(1).forEach((release) => release());
   });
 
   it("prioritizes interactive RPCs over queued background work", async () => {
