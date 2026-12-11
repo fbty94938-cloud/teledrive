@@ -36,6 +36,18 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install WinFsp 2.2 runtime and SDK
+        shell: pwsh
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP "winfsp-2.2.26323.msi"
+          $url = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
+          $expected = "36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19"
+          Invoke-WebRequest -Uri $url -OutFile $msi
+          $actual = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "WinFsp MSI SHA-256 mismatch." }
+          $proc = Start-Process msiexec.exe -ArgumentList @("/i", $msi, "/qn", "/norestart", "ADDLOCAL=ALL") -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "WinFsp installation failed: $($proc.ExitCode)" }
+
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
