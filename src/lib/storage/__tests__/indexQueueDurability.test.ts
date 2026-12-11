@@ -380,11 +380,11 @@ describe("IndexQueue integrity", () => {
     expect(results[0].status).toBe("failed");
     expect(calls).toHaveLength(1);
     expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
-    await expect(saved).resolves.toBeInstanceOf(Error);
 
-    // The queue's own deadline retries the latest snapshot; flush did not
-    // issue a second Telegram write while the server cooldown was active.
+    // The original enqueue remains pending while the server deadline is
+    // active; the queue retries it automatically after Telegram's full wait.
     await vi.advanceTimersByTimeAsync(597_000);
+    await expect(saved).resolves.toBeUndefined();
     expect(calls).toHaveLength(2);
     expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
   });
