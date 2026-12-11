@@ -535,7 +535,7 @@ async function uploadFileToTelegramAttempt(
     }
     maxPlainSegmentBytes = Math.max(fileSize, SAFE_PREMIUM_SEGMENT_BYTES);
   } else if (Math.ceil(effectiveWireTotalEstimate / CHUNK_SIZE) > FREE_MAX_FILE_PARTS) {
-    const isPremium = await detectAccountIsPremium();
+    const isPremium = await detectAccountIsPremium(advanced);
     maxPlainSegmentBytes =
       isPremium === true ? SAFE_PREMIUM_SEGMENT_BYTES : SAFE_FREE_SEGMENT_BYTES;
   } else {
@@ -963,7 +963,6 @@ async function uploadFileToTelegramAttempt(
             advanced?.backupUploadId &&
             (finalizeAttempts > 1 || activeCheckpoint)
           ) {
-            await advanced.waitForTelegramUploadPermit?.();
             const committed = await findCommittedBackupSegment(
               channelId,
               advanced.backupUploadId,
