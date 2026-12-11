@@ -663,12 +663,20 @@ export async function uploadFileToTelegram(
 
           if (!retriedThisPart) {
             if (targetConcurrency > 1) {
+              const requestLatencyMs = Date.now() - partStartedAt;
               partConcurrency = telegramNetworkTuner.recordSuccess(
                 "upload",
                 wireBytes.length,
-                Date.now() - partStartedAt,
+                requestLatencyMs,
                 targetConcurrency,
               );
+              if (requestLatencyMs >= 900) {
+                void import("./client")
+                  .then(({ maybeOptimizeActiveTransport }) =>
+                    maybeOptimizeActiveTransport(requestLatencyMs),
+                  )
+                  .catch((err) => logger.warn("[upload] adaptive route optimization failed:", err));
+              }
             } else {
               const recovered = nextConcurrencyAfterCleanAck(
                 partConcurrency,

@@ -8,6 +8,7 @@ let connectStartedCallback: (() => void) | null = null;
 let failWss = false;
 let failDirectTcp = false;
 let discoveredRoute: any = null;
+let discoveredRouteLatencyMs = 100;
 let savedProxy: any = {
   enabled: false,
   proxyType: "mtproxy",
@@ -29,6 +30,9 @@ vi.mock("@tauri-apps/api/core", () => ({
       return savedProxy;
     }
     if (cmd === "discover_telegram_route") return discoveredRoute;
+    if (cmd === "test_proxy_connection") {
+      return { ok: true, latencyMs: discoveredRouteLatencyMs, message: "ok" };
+    }
     return undefined;
   }),
 }));
@@ -120,6 +124,7 @@ describe("initClient silent automatic route fallback", () => {
     failWss = false;
     failDirectTcp = false;
     discoveredRoute = null;
+    discoveredRouteLatencyMs = 100;
     savedProxy = {
       enabled: false,
       proxyType: "mtproxy",
@@ -145,6 +150,38 @@ describe("initClient silent automatic route fallback", () => {
 
     await expect(ensureConnected()).rejects.toThrow(/WebSocket connect failed/);
     expect(isClientConnected()).toBe(false);
+  });
+
+  it("proactively moves off slow WSS only when native route is materially faster", async () => {
+    await initClient(12345, "hash", "");
+    const staleClient = getClient() as any;
+    discoveredRoute = {
+      enabled: true, proxyType: "direct", host: "", port: 443,
+      secret: "", username: "", password: "",
+    };
+
+    const switched = await (await import("../client")).maybeOptimizeActiveTransport(2_000);
+
+    expect(switched).toBe(true);
+    expect(connectAttempts).toHaveLength(2);
+    expect(connectAttempts[0].useWSS).toBe(true);
+    expect(connectAttempts[1].useWSS).toBe(false);
+    expect(getClient()).not.toBe(staleClient);
+  });
+
+  it("keeps WSS when native route is not materially faster", async () => {
+    await initClient(12345, "hash", "");
+    discoveredRoute = {
+      enabled: true, proxyType: "direct", host: "", port: 443,
+      secret: "", username: "", password: "",
+    };
+    discoveredRouteLatencyMs = 1_750;
+
+    const switched = await (await import("../client")).maybeOptimizeActiveTransport(2_000);
+
+    expect(switched).toBe(false);
+    expect(connectAttempts).toHaveLength(1);
+    expect(getClient().connected).toBe(true);
   });
 
   it("switches from failed direct WSS to the verified native route during recovery", async () => {

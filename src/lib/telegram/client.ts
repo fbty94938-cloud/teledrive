@@ -12,6 +12,7 @@ import {
   normalizeStringSessionTransport,
   resolveTelegramDcEndpoint,
   subscribeProxySettings,
+  testProxyConnection,
   validateProxySettings,
   type ProxySettings,
 } from "./proxy";
@@ -27,6 +28,8 @@ let activeRouteSignature: string | null = null;
 let sessionPreferredRoute: ProxySettings | null | undefined = undefined;
 /** Shared transport rebuild so parallel upload-part failures don't race client replacement. */
 let transportRecoveryInFlight: Promise<TelegramClient> | null = null;
+let routeOptimizationInFlight: Promise<boolean> | null = null;
+let lastRouteOptimizationAt = 0;
 /** Invalidates reconnects that finish after logout, reset, or a newer login. */
 let clientLifecycleEpoch = 0;
 
@@ -389,8 +392,100 @@ export function getClient(): TelegramClient {
  * This path deliberately creates a fresh client from the current session and
  * shares one in-flight rebuild across concurrent upload-part failures.
  */
+/**
+ * Move away from a slow-but-not-dead automatic WSS route.
+ *
+ * The caller supplies measured Telegram RPC latency (excluding local queue
+ * wait). We only switch when a real MTProto probe proves a native route is
+ * at least 250ms and 35% faster. Explicit proxy settings are never overridden;
+ * optimization is rate-limited to avoid transport flapping.
+ */
+export async function maybeOptimizeActiveTransport(
+  observedLatencyMs: number,
+): Promise<boolean> {
+  const MIN_OBSERVED_LATENCY_MS = 900;
+  const MIN_IMPROVEMENT_MS = 250;
+  const MIN_IMPROVEMENT_RATIO = 0.65;
+  const ROUTE_OPTIMIZATION_COOLDOWN_MS = 120_000;
+
+  if (
+    !Number.isFinite(observedLatencyMs) ||
+    observedLatencyMs < MIN_OBSERVED_LATENCY_MS ||
+    !isProxySupported() ||
+    activeRouteSignature !== "wss-direct" ||
+    !clientInstance?.connected ||
+    transportRecoveryInFlight
+  ) return false;
+
+  if (routeOptimizationInFlight) return routeOptimizationInFlight;
+  if (Date.now() - lastRouteOptimizationAt < ROUTE_OPTIMIZATION_COOLDOWN_MS) return false;
+
+  const optimizationEpoch = clientLifecycleEpoch;
+  lastRouteOptimizationAt = Date.now();
+  const optimization = (async () => {
+    try {
+      const configuredProxy = await getProxySettings();
+      if (configuredProxy.enabled) return false;
+      if (
+        optimizationEpoch !== clientLifecycleEpoch ||
+        activeRouteSignature !== "wss-direct" ||
+        !clientInstance?.connected ||
+        transportRecoveryInFlight
+      ) return false;
+
+      const candidate = await discoverTelegramRoute();
+      if (!candidate || routeSignature(candidate) === activeRouteSignature) return false;
+
+      const measured = await testProxyConnection(candidate);
+      if (
+        !measured.ok ||
+        measured.latencyMs >= observedLatencyMs * MIN_IMPROVEMENT_RATIO ||
+        observedLatencyMs - measured.latencyMs < MIN_IMPROVEMENT_MS
+      ) {
+        logger.info(
+          `[TelegramClient] Keeping WSS route: native candidate latency ${measured.latencyMs}ms did not materially beat observed ${observedLatencyMs}ms.`,
+        );
+        return false;
+      }
+
+      if (
+        optimizationEpoch !== clientLifecycleEpoch ||
+        activeRouteSignature !== "wss-direct" ||
+        transportRecoveryInFlight
+      ) return false;
+
+      sessionPreferredRoute = candidate;
+      const switched = await reconnectActiveClient(undefined, optimizationEpoch);
+      if (!switched || !clientInstance?.connected) return false;
+      logger.warn(
+        `[TelegramClient] Switched from slow WSS (${observedLatencyMs}ms) to faster ${candidate.proxyType} route (${measured.latencyMs}ms).`,
+      );
+      return true;
+    } catch (err) {
+      logger.warn("[TelegramClient] Adaptive route optimization failed; retaining current connection:", err);
+      return false;
+    }
+  })();
+
+  routeOptimizationInFlight = optimization;
+  try {
+    return await optimization;
+  } finally {
+    if (routeOptimizationInFlight === optimization) routeOptimizationInFlight = null;
+  }
+}
+
 export async function reconnectAfterTransportError(): Promise<TelegramClient> {
   const recoveryEpoch = clientLifecycleEpoch;
+  if (routeOptimizationInFlight) {
+    try {
+      await routeOptimizationInFlight;
+      const active = clientInstance;
+      if (active?.connected && recoveryEpoch === clientLifecycleEpoch) return active;
+    } catch {
+      // Continue with standard recovery if optimization did not complete.
+    }
+  }
   if (transportRecoveryInFlight) return transportRecoveryInFlight;
 
   const recovery = (async () => {

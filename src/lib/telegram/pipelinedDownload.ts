@@ -234,12 +234,20 @@ export async function* iteratePipelinedDownloadParts(
         const bytes = rawBytes instanceof Uint8Array
           ? rawBytes
           : new Uint8Array(rawBytes ?? []);
+        const requestLatencyMs = Date.now() - requestStartedAt;
         activeConcurrency = telegramNetworkTuner.recordSuccess(
           "download",
           bytes.length,
-          Date.now() - requestStartedAt,
+          requestLatencyMs,
           concurrencyCeiling,
         );
+        if (requestLatencyMs >= 900) {
+          void import("./client")
+            .then(({ maybeOptimizeActiveTransport }) =>
+              maybeOptimizeActiveTransport(requestLatencyMs),
+            )
+            .catch((err) => logger.warn("[download] adaptive route optimization failed:", err));
+        }
         return bytes;
       } catch (err: any) {
         if (signal?.aborted) {
