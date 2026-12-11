@@ -27,7 +27,30 @@ import {
  * Credentials (API ID / API Hash) are still read from the Stronghold vault so
  * users who configure custom credentials retain that preference.
  */
-export async function restoreSession(): Promise<boolean> {
+let restoreSessionInFlight: Promise<boolean> | null = null;
+
+/**
+ * Share one startup/session restoration across the app and any feature that
+ * needs Telegram (for example, Device Backup). A second caller must not start
+ * a competing initClient() lifecycle while the first restore is still active.
+ */
+export function restoreSession(): Promise<boolean> {
+  if (restoreSessionInFlight) return restoreSessionInFlight;
+
+  const current = restoreSessionInner();
+  restoreSessionInFlight = current;
+  void current.then(
+    () => {
+      if (restoreSessionInFlight === current) restoreSessionInFlight = null;
+    },
+    () => {
+      if (restoreSessionInFlight === current) restoreSessionInFlight = null;
+    },
+  );
+  return current;
+}
+
+async function restoreSessionInner(): Promise<boolean> {
   logger.log("restoreSession: Starting session restoration...");
   try {
     // ── 1. Load the session token from the file-backed store ──────────────────
