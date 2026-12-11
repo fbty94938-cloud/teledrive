@@ -665,7 +665,8 @@ class ChannelQueue {
   private waitBeforeRetry(delayMs: number): void {
     // Keep workers paused after the timer fires, until the retry RPC commits.
     this.retryPending = true;
-    const deadline = Date.now() + delayMs;
+    const deadline = Date.now() + Math.max(0, delayMs);
+    const maxTimerDelay = 2_147_000_000;
 
     useFileStore.getState().setIndexQueueRetryInSec(Math.ceil(delayMs / 1000));
     this.retryCountdownTimer = setInterval(() => {
@@ -677,14 +678,20 @@ class ChannelQueue {
       }
     }, 500);
 
-    this.retryTimer = setTimeout(() => {
+    const scheduleNext = () => {
+      const remaining = deadline - Date.now();
+      if (remaining > 0) {
+        this.retryTimer = setTimeout(scheduleNext, Math.min(remaining, maxTimerDelay));
+        return;
+      }
       this.retryTimer = null;
       if (this.retryCountdownTimer) {
         clearInterval(this.retryCountdownTimer);
         this.retryCountdownTimer = null;
       }
       void this.drain();
-    }, delayMs);
+    };
+    this.retryTimer = setTimeout(scheduleNext, Math.min(Math.max(0, delayMs), maxTimerDelay));
 
     this.updateStoreState();
   }
