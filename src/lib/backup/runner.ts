@@ -193,7 +193,7 @@ async function waitForBackupConnection(signal?: AbortSignal): Promise<boolean> {
   let attempt = 0;
   while (!signal?.aborted) {
     try {
-      let client;
+      let client: Awaited<ReturnType<typeof ensureConnected>>;
       try {
         client = await ensureConnected();
       } catch (err) {
