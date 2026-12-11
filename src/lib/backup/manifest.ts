@@ -182,6 +182,15 @@ function replayJournal(
     ) {
       continue;
     }
+    // A Windows path can be reported with different casing between runs.
+    // Replace any equivalent prior key so a journal replay cannot retain both
+    // spellings of the same local file.
+    const normalizedPath = backupPathKey(record.absPath);
+    for (const existingPath of Object.keys(manifest.entries)) {
+      if (backupPathKey(existingPath) === normalizedPath) {
+        delete manifest.entries[existingPath];
+      }
+    }
     manifest.entries[record.absPath] = record.entry;
   }
 }
@@ -527,6 +536,23 @@ export function backupPathKey(path: string): string {
     : normalized;
 }
 
+/** Find the manifest record for a path, treating Windows paths case-insensitively. */
+export function findManifestEntry(
+  manifest: BackupManifestV2,
+  absPath: string,
+): { absPath: string; entry: ManifestEntryV2 } | null {
+  const exact = manifest.entries[absPath];
+  if (exact) return { absPath, entry: exact };
+
+  const normalized = backupPathKey(absPath);
+  for (const [storedPath, entry] of Object.entries(manifest.entries)) {
+    if (backupPathKey(storedPath) === normalized) {
+      return { absPath: storedPath, entry };
+    }
+  }
+  return null;
+}
+
 function matchesChangedPath(path: string, changedPaths: ReadonlySet<string>): boolean {
   let key = backupPathKey(path);
   while (key) {
@@ -543,29 +569,31 @@ export function diffAgainstManifest(
 ): ManifestDiff {
   const toUpload: ManifestDiff["toUpload"] = [];
   const unchanged: ManifestDiff["unchanged"] = [];
-  const walkByPath = new Map<string, { mtimeMs: number; size: number }>();
-  for (const f of walk) walkByPath.set(f.absPath, { mtimeMs: f.mtimeMs, size: f.size });
+  const walkByPath = new Set<string>();
+  for (const f of walk) walkByPath.add(backupPathKey(f.absPath));
 
   for (const f of walk) {
-    const prior = manifest.entries[f.absPath];
+    const prior = findManifestEntry(manifest, f.absPath);
     if (!prior) {
       toUpload.push(f);
       continue;
     }
     if (
-      prior.mtimeMs !== f.mtimeMs ||
-      prior.size !== f.size ||
+      prior.entry.mtimeMs !== f.mtimeMs ||
+      prior.entry.size !== f.size ||
       (changedPaths?.size && matchesChangedPath(f.absPath, changedPaths))
     ) {
+      // The runner can retrieve and update the prior record even if Windows
+      // returned the same filesystem path with different letter casing.
       toUpload.push(f);
     } else {
-      unchanged.push({ absPath: f.absPath, entry: prior });
+      unchanged.push({ absPath: prior.absPath, entry: prior.entry });
     }
   }
 
   const missing: ManifestDiff["missing"] = [];
   for (const absPath of Object.keys(manifest.entries)) {
-    if (!walkByPath.has(absPath)) {
+    if (!walkByPath.has(backupPathKey(absPath))) {
       missing.push({ absPath, entry: manifest.entries[absPath] });
     }
   }
