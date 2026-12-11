@@ -267,6 +267,28 @@ describe("legacy migration", () => {
       ),
     ).toBe(true);
   });
+
+  it("preserves the legacy manifest when Telegram verification is rate-limited", async () => {
+    const legacy = JSON.stringify({
+      version: 1,
+      entries: { "/important/archive.zip": entry(10) },
+    });
+    h.backend!.vault.set("teledrive_backup_manifest_v1", legacy);
+
+    await expect(
+      ensureManifest(CHANNEL, async () => {
+        throw new Error("A wait of 596 seconds is required");
+      }),
+    ).rejects.toThrow(/596 seconds/);
+
+    expect(h.backend!.vault.get("teledrive_backup_manifest_v1")).toBe(legacy);
+    expect(
+      [...h.backend!.vault.keys()].some((key) =>
+        key.startsWith("teledrive_backup_manifest_v1.migrated-"),
+      ),
+    ).toBe(false);
+    expect(h.backend!.manifests.get(CHANNEL)?.base ?? null).toBeNull();
+  });
 });
 
 describe("filterSupersededBackupFiles", () => {
