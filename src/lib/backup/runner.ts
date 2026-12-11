@@ -84,11 +84,6 @@ import { AdaptiveBackupPacer, BACKUP_BATCH_SIZE } from "./pacing";
 import i18n from "@/i18n";
 
 /**
- * Adaptive backpressure between upload batches. The pacer starts with a
- * short pause when Telegram is healthy and increases the pause only after
- * actual FLOOD_WAIT responses.
- */
-/**
  * Backup retries use a longer, capped exponential backoff than individual
  * MTProto part retries. Once uploadFileToTelegram has exhausted its short
  * per-RPC retries, the runner keeps the same file/checkpoint queued and waits
