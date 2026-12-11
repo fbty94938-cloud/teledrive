@@ -416,6 +416,17 @@ export class TelegramNetworkTuner {
 
 export const telegramNetworkTuner = new TelegramNetworkTuner();
 
+async function observeSlowTelegramRequest(durationMs: number): Promise<void> {
+  if (durationMs < 900) return;
+  try {
+    const { maybeOptimizeActiveTransport } = await import("./client");
+    await maybeOptimizeActiveTransport(durationMs);
+  } catch {
+    // Route optimization is opportunistic; never fail the user's RPC because
+    // a diagnostic transport probe could not run.
+  }
+}
+
 export async function withTelegramRequestPriority<T>(
   priority: TelegramRequestPriority,
   operation: () => Promise<T>,
@@ -424,9 +435,37 @@ export async function withTelegramRequestPriority<T>(
   const release = priority === "interactive"
     ? await telegramNetworkTuner.acquireInteractive(signal)
     : await telegramNetworkTuner.acquireBackground(signal);
+  const startedAt = Date.now();
+  let completed = false;
+  let durationMs = 0;
   try {
-    return await operation();
+    const result = await operation();
+    completed = true;
+    durationMs = Date.now() - startedAt;
+    return result;
   } finally {
     release();
+    if (completed) void observeSlowTelegramRequest(durationMs);
+  }
+}
+
+/** Account for legacy GramJS downloadMedia calls in the shared bulk budget. */
+export async function withTelegramTransferSlot<T>(
+  direction: TelegramTransferDirection,
+  operation: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const release = await telegramNetworkTuner.acquire(direction, signal);
+  const startedAt = Date.now();
+  let completed = false;
+  let durationMs = 0;
+  try {
+    const result = await operation();
+    completed = true;
+    durationMs = Date.now() - startedAt;
+    return result;
+  } finally {
+    release();
+    if (completed) void observeSlowTelegramRequest(durationMs);
   }
 }

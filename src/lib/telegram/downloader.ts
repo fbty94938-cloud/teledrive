@@ -1,6 +1,6 @@
 import { ensureConnected, getClient } from "./client";
 import { withTelegramRetry } from "./rateLimit";
-import { withTelegramRequestPriority } from "./networkTuning";
+import { withTelegramRequestPriority, withTelegramTransferSlot } from "./networkTuning";
 import { logger } from "@/lib/logger";
 import { canonicalChannelId } from "./peerId";
 import { getPlatform } from "../platform";
@@ -928,17 +928,21 @@ export async function downloadFileToBuffer(
     }
 
     onProgress?.(25);
-    const buffer = (await client.downloadMedia(message.media, {
-      progressCallback: (downloadedBytes: any, totalBytes: any) => {
-        if (signal?.aborted) return;
-        const downloaded = toNumber(downloadedBytes);
-        const total = toNumber(totalBytes);
-        if (total > 0) {
-          const scaledPct = Math.min(99, 25 + Math.round((downloaded / total) * 74));
-          onProgress?.(scaledPct);
-        }
-      },
-    })) as any;
+    const buffer = (await withTelegramTransferSlot(
+      "download",
+      () => client.downloadMedia(message.media, {
+        progressCallback: (downloadedBytes: any, totalBytes: any) => {
+          if (signal?.aborted) return;
+          const downloaded = toNumber(downloadedBytes);
+          const total = toNumber(totalBytes);
+          if (total > 0) {
+            const scaledPct = Math.min(99, 25 + Math.round((downloaded / total) * 74));
+            onProgress?.(scaledPct);
+          }
+        },
+      }),
+      signal,
+    )) as any;
 
     if (signal?.aborted) {
       throw new DOMException("Download aborted", "AbortError");
