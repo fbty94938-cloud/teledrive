@@ -1095,7 +1095,7 @@ export async function uploadFileToTelegram(
         ? advanced
         : {
             ...advanced,
-            checkpointKey: repairKey,
+            checkpointKey: repairKey ?? undefined,
             backupUploadId: advanced?.backupUploadId
               ? `${advanced.backupUploadId}:repair:${repairTier}`
               : repairKey ?? undefined,
