@@ -242,23 +242,34 @@ function interruptibleSleep(
 ): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve();
-    let timer: ReturnType<typeof setTimeout>;
+    const deadline = Date.now() + Math.max(0, ms);
+    const maxTimerDelay = 2_147_000_000;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     let settled = false;
     const finish = () => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      timer = null;
       signal?.removeEventListener("abort", finish);
       if (wakeOnOnline && typeof window !== "undefined") {
         window.removeEventListener("online", finish);
       }
       resolve();
     };
-    timer = setTimeout(finish, ms);
+    const scheduleNext = () => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        finish();
+        return;
+      }
+      timer = setTimeout(scheduleNext, Math.min(remaining, maxTimerDelay));
+    };
     signal?.addEventListener("abort", finish, { once: true });
     if (wakeOnOnline && typeof window !== "undefined") {
       window.addEventListener("online", finish, { once: true });
     }
+    scheduleNext();
   });
 }
 
@@ -1069,7 +1080,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
           const until = recordBackupFloodWait(channelId, floodSeconds);
           logger.warn(`[backup.runner] Telegram asked to wait ${floodSeconds}s; pausing all backup traffic until ${new Date(until).toISOString()}`);
           useBackupProgressStore.getState().setWaitingUntil(until);
-          await interruptibleSleep(until - Date.now(), opts.signal, true);
+          await interruptibleSleep(until - Date.now(), opts.signal);
           useBackupProgressStore.getState().setWaitingUntil(null);
           if (opts.signal?.aborted) return;
           continue;
