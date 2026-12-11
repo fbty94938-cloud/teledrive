@@ -43,7 +43,6 @@ import { useFileStore } from "../../stores/fileStore";
 import {
   isHardError,
   parseFloodWaitSeconds,
-  FLOOD_WAIT_CAP_SECONDS,
 } from "../telegram/rateLimit";
 import i18n from "@/i18n";
 import { IndexNotReadyError, isIndexReady } from "../telegram/indexReadiness";
@@ -165,8 +164,9 @@ function sleep(ms: number): Promise<void> {
 function computeIndexRetryDelay(attempt: number, err: any): number {
   const floodSeconds = parseFloodWaitSeconds(err);
   if (floodSeconds != null) {
-    return Math.min(floodSeconds, FLOOD_WAIT_CAP_SECONDS) * 1000 +
-      Math.floor(Math.random() * 1000);
+    // Telegram's server deadline is authoritative; only add positive jitter
+    // to avoid all clients retrying at the exact same instant.
+    return floodSeconds * 1000 + Math.floor(Math.random() * 1000);
   }
   const base = Math.min(300_000, 1_000 * Math.pow(2, Math.max(0, attempt - 1)));
   return base + Math.floor(Math.random() * Math.min(10_000, Math.max(250, base * 0.1)));
@@ -615,7 +615,7 @@ class ChannelQueue {
     const floodSeconds = parseFloodWaitSeconds(err);
     // Telegram explicitly dictates FLOOD_WAIT duration; ordinary network
     // failures use capped exponential backoff and remain queued until committed.
-    if (floodSeconds == null || floodSeconds > FLOOD_WAIT_CAP_SECONDS) {
+    if (floodSeconds == null) {
       this.retryAttempt++;
     }
 
