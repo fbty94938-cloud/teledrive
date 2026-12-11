@@ -15,6 +15,7 @@ import {
   recordUpload,
   removeManifestEntriesByMessageIds,
   saveManifest,
+  diffAgainstManifest,
   type ManifestEntryV2,
 } from "../manifest";
 
@@ -39,6 +40,44 @@ function entry(messageId: number, overrides: Partial<ManifestEntryV2> = {}): Man
 beforeEach(() => {
   resetBackupTestState();
   h.backend = createMemoryBackend();
+});
+
+describe("diffAgainstManifest path matching", () => {
+  it("matches Windows manifest paths without treating case changes as new files", () => {
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    });
+    try {
+      const oldPath = "\\\\wsl.localhost\\Ubuntu\\home\\user\\Documents\\report.pdf";
+      const currentPath = "\\\\WSL.LOCALHOST\\ubuntu\\HOME\\USER\\documents\\REPORT.pdf";
+      const manifest = {
+        ...emptyManifest(CHANNEL),
+        entries: { [oldPath]: entry(100, { size: 42, mtimeMs: 5000 }) },
+      };
+
+      const unchanged = diffAgainstManifest(manifest, [{
+        absPath: currentPath,
+        relPath: "Documents/report.pdf",
+        size: 42,
+        mtimeMs: 5000,
+      }]);
+      expect(unchanged.toUpload).toHaveLength(0);
+      expect(unchanged.unchanged).toHaveLength(1);
+      expect(unchanged.missing).toHaveLength(0);
+
+      const changed = diffAgainstManifest(manifest, [{
+        absPath: currentPath,
+        relPath: "Documents/report.pdf",
+        size: 42,
+        mtimeMs: 6000,
+      }]);
+      expect(changed.toUpload).toHaveLength(1);
+      expect(changed.toUpload[0].absPath).toBe(currentPath);
+      expect(changed.missing).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("manifest v2", () => {
