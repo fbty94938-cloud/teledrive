@@ -8,8 +8,8 @@
  *   3. Walk each source folder via the Rust `read_dir_recursive` command.
  *   4. Diff the fresh walk against the local manifest (mtime + size).
  *      If the manifest was corrupt, refuse to upload (Tier 1 — T3.2).
- *   5. Upload changed/new files via the existing `uploadFileToTelegram`,
- *      one at a time. After each successful upload:
+ *   5. Upload changed/new files through a bounded two-file worker pool. Each
+ *      successful transfer commits through a serialized manifest/index writer:
  *        a. Persist the manifest (so a crash mid-run doesn't lose progress).
  *        b. Build a TeleFile and write it to the fileStore (Tier 1 — T1.1).
  *        c. enqueueSave the optimistic files array through the shared
@@ -616,8 +616,8 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   let firstError: string | null =
     !walkHealthy && walk.files.length === 0 ? describeWalkFailure(walk) : null;
   let indexPaused = false;
-  // Per-source-file attempts survive the loop's i-- retry so a transient
-  // upload failure resumes the same Telegram upload checkpoint.
+  // Per-source-file attempts remain independent across concurrent workers;
+  // the uploader owns the resumable per-part checkpoint for each source path.
   const uploadRetryAttempts = new Map<string, number>();
   const backupPacer = new AdaptiveBackupPacer();
 
@@ -810,7 +810,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
             manifest = { ...manifest, entries: nextEntries };
           });
           filesSkipped++;
-          opts.onProgress?.({ uploaded: filesUploaded + filesSkipped, total: totalToUpload, currentFile: target.fileName });
+          opts.onProgress?.({ uploaded: filesUploaded + filesSkipped + filesFailed, total: totalToUpload, currentFile: target.fileName });
           return;
         }
       } catch (err) {
