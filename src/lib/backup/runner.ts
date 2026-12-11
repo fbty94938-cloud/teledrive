@@ -106,6 +106,11 @@ const BACKUP_RETRY_MAX_MS = 300_000;
 const BACKUP_FLOOD_WAIT_KEY_PREFIX = "teledrive_backup_flood_until:";
 const backupFloodWaitDeadlines = new Map<string, number>();
 
+/** Reset the module-scoped deadline cache between isolated runner tests. */
+export function resetBackupFloodWaitStateForTests(): void {
+  backupFloodWaitDeadlines.clear();
+}
+
 function backupFloodWaitStorageKey(channelId: string): string {
   return BACKUP_FLOOD_WAIT_KEY_PREFIX + channelId;
 }
