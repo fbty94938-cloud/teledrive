@@ -643,7 +643,7 @@ export async function uploadFileToTelegram(
                 telegramNetworkTuner.recordCongestion(
                   "upload",
                   targetConcurrency,
-                  e.floodSeconds !== null ? e.floodSeconds * 1000 : 0,
+                  e.floodSeconds !== null ? e.waitMs : 0,
                 );
                 partConcurrency = Math.min(
                   partConcurrency,

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { TelegramNetworkTuner } from "../networkTuning";
 
 describe("TelegramNetworkTuner", () => {
@@ -19,6 +19,28 @@ describe("TelegramNetworkTuner", () => {
     expect(tuner.recordCongestion("upload", 4, 12_000)).toBe(2);
     expect(tuner.snapshot("upload")?.cooldownUntil).toBeGreaterThan(Date.now());
     expect(tuner.snapshot("upload")?.cleanAcknowledgements).toBe(0);
+  });
+
+  it("does not increase concurrency while a Telegram flood cooldown is active", () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    try {
+      const tuner = new TelegramNetworkTuner();
+      expect(tuner.getConcurrency("download", 4, 6)).toBe(4);
+      expect(tuner.recordCongestion("download", 6, 10_000)).toBe(2);
+
+      for (let i = 0; i < 16; i++) {
+        tuner.recordSuccess("download", 512 * 1024, 100, 6);
+      }
+      expect(tuner.getConcurrency("download", 4, 6)).toBe(2);
+
+      now.mockReturnValue(11_001);
+      for (let i = 0; i < 8; i++) {
+        tuner.recordSuccess("download", 512 * 1024, 100, 6);
+      }
+      expect(tuner.getConcurrency("download", 4, 6)).toBe(3);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it("detects a latency spike before a flood wait arrives", () => {

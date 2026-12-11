@@ -92,6 +92,13 @@ export class TelegramNetworkTuner {
       : state.throughputEwmaBytesPerSecond * (1 - EWMA_ALPHA) +
         sampleThroughput * EWMA_ALPHA;
 
+    // Do not ramp back up while a server-imposed flood cooldown is active,
+    // even if requests already in flight happen to acknowledge successfully.
+    if (Date.now() < state.cooldownUntil) {
+      state.cleanAcknowledgements = 0;
+      return Math.max(1, Math.min(state.concurrency, Math.floor(ceiling)));
+    }
+
     const threshold = Math.max(
       MIN_LATENCY_SPIKE_MS,
       state.baselineLatencyMs * LATENCY_SPIKE_RATIO,
