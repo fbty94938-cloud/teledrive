@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { Api } from "telegram";
+import { telegramNetworkTuner } from "../networkTuning";
 
 const {
   invokeMock,
@@ -51,6 +52,7 @@ import {
 } from "../uploader";
 
 beforeEach(() => {
+  telegramNetworkTuner.reset("upload");
   resetCachedPremiumStatus();
   invokeMock.mockReset().mockResolvedValue(true);
   sendFileMock.mockReset().mockResolvedValue({ id: 500 });
