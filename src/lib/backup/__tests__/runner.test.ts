@@ -22,6 +22,8 @@ const h = vi.hoisted(() => ({
   /** Message ids Telegram reports as existing; null = none. */
   liveIds: null as Set<number> | null,
   platform: "desktop" as "desktop" | "android" | "ios",
+  connectionStates: [] as boolean[],
+  connectionCalls: 0,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -37,7 +39,10 @@ vi.mock("../../telegram/uploader", () => ({
     "hash" in value,
 }));
 vi.mock("../../telegram/client", () => ({
-  ensureConnected: vi.fn(async () => ({ connected: true })),
+  ensureConnected: vi.fn(async () => {
+    h.connectionCalls += 1;
+    return { connected: h.connectionStates.shift() ?? true };
+  }),
   getClient: () => ({
     connected: true,
     connect: vi.fn(async () => {}),
@@ -125,6 +130,8 @@ beforeEach(() => {
   resetBackupTestState();
   h.liveIds = null;
   h.platform = "desktop";
+  h.connectionStates = [];
+  h.connectionCalls = 0;
   vi.unstubAllGlobals();
   h.backend = createMemoryBackend();
   walkMock.mockReset();
@@ -351,6 +358,22 @@ describe("backup runner", () => {
 
     expect(result.deviceRoot).toBe("/TeleDrive Backups/Old Name (macos)");
     expect(uploadMock.mock.calls[0][4]).toBe("/TeleDrive Backups/Old Name (macos)/root");
+  });
+
+  it("waits for Telegram to reconnect before beginning the backup", async () => {
+    vi.useFakeTimers();
+    h.connectionStates = [false, false, true];
+    walkMock.mockResolvedValue(walk([{ relPath: "resume-after-network-restore.txt" }]));
+
+    const run = runBackup({ triggeredBy: "manual" });
+    await vi.runAllTimersAsync();
+    const result = await run;
+
+    expect(result.status).toBe("success");
+    expect(result.filesUploaded).toBe(1);
+    expect(h.connectionCalls).toBe(3);
+    expect(uploadMock).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
   });
 
   it("does not upload when the durable backup manifest cannot be read", async () => {

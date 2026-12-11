@@ -156,6 +156,43 @@ function backupRetryDelay(attempt: number): number {
   return base + jitter;
 }
 
+/**
+ * The backup should survive the network being offline before it starts.
+ * Keep waiting with capped backoff; an "online" event wakes the wait early.
+ * Hard authentication/channel failures still stop immediately.
+ */
+async function waitForBackupConnection(signal?: AbortSignal): Promise<boolean> {
+  let attempt = 0;
+  while (!signal?.aborted) {
+    try {
+      const client = await ensureConnected();
+      if (client.connected) {
+        useBackupProgressStore.getState().setWaitingUntil(null);
+        return true;
+      }
+      throw new Error("Telegram connection is not yet available");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const retryable =
+        isTransientError(err) ||
+        /telegram connection is not yet available/i.test(message);
+      if (isHardError(err) || !retryable) throw err;
+
+      attempt += 1;
+      const floodSeconds = parseFloodWaitSeconds(err);
+      const waitMs =
+        floodSeconds !== null
+          ? (floodSeconds + 2) * 1000
+          : backupRetryDelay(attempt);
+      const until = Date.now() + waitMs;
+      useBackupProgressStore.getState().setWaitingUntil(until);
+      await interruptibleSleep(waitMs, signal, true);
+      useBackupProgressStore.getState().setWaitingUntil(null);
+    }
+  }
+  return false;
+}
+
 
 
 /**
@@ -347,9 +384,15 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   }
 
   try {
-    const client = await ensureConnected();
-    if (!client.connected) {
-      throw new Error("Telegram connection could not be restored");
+    const connected = await waitForBackupConnection(opts.signal);
+    if (!connected) {
+      return {
+        ...baseResult,
+        status: "cancelled",
+        error: i18n.t("messages:backup.errors.cancelled"),
+        durationMs: Date.now() - startedAt,
+        finishedAt: Date.now(),
+      };
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
