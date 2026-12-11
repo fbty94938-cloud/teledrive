@@ -172,7 +172,7 @@ export async function detectAccountIsPremium(): Promise<boolean | null> {
     if (typeof client?.getMe !== "function") {
       return null;
     }
-    const me = await withTelegramRequestPriority("interactive", () => client.getMe());
+    const me = await withTelegramRequestPriority<any>("interactive", () => client.getMe());
     const isPremium = typeof me?.premium === "boolean" ? me.premium : null;
     cachedPremium = { isPremium, checkedAt: now };
     return isPremium;
@@ -300,7 +300,11 @@ function buildBackupTelegramRandomId(
   const marker = backupUploadId.startsWith("tdb")
     ? backupUploadId.slice(3)
     : backupUploadId;
-  const base = bigInt(marker, 36);
+  // backupUploadId is an opaque stable marker, not guaranteed to be base-36
+  // text (the normal tdb_* format contains underscores). Hash the complete
+  // marker into a positive numeric namespace instead of parsing user data.
+  const digest = bytesToHex(sha256(Buffer.from(marker, "utf8"))).slice(0, 15);
+  const base = bigInt(digest, 16);
   return base
     .multiply(TELEGRAM_RANDOM_ID_SEGMENT_STRIDE)
     .add(bigInt(segmentIndex + 1))
