@@ -441,6 +441,16 @@ class ChannelQueue {
       }
     }
 
+    // The in-flight commit may itself have received FloodWait while flush()
+    // was waiting. Re-check after it settles; otherwise shutdown can issue a
+    // second catalog RPC before the newly returned server deadline.
+    if (this.serverRetryAt > Date.now() || this.retryTimer != null) {
+      return {
+        status: "failed",
+        error: new Error("Telegram catalog cooldown is still active"),
+      };
+    }
+
     const entry =
       this.pending ?? this.retryingEntry ?? this.stuckEntry;
     this.pending = null;
