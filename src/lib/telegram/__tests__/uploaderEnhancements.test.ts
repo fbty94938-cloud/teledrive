@@ -48,6 +48,7 @@ import {
   resetCachedPremiumStatus,
   UPLOAD_CHUNK_SIZE,
   uploadFileToTelegram,
+  detectAccountIsPremium,
   validateUploadSizeForAccount,
 } from "../uploader";
 
@@ -88,6 +89,17 @@ describe("validateUploadSizeForAccount", () => {
 });
 
 describe("uploadFileToTelegram enhancements", () => {
+  it("propagates backup preflight FloodWait instead of swallowing it as unknown Premium status", async () => {
+    const flood = new Error("A wait of 596 seconds is required");
+    getMeMock.mockRejectedValueOnce(flood);
+
+    await expect(
+      detectAccountIsPremium({
+        backupUploadId: "tdb_preflight_flood",
+      }),
+    ).rejects.toBe(flood);
+  });
+
   it("rejects pre-flight when non-Premium account exceeds ~2 GB without uploading chunks", async () => {
     getMeMock.mockResolvedValueOnce({ premium: false });
     const overFreeSize = FREE_MAX_FILE_PARTS * UPLOAD_CHUNK_SIZE + 512;
