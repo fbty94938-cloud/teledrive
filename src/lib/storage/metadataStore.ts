@@ -298,19 +298,27 @@ export async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, lab
   }
 }
 
-export async function resolveChannelInputPeer(channelId: string, client = getClient()) {
+export async function resolveChannelInputPeer(
+  channelId: string,
+  client = getClient(),
+  priority: "interactive" | "background" = "interactive",
+) {
   const id = canonicalChannelId(channelId);
   try {
-    // Session cache is normally instant. Bound it anyway: a half-open
-    // connection must never leave recovery or bootstrap on a spinner forever.
-    return await withTimeout(
-      client.getInputEntity(id),
-      5000,
-      "client.getInputEntity"
+    // Peer resolution is a real Telegram RPC on cache misses. Keep it inside
+    // the shared scheduler rather than letting metadata lookups bypass the budget.
+    return await withTelegramRequestPriority(priority, () =>
+      withTimeout(
+        client.getInputEntity(id),
+        5000,
+        "client.getInputEntity"
+      ),
     );
   } catch (err) {
     logger.warn("[metadataStore] getInputEntity failed, falling back to getEntity with timeout:", err);
-    return withTimeout(client.getEntity(id), 5000, "client.getEntity");
+    return withTelegramRequestPriority(priority, () =>
+      withTimeout(client.getEntity(id), 5000, "client.getEntity"),
+    );
   }
 }
 
@@ -1158,7 +1166,7 @@ export async function hasIndexRevisionChanged(
   const client = getClient();
   let peer: any;
   try {
-    peer = await resolveChannelInputPeer(channelId);
+    peer = await resolveChannelInputPeer(channelId, client, "background");
   } catch (err) {
     logger.warn("[metadataStore] index revision: resolve failed:", err);
     return false;
@@ -1242,7 +1250,7 @@ export async function loadIndexIncremental(
   const client = getClient();
   let peer: any;
   try {
-    peer = await resolveChannelInputPeer(channelId);
+    peer = await resolveChannelInputPeer(channelId, client, "background");
   } catch (err) {
     logger.warn("[metadataStore] loadIndexIncremental: resolve failed:", err);
     return { files: [], highestMsgId: sinceMsgId };
@@ -1378,19 +1386,22 @@ export async function removeFile(channelId: string, fileId: string): Promise<Tel
  */
 export async function deleteTelegramMessage(
   channelId: string,
-  messageId: number
+  messageId: number,
+  priority: "interactive" | "background" = "interactive",
 ): Promise<void> {
   if (!messageId || messageId === 0) return;
   const client = getClient();
-  const peer = await resolveChannelInputPeer(channelId);
+  const peer = await resolveChannelInputPeer(channelId, client, priority);
   await withTelegramRetry(
     () =>
-      withTimeout(
-        client.deleteMessages(peer, [messageId], { revoke: true }),
-        10_000,
-        "deleteMessages"
+      withTelegramRequestPriority(priority, () =>
+        withTimeout(
+          client.deleteMessages(peer, [messageId], { revoke: true }),
+          10_000,
+          "deleteMessages"
+        ),
       ),
-    "deleteMessages",
+    "deleteTelegramMessage",
     3
   );
 }
