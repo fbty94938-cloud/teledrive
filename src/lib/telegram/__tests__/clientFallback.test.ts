@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const connectAttempts: Array<{ useWSS: boolean; hasSocket: boolean; hasProxy: boolean }> = [];
 let holdNextConnect = false;
+let hangDisconnect = false;
 let blockedConnectGate: Promise<void> | null = null;
 let connectStartedCallback: (() => void) | null = null;
 let failWss = false;
@@ -82,6 +83,9 @@ vi.mock("telegram", () => {
     }
 
     async disconnect() {
+      if (hangDisconnect) {
+        await new Promise<void>(() => {});
+      }
       this.connected = false;
     }
   }
@@ -109,6 +113,7 @@ describe("initClient silent automatic route fallback", () => {
     resetClient();
     connectAttempts.length = 0;
     holdNextConnect = false;
+    hangDisconnect = false;
     blockedConnectGate = null;
     connectStartedCallback = null;
     failWss = false;
@@ -157,6 +162,28 @@ describe("initClient silent automatic route fallback", () => {
     // One initial connection plus exactly one shared reconstruction.
     expect(connectAttempts).toHaveLength(2);
     expect(isClientConnected()).toBe(true);
+  });
+
+  it("rebuilds the Telegram transport when the stale socket never finishes disconnecting", async () => {
+    await initClient(12345, "hash", "");
+    const staleClient = getClient() as any;
+    staleClient.simulateDeadTransport();
+    hangDisconnect = true;
+    vi.useFakeTimers();
+
+    try {
+      const recovery = reconnectAfterTransportError();
+      await vi.advanceTimersByTimeAsync(1_500);
+      const replacement = await recovery;
+
+      expect(replacement).not.toBe(staleClient);
+      expect(replacement.connected).toBe(true);
+      expect(connectAttempts).toHaveLength(2);
+      expect(getClient()).toBe(replacement);
+    } finally {
+      hangDisconnect = false;
+      vi.useRealTimers();
+    }
   });
 
   it("does not resurrect a Telegram client when logout races with transport recovery", async () => {

@@ -30,6 +30,75 @@ let transportRecoveryInFlight: Promise<TelegramClient> | null = null;
 /** Invalidates reconnects that finish after logout, reset, or a newer login. */
 let clientLifecycleEpoch = 0;
 
+/** A dead Telegram socket must never block transport replacement or logout. */
+export const CLIENT_DISCONNECT_TIMEOUT_MS = 1_500;
+export const CLIENT_CONNECT_TIMEOUT_MS = 15_000;
+
+async function disconnectClientBounded(
+  client: TelegramClient,
+  label: string,
+): Promise<void> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const closing = Promise.resolve()
+    .then(() => client.disconnect())
+    .then(() => undefined)
+    .catch((err) => {
+      logger.warn(`[TelegramClient] ${label} disconnect failed:`, err);
+    });
+
+  await Promise.race([
+    closing,
+    new Promise<void>((resolve) => {
+      timeout = setTimeout(() => {
+        timedOut = true;
+        resolve();
+      }, CLIENT_DISCONNECT_TIMEOUT_MS);
+    }),
+  ]);
+  if (timeout !== undefined) clearTimeout(timeout);
+  if (timedOut) {
+    logger.warn(
+      `[TelegramClient] ${label} disconnect exceeded ${CLIENT_DISCONNECT_TIMEOUT_MS}ms; continuing recovery.`,
+    );
+  }
+}
+
+async function connectClientBounded(
+  client: TelegramClient,
+  label: string,
+): Promise<void> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const connecting = Promise.resolve().then(() => client.connect());
+
+  // A connect implementation may settle after our deadline. Close that late
+  // socket too, so it cannot linger beside the replacement transport.
+  void connecting.then(
+    () => {
+      if (timedOut) void disconnectClientBounded(client, `late ${label}`);
+    },
+    () => undefined,
+  );
+
+  try {
+    await Promise.race([
+      connecting,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`${label} timed out after ${CLIENT_CONNECT_TIMEOUT_MS}ms`));
+        }, CLIENT_CONNECT_TIMEOUT_MS);
+      }),
+    ]);
+  } catch (err) {
+    await disconnectClientBounded(client, `${label} failure`);
+    throw err;
+  } finally {
+    if (timeout !== undefined) clearTimeout(timeout);
+  }
+}
+
 subscribeProxySettings(() => {
   sessionPreferredRoute = undefined;
 });
@@ -132,17 +201,7 @@ async function connectWithRoute(
 
   client.setLogLevel("warn" as any);
 
-  try {
-    await client.connect();
-  } catch (err) {
-    try {
-      await client.disconnect();
-    } catch {
-      /* ignore */
-    }
-    throw err;
-  }
-
+  await connectClientBounded(client, "Telegram transport connection");
   return client;
 }
 
@@ -182,7 +241,7 @@ export async function initClient(
   ) {
     if (!clientInstance.connected) {
       try {
-        await clientInstance.connect();
+        await connectClientBounded(clientInstance, "existing Telegram client connection");
         assertCurrentLifecycle();
         isConnectedStatus = true;
       } catch (err) {
@@ -194,20 +253,19 @@ export async function initClient(
     }
   }
 
-  // Tear down any existing client
+  // Detach the stale client before closing it. A half-dead socket can leave
+  // disconnect() pending forever; recovery must still be able to install a
+  // fresh client while the old transport is being abandoned.
   if (clientInstance) {
-    try {
-      await clientInstance.disconnect();
-    } catch {
-      /* ignore */
-    }
-    assertCurrentLifecycle();
+    const staleClient = clientInstance;
     clientInstance = null;
     isConnectedStatus = false;
     activeApiId = null;
     activeApiHash = null;
     activeSessionString = null;
     activeRouteSignature = null;
+    await disconnectClientBounded(staleClient, "replaced Telegram client");
+    assertCurrentLifecycle();
   }
 
   const nativeFallbackAvailable = isProxySupported();
@@ -270,10 +328,8 @@ export async function initClient(
   }
 
   if (lifecycleEpoch !== clientLifecycleEpoch) {
-    try {
-      await connectedClient?.disconnect();
-    } catch {
-      /* ignore stale candidate cleanup errors */
+    if (connectedClient) {
+      await disconnectClientBounded(connectedClient, "superseded Telegram client");
     }
     throw new Error("Telegram client initialization superseded by a newer session lifecycle");
   }
@@ -371,7 +427,7 @@ export async function ensureConnected(): Promise<TelegramClient> {
   const client = getClient();
   if (!client.connected) {
     try {
-      await client.connect();
+      await connectClientBounded(client, "Telegram reconnect");
       isConnectedStatus = true;
     } catch (err) {
       logger.warn("[TelegramClient] Direct reconnection failed, trying route fallback:", err);
@@ -398,11 +454,7 @@ export async function disconnectClient(): Promise<void> {
   activeSessionString = null;
   activeRouteSignature = null;
   if (client) {
-    try {
-      await client.disconnect();
-    } catch (err) {
-      logger.warn("Error during TelegramClient disconnect:", err);
-    }
+    await disconnectClientBounded(client, "Telegram client");
   }
 }
 
