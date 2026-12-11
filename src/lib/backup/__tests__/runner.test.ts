@@ -284,6 +284,39 @@ describe("backup runner", () => {
     expect(result.status).toBe("success");
   }, 60_000);
 
+  it("uploads two independent files concurrently and serializes their manifest commits", async () => {
+    walkMock.mockResolvedValue(
+      walk([
+        { relPath: "parallel-a.bin" },
+        { relPath: "parallel-b.bin" },
+        { relPath: "parallel-c.bin" },
+        { relPath: "parallel-d.bin" },
+      ]),
+    );
+
+    let active = 0;
+    let peak = 0;
+    uploadMock.mockImplementation(async () => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      active--;
+      return { id: ++uploadId } as any;
+    });
+
+    const result = await runBackup({ triggeredBy: "manual" });
+
+    expect(peak).toBe(2);
+    expect(active).toBe(0);
+    expect(result.filesUploaded).toBe(4);
+    expect(result.filesFailed).toBe(0);
+    expect(result.status).toBe("success");
+
+    const manifest = await loadManifest(CHANNEL);
+    expect(Object.keys(manifest.entries)).toHaveLength(4);
+    expect(new Set(Object.values(manifest.entries).map((entry) => entry.messageId)).size).toBe(4);
+  });
+
   it("stops the remaining batch when the Telegram session is invalid", async () => {
     walkMock.mockResolvedValue(
       walk([
@@ -292,11 +325,11 @@ describe("backup runner", () => {
         { relPath: "third.txt" },
       ]),
     );
-    uploadMock.mockRejectedValueOnce(new Error("AUTH_KEY_UNREGISTERED"));
+    uploadMock.mockRejectedValue(new Error("AUTH_KEY_UNREGISTERED"));
 
     const result = await runBackup({ triggeredBy: "manual" });
 
-    expect(uploadMock).toHaveBeenCalledTimes(1);
+    expect(uploadMock).toHaveBeenCalledTimes(2);
     expect(result.filesUploaded).toBe(0);
     expect(result.filesFailed).toBe(3);
     expect(result.status).toBe("failed");
