@@ -95,6 +95,42 @@ const BACKUP_RETRY_BASE_MS = 1_000;
 const BACKUP_RETRY_MAX_MS = 300_000;
 
 /**
+ * Authentication and channel-permission failures invalidate the entire run.
+ * Telegram file/part errors are scoped to the current item: record that item
+ * as failed and continue attempting the remaining files.
+ */
+function isBackupWideFatalError(err: unknown): boolean {
+  const value = err as {
+    message?: unknown;
+    errorMessage?: unknown;
+    error?: { errorMessage?: unknown; message?: unknown };
+  } | null;
+  const messages = [
+    value?.message,
+    value?.errorMessage,
+    value?.error?.errorMessage,
+    value?.error?.message,
+  ].filter((part): part is string => typeof part === "string" && part.length > 0);
+  const message = messages.join(" | ") || String(err ?? "");
+  return /AUTH_KEY_UNREGISTERED|AUTH_KEY_INVALID|AUTH_KEY_DUPLICATED|SESSION_REVOKED|USER_DEACTIVATED|CHANNEL_PRIVATE|CHANNEL_INVALID|CHAT_WRITE_FORBIDDEN|CHAT_ADMIN_REQUIRED|PEER_ID_INVALID|INPUT_PEER_INVALID|USER_BANNED_IN_CHANNEL/i.test(message);
+}
+
+function describeUploadError(err: unknown): string {
+  const value = err as {
+    message?: unknown;
+    errorMessage?: unknown;
+    error?: { errorMessage?: unknown; message?: unknown };
+  } | null;
+  const messages = [
+    value?.message,
+    value?.errorMessage,
+    value?.error?.errorMessage,
+    value?.error?.message,
+  ].filter((part): part is string => typeof part === "string" && part.length > 0);
+  return messages[0] ?? String(err ?? "Unknown upload error");
+}
+
+/**
  * Hard cap on the channel-side folderPath string. Telegram documents
  * cap the caption at 1024 chars; the `teledrive_file:${JSON.stringify(
  * {folder})}:` wrapper adds ~30 chars on top of the path, so we cap
@@ -973,10 +1009,31 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       const floodSeconds = parseFloodWaitSeconds(err);
       if (isHardError(err)) {
         filesFailed++;
-        filesFailed += totalToUpload - i - 1;
-        firstError ??= i18n.t("messages:backup.errors.sessionExpired");
-        logger.error(`[backup.runner] hard upload failure for ${target.fileName}:`, err);
-        break;
+        const message = describeUploadError(err);
+        firstError ??= `${target.fileName}: ${message}`;
+        if (isBackupWideFatalError(err)) {
+          filesFailed += totalToUpload - i - 1;
+          logger.error(
+            `[backup.runner] account/channel-level upload failure for ${target.fileName}; stopping the remaining batch:`,
+            err,
+          );
+          break;
+        }
+
+        // Examples include FILE_PARTS_INVALID, FILE_PART_INVALID and a
+        // permanently unusable per-file upload id. These do not imply that
+        // the Telegram account/channel is broken, so do not abandon 4,000
+        // unrelated files because one item cannot be uploaded.
+        logger.warn(
+          `[backup.runner] terminal file-specific upload failure for ${target.fileName}; continuing with the next file:`,
+          err,
+        );
+        opts.onProgress?.({
+          uploaded: i + 1,
+          total: totalToUpload,
+          currentFile: target.fileName,
+        });
+        continue;
       }
 
       if (floodSeconds !== null) {
