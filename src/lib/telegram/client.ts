@@ -8,7 +8,6 @@ import {
   discoverTelegramRoute,
   getProxySettings,
   isProxySupported,
-  isProxySupported,
   normalizeMtproxySecretForGramJs,
   normalizeStringSessionTransport,
   resolveTelegramDcEndpoint,
