@@ -47,7 +47,7 @@ vi.mock("../../telegram/uploader", () => ({
     "hash" in value,
 }));
 vi.mock("../../telegram/client", () => ({
-  ensureConnected: vi.fn(async () => {
+  getReadyClient: vi.fn(async () => {
     h.connectionCalls += 1;
     const error = h.connectionErrors.shift();
     if (error) throw error;
