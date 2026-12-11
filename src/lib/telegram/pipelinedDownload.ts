@@ -2,7 +2,7 @@ import bigInt from "big-integer";
 import { logger } from "@/lib/logger";
 import { Api, errors, utils } from "telegram";
 import { parseFloodWaitSeconds, FLOOD_WAIT_CAP_SECONDS } from "./rateLimit";
-import { telegramNetworkTuner } from "./networkTuning";
+import { observeTelegramRequestLatency, telegramNetworkTuner } from "./networkTuning";
 
 export const DEFAULT_DOWNLOAD_CHUNK_SIZE = 512 * 1024;
 export const DEFAULT_DOWNLOAD_CONCURRENCY = 4;
@@ -242,13 +242,7 @@ export async function* iteratePipelinedDownloadParts(
           requestLatencyMs,
           concurrencyCeiling,
         );
-        if (requestLatencyMs >= 900) {
-          void import("./client")
-            .then(({ maybeOptimizeActiveTransport }) =>
-              maybeOptimizeActiveTransport(requestLatencyMs),
-            )
-            .catch((err) => logger.warn("[download] adaptive route optimization failed:", err));
-        }
+        void observeTelegramRequestLatency(requestLatencyMs);
         return bytes;
       } catch (err: any) {
         if (signal?.aborted) {

@@ -484,14 +484,21 @@ export class TelegramNetworkTuner {
 
 export const telegramNetworkTuner = new TelegramNetworkTuner();
 
-async function observeSlowTelegramRequest(durationMs: number): Promise<void> {
-  if (durationMs < 900) return;
+export async function observeTelegramRequestLatency(durationMs: number): Promise<boolean> {
+  if (!Number.isFinite(durationMs) || durationMs < 900) return false;
+
+  // Wait for this request's release handler to run. Never replace the shared
+  // Telegram client while other scheduled operations are still in flight.
+  await Promise.resolve();
+  if (telegramNetworkTuner.diagnostics().activeRequests > 0) return false;
+
   try {
     const { maybeOptimizeActiveTransport } = await import("./client");
-    await maybeOptimizeActiveTransport(durationMs);
+    return await maybeOptimizeActiveTransport(durationMs);
   } catch {
-    // Route optimization is opportunistic; never fail the user's RPC because
-    // a diagnostic transport probe could not run.
+    // Route optimization is opportunistic; never fail an RPC because a probe
+    // could not run.
+    return false;
   }
 }
 
@@ -513,7 +520,7 @@ export async function withTelegramRequestPriority<T>(
     return result;
   } finally {
     release();
-    if (completed) void observeSlowTelegramRequest(durationMs);
+    if (completed) void observeTelegramRequestLatency(durationMs);
   }
 }
 
@@ -535,6 +542,6 @@ export async function withTelegramTransferSlot<T>(
     return result;
   } finally {
     release();
-    if (completed) void observeSlowTelegramRequest(durationMs);
+    if (completed) void observeTelegramRequestLatency(durationMs);
   }
 }

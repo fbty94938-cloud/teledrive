@@ -15,6 +15,7 @@ import { withTimeout } from "../storage/metadataStore";
 import { withTelegramRetry } from "./rateLimit";
 import {
   telegramNetworkTuner,
+  observeTelegramRequestLatency,
   withTelegramRequestPriority,
   withTelegramTransferSlot,
 } from "./networkTuning";
@@ -682,13 +683,7 @@ export async function uploadFileToTelegram(
                 requestLatencyMs,
                 concurrencyCeiling,
               );
-              if (requestLatencyMs >= 900) {
-                void import("./client")
-                  .then(({ maybeOptimizeActiveTransport }) =>
-                    maybeOptimizeActiveTransport(requestLatencyMs),
-                  )
-                  .catch((err) => logger.warn("[upload] adaptive route optimization failed:", err));
-              }
+              void observeTelegramRequestLatency(requestLatencyMs);
             } else {
               const recovered = nextConcurrencyAfterCleanAck(
                 partConcurrency,
