@@ -3,12 +3,17 @@ import {
   AdaptiveBackupPacer,
   BACKUP_BATCH_SIZE,
   BACKUP_BASE_BREATHER_MS,
+  BACKUP_FILE_CONCURRENCY,
   BACKUP_MAX_BREATHER_PENALTY_MS,
 } from "../pacing";
 
 describe("adaptive backup pacing", () => {
   it("waits only after eight files on a healthy backup", () => {
     expect(BACKUP_BATCH_SIZE).toBe(8);
+  });
+
+  it("runs two backup files concurrently while the Telegram scheduler caps MTProto slots", () => {
+    expect(BACKUP_FILE_CONCURRENCY).toBe(2);
   });
 
   it("uses a short breather on a healthy network", () => {
