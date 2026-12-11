@@ -79,7 +79,7 @@ import { isWebRuntime } from "../runtime/bridge";
 import { getPlatform, isMobilePlatform } from "@/lib/platform";
 import { hasAndroidBackupStoragePermission } from "./androidStorage";
 import type { TeleFile } from "../types";
-import { buildUploadCheckpointKey } from "../upload/uploadCheckpoints";
+import { buildUploadCheckpointKey, clearUploadCheckpoint } from "../upload/uploadCheckpoints";
 import { AdaptiveBackupPacer, BACKUP_BATCH_SIZE } from "./pacing";
 import i18n from "@/i18n";
 
@@ -115,6 +115,19 @@ export const DEFAULT_HASH_SIZE_CAP_BYTES = 2 * 1024 * 1024 * 1024;
 
 async function hashLocalFile(absPath: string): Promise<string> {
   return invoke<string>("hash_file", { path: absPath });
+}
+
+/** Stable 64-bit marker for reconciling an ambiguous Telegram send acknowledgement. */
+function buildBackupUploadId(absPath: string, size: number, mtimeMs: number): string {
+  const source = `${backupPathKey(absPath)}\u0000${size}\u0000${Math.trunc(mtimeMs)}`;
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let i = 0; i < source.length; i++) {
+    const code = source.charCodeAt(i);
+    first = Math.imul(first ^ code, 0x01000193);
+    second = Math.imul(second ^ (code + i), 0x85ebca6b);
+  }
+  return `tdb${(first >>> 0).toString(36)}${(second >>> 0).toString(36)}`;
 }
 
 /**
@@ -747,6 +760,18 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         total: totalToUpload,
         currentFile: target.fileName,
       });
+      const checkpointKey = buildUploadCheckpointKey({
+        channelId,
+        folderPath: target.folderPath,
+        name: target.fileName,
+        size: file.size,
+        sourceKey: `backup:${file.absPath}:${file.mtimeMs}`,
+      });
+      const backupUploadId = buildBackupUploadId(
+        file.absPath,
+        file.size,
+        file.mtimeMs,
+      );
       const upload = await uploadFileToTelegram(
         channelId,
         target.fileName,
@@ -765,13 +790,11 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         },
         hashUpload,
         undefined,
-        { checkpointKey: buildUploadCheckpointKey({
-          channelId,
-          folderPath: target.folderPath,
-          name: target.fileName,
-          size: file.size,
-          sourceKey: `backup:${file.absPath}:${file.mtimeMs}`,
-        }) },
+        {
+          checkpointKey,
+          backupUploadId,
+          retainCheckpoint: true,
+        },
       );
       const wrapped = isHashedUploadResult(upload) ? upload : null;
       const message = wrapped ? wrapped.message : upload;
@@ -807,6 +830,9 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         lastAttemptAt: Date.now(),
         entries: { ...manifest.entries, [file.absPath]: entry },
       };
+      // This is the commit boundary: until the durable manifest journal has
+      // the message id, retain the checkpoint so a restart can reconcile it.
+      clearUploadCheckpoint(checkpointKey);
 
       const newTeleFile: TeleFile = {
         id: `backup_${messageId}`,

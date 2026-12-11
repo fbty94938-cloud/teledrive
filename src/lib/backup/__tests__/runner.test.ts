@@ -373,6 +373,10 @@ describe("backup runner", () => {
     expect(result.filesUploaded).toBe(1);
     expect(h.connectionCalls).toBe(3);
     expect(uploadMock).toHaveBeenCalledTimes(1);
+    expect(uploadMock.mock.calls[0][9]).toMatchObject({
+      backupUploadId: expect.stringMatching(/^tdb/),
+      retainCheckpoint: true,
+    });
     vi.useRealTimers();
   });
 

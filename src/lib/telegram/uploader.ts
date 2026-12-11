@@ -226,6 +226,10 @@ export interface HashedUploadResult {
 export interface UploadAdvancedOptions {
   /** Stable fingerprint key enabling part-level & segment-level checkpoint resume. */
   checkpointKey?: string;
+  /** Stable per-source-file marker used to recover ambiguous Telegram send acknowledgements. */
+  backupUploadId?: string;
+  /** Keep the checkpoint until the backup manifest durably records the Telegram message id. */
+  retainCheckpoint?: boolean;
   /** Split files exceeding Telegram single-file caps into sequential messages (default: true). */
   allowMultiSegment?: boolean;
   /** Override segment threshold (for tests). */
@@ -274,6 +278,50 @@ function appendChunkBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
   merged.set(a, 0);
   merged.set(b, a.length);
   return merged;
+}
+
+const BACKUP_UPLOAD_LOOKUP_TIMEOUT_MS = 5_000;
+
+function backupSegmentIndexFromMessage(message: any, backupUploadId: string): number | null {
+  const caption = String(message?.message ?? message?.text ?? "");
+  const prefix = caption.startsWith("teledrive_file:")
+    ? "teledrive_file:"
+    : caption.startsWith("teledrive_file_part:")
+      ? "teledrive_file_part:"
+      : null;
+  if (!prefix) return null;
+  try {
+    const metadata = JSON.parse(caption.slice(prefix.length));
+    if (metadata?.backupId !== backupUploadId) return null;
+    const index = Number(metadata.seg ?? 0);
+    return Number.isInteger(index) && index >= 0 ? index : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Telegram's sendMedia acknowledgement can be lost after the message is
+ * committed. Search by a stable backup marker before retrying finalization,
+ * so a retry adopts the already-created message instead of sending a duplicate.
+ */
+async function findCommittedBackupSegment(
+  channelId: string,
+  backupUploadId: string,
+  segmentIndex: number,
+): Promise<any | null> {
+  const messages = await withTimeout(
+    getClient().getMessages(canonicalChannelId(channelId), {
+      search: backupUploadId,
+      limit: 20,
+    }),
+    BACKUP_UPLOAD_LOOKUP_TIMEOUT_MS,
+    "client.getMessages(backup upload reconciliation)",
+  );
+  return (messages ?? []).find(
+    (message: any) =>
+      backupSegmentIndexFromMessage(message, backupUploadId) === segmentIndex,
+  ) ?? null;
 }
 
 function isStaleResumeError(err: any): boolean {
@@ -656,10 +704,14 @@ export async function uploadFileToTelegram(
             md5Checksum: "",
           });
 
+      const backupMarker = advanced?.backupUploadId
+        ? { backupId: advanced.backupUploadId }
+        : {};
       const rawCaption =
         i === 0
           ? `teledrive_file:${JSON.stringify({
               folder: folderPath,
+              ...backupMarker,
               ...(isMulti ? { name: fileName, seg: 0, totalSegs } : {}),
             })}`
           : `teledrive_file_part:${JSON.stringify({
@@ -667,6 +719,7 @@ export async function uploadFileToTelegram(
               name: fileName,
               seg: i,
               totalSegs,
+              ...backupMarker,
             })}`;
       // Telegram caps document captions at 1024 chars; extremely deep nested paths still
       // preserve their full hierarchy in TeleDrive's encrypted/chunked index manifest.
@@ -678,9 +731,22 @@ export async function uploadFileToTelegram(
           ? buildTelegramThumbFile(thumbBytes)
           : undefined;
 
+      let finalizeAttempts = 0;
       const sentMsg = await withTelegramRetry(
-        () =>
-          withTimeout(
+        async () => {
+          finalizeAttempts += 1;
+          if (
+            advanced?.backupUploadId &&
+            (finalizeAttempts > 1 || activeCheckpoint)
+          ) {
+            const committed = await findCommittedBackupSegment(
+              channelId,
+              advanced.backupUploadId,
+              i,
+            );
+            if (committed) return committed;
+          }
+          return withTimeout(
             getClient().sendFile(canonicalChannelId(channelId), {
               file: inputFile,
               forceDocument: true,
@@ -690,7 +756,8 @@ export async function uploadFileToTelegram(
             }),
             SENDFILE_TIMEOUT_MS,
             finalizeLabel
-          ),
+          );
+        },
         finalizeLabel,
         3,
         onRetry
@@ -744,7 +811,7 @@ export async function uploadFileToTelegram(
     }
   }
 
-  if (checkpointKey) {
+  if (checkpointKey && !advanced?.retainCheckpoint) {
     clearUploadCheckpoint(checkpointKey);
   }
 

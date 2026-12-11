@@ -5,6 +5,7 @@ const { invokeMock, sendFileMock, getMeMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
   sendFileMock: vi.fn(),
   getMeMock: vi.fn(),
+  getMessagesMock: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -17,6 +18,7 @@ vi.mock("../client", () => ({
     invoke: invokeMock,
     sendFile: sendFileMock,
     getMe: getMeMock,
+    getMessages: getMessagesMock,
   }),
 }));
 
@@ -38,6 +40,7 @@ beforeEach(() => {
   invokeMock.mockReset().mockResolvedValue(true);
   sendFileMock.mockReset().mockResolvedValue({ id: 500 });
   getMeMock.mockReset().mockResolvedValue({ premium: false });
+  getMessagesMock.mockReset().mockResolvedValue([]);
 });
 
 describe("validateUploadSizeForAccount", () => {
@@ -166,6 +169,42 @@ describe("uploadFileToTelegram enhancements", () => {
     expect(uploadedParts.size).toBe(5);
     expect(res.hash).toBe(expectedHash);
   }, 15_000);
+
+  it("adopts a Telegram message when sendFile committed but its response was lost", async () => {
+    vi.useFakeTimers();
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    const fakeFile = new File([payload], "ambiguous.txt", { type: "text/plain" });
+    let committed: any[] = [];
+    sendFileMock.mockImplementationOnce(async (_peer: unknown, params: any) => {
+      expect(params.caption).toContain('"backupId":"tdb_test"');
+      committed = [{ id: 777, message: params.caption }];
+      throw new Error("Network timeout: connection reset");
+    });
+    getMessagesMock.mockImplementation(async (_peer: unknown, params: any) => {
+      expect(params.search).toBe("tdb_test");
+      return committed;
+    });
+
+    const run = uploadFileToTelegram(
+      "-100123",
+      "ambiguous.txt",
+      payload.length,
+      fakeFile,
+      "/Backup",
+      undefined,
+      undefined,
+      false,
+      null,
+      { backupUploadId: "tdb_test", checkpointKey: "backup-checkpoint" },
+    );
+    await vi.runAllTimersAsync();
+    const result = await run;
+
+    expect(result.id).toBe(777);
+    expect(sendFileMock).toHaveBeenCalledTimes(1);
+    expect(getMessagesMock).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
 
   it("disables GramJS markdown parsing on teledrive_file captions so punctuation like ** and __ is preserved", async () => {
     const payload = new Uint8Array([1, 2, 3, 4]);
