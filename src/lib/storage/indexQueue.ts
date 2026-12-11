@@ -1097,8 +1097,9 @@ class ChannelQueue {
     const keep = new Set(newIds);
     const toDelete = oldIds.filter((id) => !keep.has(id));
     if (toDelete.length === 0) return;
-    client
-      .deleteMessages(peer, toDelete, { revoke: true })
+    void withTelegramRequestPriority("background", () =>
+      client.deleteMessages(peer, toDelete, { revoke: true })
+    )
       .then(() =>
         this.log(`INDEX_DELETE_OLD_OK count=${toDelete.length}`)
       )
@@ -1108,8 +1109,8 @@ class ChannelQueue {
   }
 
   private pinChunk(client: any, peer: any, id: number): void {
-    client
-      .invoke(
+    void withTelegramRequestPriority("background", () =>
+      client.invoke(
         new Api.messages.UpdatePinnedMessage({
           peer,
           id,
@@ -1117,7 +1118,7 @@ class ChannelQueue {
           silent: true,
         })
       )
-      .catch((err: any) => this.log(`INDEX_PIN_FAIL reason=${errMsg(err)}`));
+    ).catch((err: any) => this.log(`INDEX_PIN_FAIL reason=${errMsg(err)}`));
   }
 
   private async logOrphans(ids: number[]): Promise<void> {

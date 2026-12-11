@@ -13,7 +13,11 @@ import { Buffer } from "buffer";
 import { invoke } from "@tauri-apps/api/core";
 import { withTimeout } from "../storage/metadataStore";
 import { withTelegramRetry } from "./rateLimit";
-import { telegramNetworkTuner } from "./networkTuning";
+import {
+  telegramNetworkTuner,
+  withTelegramRequestPriority,
+  withTelegramTransferSlot,
+} from "./networkTuning";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex } from "@noble/hashes/utils";
 import i18n from "@/i18n";
@@ -369,13 +373,15 @@ async function findCommittedBackupSegment(
   backupUploadId: string,
   segmentIndex: number,
 ): Promise<any | null> {
-  const messages = await withTimeout(
-    getClient().getMessages(canonicalChannelId(channelId), {
-      search: backupUploadId,
-      limit: 20,
-    }),
-    BACKUP_UPLOAD_LOOKUP_TIMEOUT_MS,
-    "client.getMessages(backup upload reconciliation)",
+  const messages = await withTelegramRequestPriority("background", () =>
+    withTimeout(
+      getClient().getMessages(canonicalChannelId(channelId), {
+        search: backupUploadId,
+        limit: 20,
+      }),
+      BACKUP_UPLOAD_LOOKUP_TIMEOUT_MS,
+      "client.getMessages(backup upload reconciliation)",
+    ),
   );
   return (messages ?? []).find(
     (message: any) =>
@@ -869,10 +875,13 @@ export async function uploadFileToTelegram(
                 parseMode: false,
                 ...(thumbFile ? { thumb: thumbFile as any } : {}),
               });
-          return withTimeout(
-            finalize,
-            SENDFILE_TIMEOUT_MS,
-            finalizeLabel
+          return withTelegramTransferSlot(
+            "upload",
+            () => withTimeout(
+              finalize,
+              SENDFILE_TIMEOUT_MS,
+              finalizeLabel,
+            ),
           );
         },
         finalizeLabel,
