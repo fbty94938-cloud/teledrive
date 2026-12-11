@@ -281,6 +281,63 @@ function appendChunkBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
 }
 
 const BACKUP_UPLOAD_LOOKUP_TIMEOUT_MS = 5_000;
+const TELEGRAM_RANDOM_ID_MODULUS = bigInt(2).pow(63).subtract(1);
+const TELEGRAM_RANDOM_ID_SEGMENT_STRIDE = bigInt(1_000_000);
+
+function buildBackupTelegramRandomId(
+  backupUploadId: string,
+  segmentIndex: number,
+): ReturnType<typeof bigInt> {
+  const marker = backupUploadId.startsWith("tdb")
+    ? backupUploadId.slice(3)
+    : backupUploadId;
+  const base = bigInt(marker, 36);
+  return base
+    .multiply(TELEGRAM_RANDOM_ID_SEGMENT_STRIDE)
+    .add(bigInt(segmentIndex + 1))
+    .mod(TELEGRAM_RANDOM_ID_MODULUS)
+    .add(1);
+}
+
+async function sendBackupDocumentWithStableRandomId(params: {
+  channelId: string;
+  file: Api.TypeInputFile;
+  fileName: string;
+  caption?: string;
+  backupUploadId: string;
+  segmentIndex: number;
+  thumbFile?: File | Buffer;
+}): Promise<any> {
+  const client = getClient() as any;
+  const peer = await client.getInputEntity(
+    canonicalChannelId(params.channelId),
+  );
+  const uploadedThumb = params.thumbFile
+    ? await client.uploadFile({ file: params.thumbFile, workers: 1 })
+    : undefined;
+  const request = new Api.messages.SendMedia({
+    peer,
+    media: new Api.InputMediaUploadedDocument({
+      file: params.file,
+      mimeType: "application/octet-stream",
+      attributes: [
+        new Api.DocumentAttributeFilename({ fileName: params.fileName }),
+      ],
+      ...(uploadedThumb ? { thumb: uploadedThumb } : {}),
+      forceFile: true,
+    }),
+    message: params.caption ?? "",
+    randomId: buildBackupTelegramRandomId(
+      params.backupUploadId,
+      params.segmentIndex,
+    ),
+    entities: [],
+  });
+  const updates = await client.invoke(request);
+  // GramJS uses this exact response mapper internally after sendFile's
+  // messages.SendMedia call. Keep it so update variants resolve to a Message.
+  return client._getResponseMessage(request, updates, peer);
+}
 
 function backupSegmentIndexFromMessage(message: any, backupUploadId: string): number | null {
   const caption = String(message?.message ?? message?.text ?? "");
@@ -746,14 +803,25 @@ export async function uploadFileToTelegram(
             );
             if (committed) return committed;
           }
+          const finalize = advanced?.backupUploadId
+            ? sendBackupDocumentWithStableRandomId({
+                channelId,
+                file: inputFile,
+                fileName: baseTelegramFileName,
+                caption,
+                backupUploadId: advanced.backupUploadId,
+                segmentIndex: i,
+                thumbFile: thumbFile as File | Buffer | undefined,
+              })
+            : getClient().sendFile(canonicalChannelId(channelId), {
+                file: inputFile,
+                forceDocument: true,
+                caption,
+                parseMode: false,
+                ...(thumbFile ? { thumb: thumbFile as any } : {}),
+              });
           return withTimeout(
-            getClient().sendFile(canonicalChannelId(channelId), {
-              file: inputFile,
-              forceDocument: true,
-              caption,
-              parseMode: false,
-              ...(thumbFile ? { thumb: thumbFile as any } : {}),
-            }),
+            finalize,
             SENDFILE_TIMEOUT_MS,
             finalizeLabel
           );
