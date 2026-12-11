@@ -98,7 +98,7 @@ interface FileState {
   /** Update discovery status; `error` is the incomplete reason (if any). */
   setIndexLoadState: (state: IndexLoadState, error?: string | null) => void;
   /** Write the debounced snapshot cache immediately (logout/quota/pending marker). */
-  flushFileCacheNow: (files?: TeleFile[]) => Promise<boolean>;
+  flushFileCacheNow: (files?: TeleFile[], channelId?: string | null) => Promise<boolean>;
   /** Hydrate initial file list from async IndexedDB cache on launch without scheduling a writeback. */
   hydrateCachedFiles: (files: TeleFile[]) => void;
   /**
@@ -315,10 +315,14 @@ export const useFileStore = create<FileState>((set, get) => ({
   },
   setIndexLoadState: (indexLoadState, indexLoadError = null) =>
     set({ indexLoadState, indexLoadError }),
-  flushFileCacheNow: async (snapshot) => {
+  flushFileCacheNow: async (snapshot, channelId) => {
     clearScheduledCacheWrite();
     const files = snapshot ?? get().files;
-    const targetChannelId = getActiveCacheChannelId();
+    // A delayed queue barrier must not resolve its cache scope from whichever
+    // account happens to be active when the async write finally runs.
+    const targetChannelId = channelId === undefined
+      ? getActiveCacheChannelId()
+      : channelId;
     return saveCachedFilesSnapshot(files, targetChannelId);
   },
   resetForAccountSwitch: () => {

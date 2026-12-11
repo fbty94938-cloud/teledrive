@@ -400,7 +400,7 @@ class ChannelQueue {
     // B's marker can never accidentally be paired with A's stale cache after
     // B's write has completed.
     const persist = this.durabilityBarrier.then(async () => {
-      const persisted = await useFileStore.getState().flushFileCacheNow(state);
+      const persisted = await useFileStore.getState().flushFileCacheNow(state, this.channelId);
       if (!persisted) {
         await this.log("INDEX_PENDING_SNAPSHOT_NOT_DURABLE reason=cache_write_failed")
           .catch(() => {});
