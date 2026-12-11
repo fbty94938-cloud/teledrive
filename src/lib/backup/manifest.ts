@@ -465,7 +465,12 @@ export async function ensureManifest(
       const live = await verifyMessageIds(ids);
       verified = ids.every((id) => live.has(id));
     } catch (err) {
-      logger.warn("[backup.manifest] legacy verification failed:", err);
+      // A failed Telegram read does not prove the legacy message IDs are
+      // missing. Preserve the only catalog of those uploads and let the caller
+      // retry on FloodWait/network recovery; quarantine only after a successful
+      // verification actually proves that one or more IDs are absent.
+      logger.warn("[backup.manifest] legacy verification unavailable; preserving the legacy manifest:", err);
+      throw err;
     }
   }
 
