@@ -155,6 +155,7 @@ beforeEach(() => {
   h.connectionStates = [];
   h.connectionErrors = [];
   h.connectionCalls = 0;
+  h.catalogRateLimited = false;
   vi.mocked(restoreSession).mockReset();
   vi.mocked(restoreSession).mockResolvedValue(true);
   vi.unstubAllGlobals();
@@ -555,6 +556,57 @@ describe("backup runner", () => {
     expect(result.status).toBe("success");
     expect(uploadMock).toHaveBeenCalledTimes(2);
     vi.useRealTimers();
+  });
+
+  it("pauses every remaining backup worker after one upload receives Telegram FLOOD_WAIT", async () => {
+    vi.useFakeTimers();
+    const stored = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, String(value)),
+      removeItem: (key: string) => { stored.delete(key); },
+    });
+    walkMock.mockResolvedValue(walk([
+      { relPath: "first.txt" },
+      { relPath: "second.txt" },
+      { relPath: "third.txt" },
+    ]));
+
+    const started: string[] = [];
+    uploadMock.mockImplementation(async (...args: any[]) => {
+      const fileName = String(args[1]);
+      const onRetry = args[6] as ((event: any) => void) | undefined;
+      started.push(fileName);
+      if (fileName === "first.txt") {
+        onRetry?.({
+          attempt: 1,
+          maxAttempts: 5,
+          waitMs: 2_000,
+          floodSeconds: 2,
+          label: "SaveFilePart(0)",
+          error: new Error("FLOOD_WAIT_2"),
+        });
+      }
+      return { id: 9_500 + started.length } as any;
+    });
+
+    const run = runBackup({ triggeredBy: "manual" });
+    for (let i = 0; i < 30 && started.length < 2; i++) await Promise.resolve();
+    expect(started).toHaveLength(2);
+
+    // The first worker's upload FloodWait is shared with every worker.
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(started).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(1_500);
+    const result = await run;
+
+    expect(result.status).toBe("success");
+    expect(result.filesUploaded).toBe(3);
+    expect(started).toHaveLength(3);
+    expect(new Set(started)).toEqual(new Set(["first.txt", "second.txt", "third.txt"]));
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   it("waits for Telegram to reconnect before beginning the backup", async () => {
