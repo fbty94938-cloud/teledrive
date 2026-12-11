@@ -32,6 +32,8 @@ let routeOptimizationInFlight: Promise<boolean> | null = null;
 let lastRouteOptimizationAt = 0;
 /** Invalidates reconnects that finish after logout, reset, or a newer login. */
 let clientLifecycleEpoch = 0;
+/** Current async init/reconnect barrier for requests that arrive during client replacement. */
+let clientInitializationInFlight: Promise<void> | null = null;
 
 /** A dead Telegram socket must never block transport replacement or logout. */
 export const CLIENT_DISCONNECT_TIMEOUT_MS = 1_500;
@@ -208,7 +210,7 @@ async function connectWithRoute(
   return client;
 }
 
-export async function initClient(
+async function initClientInner(
   apiId: number,
   apiHash: string,
   sessionString: string = "",
@@ -345,6 +347,38 @@ export async function initClient(
   activeRouteSignature = routeSignature(usedRoute);
 }
 
+
+/**
+ * Public initializer that exposes its in-flight lifecycle to request paths.
+ * Telegram calls arriving while the transport is being replaced must wait
+ * for this promise instead of observing the brief no-client transition.
+ */
+export function initClient(
+  apiId: number,
+  apiHash: string,
+  sessionString: string = "",
+  forceNew: boolean = false,
+  expectedLifecycleEpoch?: number
+): Promise<void> {
+  const pending = initClientInner(
+    apiId,
+    apiHash,
+    sessionString,
+    forceNew,
+    expectedLifecycleEpoch
+  );
+  clientInitializationInFlight = pending;
+  void pending.then(
+    () => {
+      if (clientInitializationInFlight === pending) clientInitializationInFlight = null;
+    },
+    () => {
+      if (clientInitializationInFlight === pending) clientInitializationInFlight = null;
+    }
+  );
+  return pending;
+}
+
 /**
  * Rebuilds and reconnects the active `TelegramClient` in place (e.g. after network/Wi-Fi changes)
  * while preserving the current API credentials and session authKey.
@@ -378,6 +412,33 @@ export function getClient(): TelegramClient {
     throw new Error("TelegramClient not initialized. Call initClient first.");
   }
   return clientInstance;
+}
+
+
+/**
+ * Async request accessor for operations that may overlap login restoration or
+ * transport recovery. Unlike getClient(), it waits for the in-flight init /
+ * recovery before exposing the connected replacement instance.
+ */
+export async function getReadyClient(): Promise<TelegramClient> {
+  const recovery = routeOptimizationInFlight ?? transportRecoveryInFlight;
+  if (recovery) {
+    await recovery;
+  }
+
+  const initialization = clientInitializationInFlight;
+  if (initialization) {
+    await initialization;
+  }
+
+  const current = clientInstance;
+  if (!current) {
+    throw new Error("TelegramClient not initialized. Call initClient first.");
+  }
+  if (!current.connected) {
+    return ensureConnected();
+  }
+  return current;
 }
 
 /**
