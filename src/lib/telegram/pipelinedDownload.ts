@@ -46,7 +46,20 @@ function toNum(val: any): number {
 }
 
 function sleep(ms: number): Promise<void> {
-  return ms <= 0 ? Promise.resolve() : new Promise((r) => setTimeout(r, ms));
+  if (ms <= 0) return Promise.resolve();
+  const deadline = Date.now() + ms;
+  const maxTimerDelay = 2_147_000_000;
+  return new Promise((resolve) => {
+    const scheduleNext = () => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        resolve();
+        return;
+      }
+      setTimeout(scheduleNext, Math.min(remaining, maxTimerDelay));
+    };
+    scheduleNext();
+  });
 }
 
 function normalizeRequestSize(size?: number): number {
