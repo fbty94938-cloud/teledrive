@@ -26,7 +26,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 vi.mock("../client", () => ({
-  getClient: () => ({
+  getReadyClient: async () => ({
     connected: true,
     invoke: invokeMock,
     sendFile: sendFileMock,
