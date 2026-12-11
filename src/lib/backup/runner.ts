@@ -99,6 +99,58 @@ const BACKUP_RETRY_BASE_MS = 1_000;
 const BACKUP_RETRY_MAX_MS = 300_000;
 
 /**
+ * Any Telegram upload RPC can receive FLOOD_WAIT, not just the catalog writer.
+ * Persist the longest observed per-channel deadline so all workers (including
+ * workers already processing a different file) stop issuing more upload RPCs.
+ */
+const BACKUP_FLOOD_WAIT_KEY_PREFIX = "teledrive_backup_flood_until:";
+const backupFloodWaitDeadlines = new Map<string, number>();
+
+function backupFloodWaitStorageKey(channelId: string): string {
+  return BACKUP_FLOOD_WAIT_KEY_PREFIX + channelId;
+}
+
+function getBackupFloodWaitUntil(channelId: string): number {
+  let deadline = backupFloodWaitDeadlines.get(channelId) ?? 0;
+  try {
+    if (typeof localStorage !== "undefined") {
+      const stored = Number(localStorage.getItem(backupFloodWaitStorageKey(channelId)));
+      if (Number.isFinite(stored) && stored > deadline) deadline = stored;
+    }
+  } catch {
+    // In-memory gating still protects the active process if storage is unavailable.
+  }
+
+  if (deadline <= Date.now()) {
+    backupFloodWaitDeadlines.delete(channelId);
+    try {
+      localStorage.removeItem(backupFloodWaitStorageKey(channelId));
+    } catch {
+      // Expired storage cleanup is best-effort.
+    }
+    return 0;
+  }
+
+  backupFloodWaitDeadlines.set(channelId, deadline);
+  return deadline;
+}
+
+function recordBackupFloodWait(channelId: string, seconds: number): number {
+  if (!Number.isFinite(seconds) || seconds <= 0) return getBackupFloodWaitUntil(channelId);
+  // Add a small safety margin: never schedule another upload at the exact edge
+  // of Telegram's server deadline, where clock skew can trigger another wait.
+  const requestedUntil = Date.now() + Math.ceil(seconds) * 1_000 + 500;
+  const deadline = Math.max(getBackupFloodWaitUntil(channelId), requestedUntil);
+  backupFloodWaitDeadlines.set(channelId, deadline);
+  try {
+    localStorage.setItem(backupFloodWaitStorageKey(channelId), String(deadline));
+  } catch {
+    // The active process still shares the deadline through the module map.
+  }
+  return deadline;
+}
+
+/**
  * Authentication and channel-permission failures invalidate the entire run.
  * Telegram file/part errors are scoped to the current item: record that item
  * as failed and continue attempting the remaining files.
