@@ -108,6 +108,53 @@ describe("IndexQueue integrity", () => {
     expect(calls).toBe(2);
   });
 
+  it("keeps the backup gate closed until a coalesced newer catalog snapshot also commits", async () => {
+    vi.useFakeTimers();
+    let finishFirstRetry!: () => void;
+    let finishLatestRetry!: () => void;
+    let markFirstRetry!: () => void;
+    let markLatestRetry!: () => void;
+    const firstRetryStarted = new Promise<void>((resolve) => { markFirstRetry = resolve; });
+    const latestRetryStarted = new Promise<void>((resolve) => { markLatestRetry = resolve; });
+    let attempts = 0;
+
+    setCommitImplForTests(CHANNEL, async () => {
+      attempts++;
+      if (attempts === 1) throw new Error("FLOOD_WAIT_1");
+      if (attempts === 2) {
+        markFirstRetry();
+        await new Promise<void>((resolve) => { finishFirstRetry = resolve; });
+      } else if (attempts === 3) {
+        markLatestRetry();
+        await new Promise<void>((resolve) => { finishLatestRetry = resolve; });
+      }
+    });
+
+    const first = enqueueSave(CHANNEL, [A]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await firstRetryStarted;
+    const latest = enqueueSave(CHANNEL, [B]);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    finishFirstRetry();
+    await vi.advanceTimersByTimeAsync(0);
+    await latestRetryStarted;
+
+    // The earlier retry succeeded, but the newest coalesced catalog has not.
+    expect(attempts).toBe(3);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+    expect(useFileStore.getState().indexQueueState).toBe("retrying");
+
+    finishLatestRetry();
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(first).resolves.toBeUndefined();
+    await expect(latest).resolves.toBeUndefined();
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
   it("keeps workers paused while the post-cooldown catalog retry is in flight", async () => {
     vi.useFakeTimers();
     const retryStarted = vi.fn();
