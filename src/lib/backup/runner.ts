@@ -863,6 +863,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
     }
 
     const hashUpload = file.size <= hashSizeCap;
+    let activeFileCheckpointKey: string | null = null;
     try {
       opts.onProgress?.({
         uploaded: i,
@@ -876,6 +877,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         size: file.size,
         sourceKey: `backup:${file.absPath}:${file.mtimeMs}`,
       });
+      activeFileCheckpointKey = checkpointKey;
       const backupUploadId = buildBackupUploadId({
         channelId,
         folderPath: target.folderPath,
@@ -1024,6 +1026,9 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         // permanently unusable per-file upload id. These do not imply that
         // the Telegram account/channel is broken, so do not abandon 4,000
         // unrelated files because one item cannot be uploaded.
+        if (activeFileCheckpointKey) {
+          clearUploadCheckpoint(activeFileCheckpointKey);
+        }
         logger.warn(
           `[backup.runner] terminal file-specific upload failure for ${target.fileName}; continuing with the next file:`,
           err,
