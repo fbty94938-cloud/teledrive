@@ -5,7 +5,12 @@ vi.mock("../client", () => ({
 }));
 
 import { reconnectAfterTransportError } from "../client";
-import { isHardError, withTelegramRetry } from "../rateLimit";
+import {
+  isHardError,
+  isTransientError,
+  parseFloodWaitSeconds,
+  withTelegramRetry,
+} from "../rateLimit";
 
 describe("Telegram retry cancellation", () => {
   it("treats AbortError as terminal and never retries it", async () => {
@@ -50,5 +55,34 @@ describe("Telegram retry cancellation", () => {
     });
 
     expect(isHardError(abortError)).toBe(true);
+  });
+});
+
+describe("Telegram nested RPC error classification", () => {
+  it("recognizes a transient network reason in errorMessage when message is generic", () => {
+    const error = Object.assign(new Error("RPC_CALL_FAIL"), {
+      errorMessage: "network blip: connection reset",
+    });
+
+    expect(isTransientError(error)).toBe(true);
+  });
+
+  it("extracts FLOOD_WAIT seconds from a nested RPC error", () => {
+    const error = {
+      message: "RPC_CALL_FAIL",
+      error: { errorMessage: "A wait of 42 seconds is required", seconds: 42 },
+    };
+
+    expect(parseFloodWaitSeconds(error)).toBe(42);
+    expect(isTransientError(error)).toBe(true);
+  });
+
+  it("recognizes nested file-specific hard errors", () => {
+    const error = {
+      message: "RPC_ERROR",
+      error: { errorMessage: "FILE_PARTS_INVALID" },
+    };
+
+    expect(isHardError(error)).toBe(true);
   });
 });
