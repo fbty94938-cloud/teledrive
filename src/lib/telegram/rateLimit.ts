@@ -175,19 +175,43 @@ function createAbortError(): DOMException {
   return new DOMException("Telegram request aborted", "AbortError");
 }
 
+const MAX_TIMEOUT_DELAY_MS = 2_147_000_000;
+
 function waitForRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.reject(createAbortError());
+  const deadline = Date.now() + Math.max(0, delayMs);
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
       signal?.removeEventListener("abort", onAbort);
+    };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve();
-    }, delayMs);
+    };
     const onAbort = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(createAbortError());
     };
+    const scheduleNext = () => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        finish();
+        return;
+      }
+      timer = setTimeout(scheduleNext, Math.min(remaining, MAX_TIMEOUT_DELAY_MS));
+    };
+
     signal?.addEventListener("abort", onAbort, { once: true });
+    scheduleNext();
   });
 }
 
