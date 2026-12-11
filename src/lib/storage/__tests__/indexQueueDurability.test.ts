@@ -72,6 +72,36 @@ describe("IndexQueue integrity", () => {
     expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
   });
 
+  it("keeps workers paused while the post-cooldown catalog retry is in flight", async () => {
+    vi.useFakeTimers();
+    const retryStarted = vi.fn();
+    let finishRetry!: () => void;
+    let attempts = 0;
+    setCommitImplForTests(CHANNEL, async () => {
+      attempts++;
+      if (attempts === 1) throw new Error("FLOOD_WAIT_1");
+      retryStarted();
+      await new Promise<void>((resolve) => {
+        finishRetry = resolve;
+      });
+    });
+
+    const saved = enqueueSave(CHANNEL, [A]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    // The Telegram cooldown has expired and the timer has fired, but the
+    // retry RPC is deliberately held open to exercise the handoff window.
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(retryStarted).toHaveBeenCalledTimes(1);
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(true);
+
+    finishRetry();
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(saved).resolves.toBeUndefined();
+    expect(isChannelQueueRateLimited(CHANNEL)).toBe(false);
+  });
+
   it("resolves a superseded retrying entry and commits the newer pending state", async () => {
     vi.useFakeTimers();
     const calls: TeleFile[][] = [];
