@@ -869,9 +869,28 @@ async function uploadFileToTelegramAttempt(
               totalSegs,
               ...backupMarker,
             })}`;
-      // Telegram caps document captions at 1024 chars; extremely deep nested paths still
-      // preserve their full hierarchy in TeleDrive's encrypted/chunked index manifest.
-      const caption = rawCaption.length <= 1024 ? rawCaption : undefined;
+      // The catalog/manifest is the authoritative folder location. If a deep path
+      // makes the caption too large, keep a compact backup marker in Telegram so
+      // a lost send acknowledgement can still be reconciled by backupUploadId.
+      const compactCaption = advanced?.backupUploadId
+        ? i === 0
+          ? `teledrive_file:${JSON.stringify({
+              backupId: advanced.backupUploadId,
+              ...(isMulti ? { name: fileName, seg: 0, totalSegs } : {}),
+            })}`
+          : `teledrive_file_part:${JSON.stringify({
+              name: fileName,
+              seg: i,
+              totalSegs,
+              backupId: advanced.backupUploadId,
+            })}`
+        : undefined;
+      const caption =
+        rawCaption.length <= 1024
+          ? rawCaption
+          : compactCaption && compactCaption.length <= 1024
+            ? compactCaption
+            : undefined;
 
       const finalizeLabel = "client.sendFile";
       const thumbFile =
