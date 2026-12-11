@@ -4,7 +4,7 @@
  * penalty, which then decays after a sustained clean run.
  */
 export const BACKUP_BATCH_SIZE = 3;
-export const BACKUP_BASE_BREATHER_MS = 350;
+export const BACKUP_BASE_BREATHER_MS = 150;
 export const BACKUP_MAX_BREATHER_PENALTY_MS = 5_000;
 
 export class AdaptiveBackupPacer {
