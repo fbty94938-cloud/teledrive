@@ -1387,8 +1387,10 @@ export function retryQueue(channelId: string): void {
 
 /** Returns true if the channel's index queue is actively cooling down from a rate limit / retry. */
 export function isChannelQueueRateLimited(channelId: string): boolean {
-  const q = queues.get(channelId);
-  return q ? q.isRateLimited() : false;
+  // Recreate the per-channel queue on demand so its constructor rehydrates a
+  // persisted FloodWait deadline after app restart. A missing in-memory queue
+  // must never be interpreted as permission to resume backup traffic.
+  return getIndexQueue(channelId).isRateLimited();
 }
 
 /** Test-only: inject a commit implementation for a channel. */
