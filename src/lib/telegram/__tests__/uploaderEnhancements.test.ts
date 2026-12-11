@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 
-const { invokeMock, sendFileMock, getMeMock } = vi.hoisted(() => ({
+const { invokeMock, sendFileMock, getMeMock, getMessagesMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
   sendFileMock: vi.fn(),
   getMeMock: vi.fn(),
