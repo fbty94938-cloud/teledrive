@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { useFileStore } from "../../../stores/fileStore";
 import {
   enqueueSave,
-  getIndexQueue,
   isChannelQueueRateLimited,
   retryQueue,
   resumePendingIndexWrites,
