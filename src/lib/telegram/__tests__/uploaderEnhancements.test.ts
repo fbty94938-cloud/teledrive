@@ -273,6 +273,67 @@ describe("uploadFileToTelegram enhancements", () => {
     vi.useRealTimers();
   });
 
+  it("automatically repairs a rejected file layout and preserves its original folder and name", async () => {
+    const size = 2 * 1024 * 1024 + 512 * 1024;
+    const payload = new Uint8Array(size);
+    const fakeFile = new File([payload], "payload.bin", { type: "application/octet-stream" });
+    const sendRequests: any[] = [];
+    let messageId = 700;
+
+    invokeMock.mockImplementation(async (request: any) => {
+      if (request instanceof Api.messages.SendMedia) {
+        sendRequests.push(request);
+        if (sendRequests.length === 1) throw new Error("FILE_PARTS_INVALID");
+      }
+      return true;
+    });
+    getResponseMessageMock.mockImplementation(() => ({ id: ++messageId }));
+
+    const result = await uploadFileToTelegram(
+      "-100123",
+      "payload.bin",
+      size,
+      fakeFile,
+      "/Work/Projects/Exact Destination",
+      undefined,
+      undefined,
+      false,
+      null,
+      {
+        backupUploadId: "tdb_repair_layout_test",
+        checkpointKey: "backup-repair-layout-test",
+        retainCheckpoint: true,
+      },
+    );
+
+    expect(sendRequests).toHaveLength(4);
+    expect(result.segments).toHaveLength(3);
+    const firstRepair = JSON.parse(
+      sendRequests[1].message.slice("teledrive_file:".length),
+    );
+    expect(firstRepair).toMatchObject({
+      folder: "/Work/Projects/Exact Destination",
+      name: "payload.bin",
+      seg: 0,
+      totalSegs: 3,
+      backupId: "tdb_repair_layout_test:repair:1",
+    });
+    const secondRepair = JSON.parse(
+      sendRequests[2].message.slice("teledrive_file_part:".length),
+    );
+    expect(secondRepair).toMatchObject({
+      folder: "/Work/Projects/Exact Destination",
+      name: "payload.bin",
+      seg: 1,
+      totalSegs: 3,
+    });
+    expect(sendRequests[3].message).toContain('"seg":2');
+    expect(sendRequests[3].message).toContain('"name":"payload.bin"');
+
+    const { clearUploadRecoveryState } = await import("../../upload/uploadCheckpoints");
+    clearUploadRecoveryState("backup-repair-layout-test");
+  });
+
   it("disables GramJS markdown parsing on teledrive_file captions so punctuation like ** and __ is preserved", async () => {
     const payload = new Uint8Array([1, 2, 3, 4]);
     const fakeFile = new File([payload], "note__v1**.txt", { type: "text/plain" });
