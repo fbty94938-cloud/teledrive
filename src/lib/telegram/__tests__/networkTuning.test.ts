@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   TelegramNetworkTuner,
+  TELEGRAM_MAX_BACKGROUND_REQUESTS,
   TELEGRAM_MAX_BULK_REQUESTS,
   TELEGRAM_MAX_IN_FLIGHT_REQUESTS,
 } from "../networkTuning";
