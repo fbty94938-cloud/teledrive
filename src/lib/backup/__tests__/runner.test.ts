@@ -140,6 +140,9 @@ async function seed(entries: Record<string, ManifestEntryV2>, extra: Record<stri
 }
 
 beforeEach(() => {
+  // A prior test may have used fake timers for long retry/FLOOD_WAIT paths.
+  // Restore real timers before starting a new worker-pool/backup run.
+  vi.useRealTimers();
   resetBackupTestState();
   h.liveIds = null;
   h.platform = "desktop";
