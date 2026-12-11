@@ -1,7 +1,11 @@
 import bigInt from "big-integer";
 import { Api, errors, utils } from "telegram";
 import { parseFloodWaitSeconds, FLOOD_WAIT_CAP_SECONDS } from "./rateLimit";
-import { observeTelegramRequestLatency, telegramNetworkTuner } from "./networkTuning";
+import {
+  observeTelegramRequestLatency,
+  telegramNetworkTuner,
+  withTelegramRequestPriority,
+} from "./networkTuning";
 
 export const DEFAULT_DOWNLOAD_CHUNK_SIZE = 512 * 1024;
 export const DEFAULT_DOWNLOAD_CONCURRENCY = 4;
@@ -180,7 +184,11 @@ export async function* iteratePipelinedDownloadParts(
     if (!refreshPromise) {
       refreshPromise = (async () => {
         try {
-          const msgs = await activeClient.getMessages(peer, { ids: [messageId] });
+          const msgs = await withTelegramRequestPriority(
+            "interactive",
+            () => activeClient.getMessages(peer, { ids: [messageId] }),
+            signal,
+          );
           const refreshedMsg = Array.isArray(msgs) ? msgs[0] : null;
           if (refreshedMsg?.media) {
             const nextInfo = utils.getFileInfo(refreshedMsg.media);
