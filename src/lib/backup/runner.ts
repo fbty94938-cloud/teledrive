@@ -44,7 +44,7 @@ import { useFileStore } from "@/stores/fileStore";
 import { useLicenseStore } from "@/stores/licenseStore";
 import { useAuthStore } from "@/stores/authStore";
 import { useBackupProgressStore } from "@/stores/backupProgressStore";
-import { getReadyClient, getClient } from "../telegram/client";
+import { getReadyClient } from "../telegram/client";
 import { restoreSession } from "../telegram/restoreSession";
 import { withTelegramRequestPriority } from "../telegram/networkTuning";
 import { getSecret, VAULT_KEY_CHANNEL_ID, channelIdKey } from "../secure/vault";
@@ -525,7 +525,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
     );
 
   const verifyMessageIds = async (ids: number[]): Promise<Set<number>> => {
-    const client = getClient();
+    const client = await getReadyClient();
     const messages = await withTelegramRequestPriority(
       "background",
       () => client.getMessages(channelId, { ids }),
