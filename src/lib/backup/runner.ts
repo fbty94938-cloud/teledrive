@@ -233,9 +233,8 @@ async function waitForBackupConnection(signal?: AbortSignal): Promise<boolean> {
         const message = err instanceof Error ? err.message : String(err);
         // The app can render from its saved-account snapshot before the
         // background startup restore has installed the in-memory GramJS
-        // client. In that state ensureConnected() cannot reconnect because
-        // there is no client instance yet. Rehydrate the saved session once
-        // here, then continue through the normal connection checks.
+        // client. getReadyClient() waits for an initialization already underway;
+        // if no client exists at all, rehydrate the saved session once here.
         if (!/TelegramClient not initialized\. Call initClient first\./i.test(message)) {
           throw err;
         }
@@ -248,7 +247,7 @@ async function waitForBackupConnection(signal?: AbortSignal): Promise<boolean> {
             "Telegram's saved session could not be restored. Reconnect your Telegram account, then try the backup again.",
           );
         }
-        client = await ensureConnected();
+        client = await getReadyClient();
       }
       if (client.connected) {
         useBackupProgressStore.getState().setWaitingUntil(null);
