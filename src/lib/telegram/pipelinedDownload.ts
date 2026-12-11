@@ -1,6 +1,6 @@
 import bigInt from "big-integer";
 import { Api, errors, utils } from "telegram";
-import { parseFloodWaitSeconds, FLOOD_WAIT_CAP_SECONDS } from "./rateLimit";
+import { parseFloodWaitSeconds } from "./rateLimit";
 import {
   observeTelegramRequestLatency,
   telegramNetworkTuner,
@@ -267,9 +267,9 @@ export async function* iteratePipelinedDownloadParts(
           activeConcurrency = telegramNetworkTuner.recordCongestion(
             "download",
             concurrencyCeiling,
-            Math.min(floodSecs, FLOOD_WAIT_CAP_SECONDS) * 1000,
+            floodSecs * 1000,
           );
-          const waitMs = Math.min(floodSecs, FLOOD_WAIT_CAP_SECONDS) * 1000;
+          const waitMs = floodSecs * 1000;
           await sleep(waitMs);
           continue;
         }
