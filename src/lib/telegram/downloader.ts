@@ -939,7 +939,6 @@ export async function downloadFileToBuffer(
     const buffer = (await withTelegramChannelTransfer(
       channelId,
       "download",
-      () =>
       () => client.downloadMedia(media, {
         progressCallback: (downloadedBytes: any, totalBytes: any) => {
           if (signal?.aborted) return;
