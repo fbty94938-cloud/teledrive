@@ -17,6 +17,8 @@ export interface TelegramNetworkDiagnostics {
   activeBulkRequests: number;
   queuedInteractive: number;
   queuedTransfers: number;
+  queuedForegroundTransfers: number;
+  queuedBackgroundTransfers: number;
   queuedBackground: number;
   upload: TelegramTransferSnapshot | null;
   download: TelegramTransferSnapshot | null;
@@ -35,7 +37,8 @@ const MAX_INTERACTIVE_BURST = 3;
 const DEFAULT_TRANSFER_CONCURRENCY = 4;
 const DEFAULT_TRANSFER_CEILING = 6;
 
-type QueueClass = "interactive" | "transfer" | "background";
+type QueueClass = "interactive" | "foreground-transfer" | "background-transfer" | "background";
+export type TelegramTransferPriority = "foreground" | "background";
 type SlotWaiter = {
   queueClass: QueueClass;
   direction?: TelegramTransferDirection;
@@ -54,7 +57,8 @@ type SlotWaiter = {
 export class TelegramNetworkTuner {
   private readonly states = new Map<TelegramTransferDirection, TelegramTransferSnapshot>();
   private readonly activeSlots = new Map<TelegramTransferDirection, number>();
-  private readonly slotQueues = new Map<TelegramTransferDirection, SlotWaiter[]>();
+  private readonly foregroundTransferQueues = new Map<TelegramTransferDirection, SlotWaiter[]>();
+  private readonly backgroundTransferQueues = new Map<TelegramTransferDirection, SlotWaiter[]>();
   private readonly cooldownTimers = new Map<TelegramTransferDirection, ReturnType<typeof setTimeout>>();
   private readonly interactiveQueue: SlotWaiter[] = [];
   private readonly backgroundQueue: SlotWaiter[] = [];
@@ -172,9 +176,13 @@ export class TelegramNetworkTuner {
   acquire(
     direction: TelegramTransferDirection,
     signal?: AbortSignal,
+    priority: TelegramTransferPriority = "foreground",
   ): Promise<() => void> {
     this.state(direction, DEFAULT_TRANSFER_CONCURRENCY, DEFAULT_TRANSFER_CEILING);
-    return this.enqueue({ queueClass: "transfer", direction }, signal);
+    return this.enqueue({
+      queueClass: priority === "background" ? "background-transfer" : "foreground-transfer",
+      direction,
+    }, signal);
   }
 
   acquireInteractive(signal?: AbortSignal): Promise<() => void> {
@@ -211,8 +219,11 @@ export class TelegramNetworkTuner {
   private queueFor(waiter: SlotWaiter): SlotWaiter[] {
     if (waiter.queueClass === "interactive") return this.interactiveQueue;
     if (waiter.queueClass === "background") return this.backgroundQueue;
-    const queue = this.slotQueues.get(waiter.direction!) ?? [];
-    this.slotQueues.set(waiter.direction!, queue);
+    const queues = waiter.queueClass === "foreground-transfer"
+      ? this.foregroundTransferQueues
+      : this.backgroundTransferQueues;
+    const queue = queues.get(waiter.direction!) ?? [];
+    queues.set(waiter.direction!, queue);
     return queue;
   }
 
@@ -261,16 +272,19 @@ export class TelegramNetworkTuner {
     return null;
   }
 
-  private takeEligibleTransfer(): SlotWaiter | null {
+  private takeEligibleTransfer(priority: TelegramTransferPriority): SlotWaiter | null {
+    const queues = priority === "foreground"
+      ? this.foregroundTransferQueues
+      : this.backgroundTransferQueues;
     const first = this.nextTransferDirection;
     const second: TelegramTransferDirection = first === "upload" ? "download" : "upload";
     for (const direction of [first, second]) {
-      const queue = this.slotQueues.get(direction);
+      const queue = queues.get(direction);
       if (!queue?.length) continue;
       const waiter = this.takeEligible(queue, () => this.canGrantTransfer(direction));
       if (waiter) {
         this.nextTransferDirection = direction === "upload" ? "download" : "upload";
-        if (queue.length === 0) this.slotQueues.delete(direction);
+        if (queue.length === 0) queues.delete(direction);
         return waiter;
       }
     }
@@ -309,9 +323,12 @@ export class TelegramNetworkTuner {
     try {
       while (this.activeRequests < TELEGRAM_MAX_IN_FLIGHT_REQUESTS) {
         const hasInteractive = this.interactiveQueue.length > 0;
-        const hasTransfer =
-          (this.slotQueues.get("upload")?.length ?? 0) > 0 ||
-          (this.slotQueues.get("download")?.length ?? 0) > 0;
+        const hasForegroundTransfer =
+          (this.foregroundTransferQueues.get("upload")?.length ?? 0) > 0 ||
+          (this.foregroundTransferQueues.get("download")?.length ?? 0) > 0;
+        const hasBackgroundTransfer =
+          (this.backgroundTransferQueues.get("upload")?.length ?? 0) > 0 ||
+          (this.backgroundTransferQueues.get("download")?.length ?? 0) > 0;
         const hasEligibleTransfer =
           this.canGrantTransfer("upload") || this.canGrantTransfer("download");
         const hasBackground =
@@ -323,14 +340,18 @@ export class TelegramNetworkTuner {
           hasInteractive &&
           (
             this.interactiveGrantsSinceBulk < MAX_INTERACTIVE_BURST ||
-            (!hasEligibleTransfer && !hasBackground)
+            (!hasEligibleTransfer && !hasBackgroundTransfer && !hasBackground)
           )
         ) {
           next = this.takeEligible(this.interactiveQueue, () => true);
           if (next) this.interactiveGrantsSinceBulk += 1;
         }
-        if (!next && hasTransfer && hasEligibleTransfer) {
-          next = this.takeEligibleTransfer();
+        if (!next && hasForegroundTransfer && hasEligibleTransfer) {
+          next = this.takeEligibleTransfer("foreground");
+          if (next) this.interactiveGrantsSinceBulk = 0;
+        }
+        if (!next && hasBackgroundTransfer && hasEligibleTransfer) {
+          next = this.takeEligibleTransfer("background");
           if (next) this.interactiveGrantsSinceBulk = 0;
         }
         if (!next && hasBackground) {
@@ -378,9 +399,20 @@ export class TelegramNetworkTuner {
       activeBulkRequests: this.activeBulkRequests,
       queuedInteractive: this.interactiveQueue.length,
       queuedTransfers:
-        (this.slotQueues.get("upload")?.length ?? 0) +
-        (this.slotQueues.get("download")?.length ?? 0),
-      queuedBackground: this.backgroundQueue.length,
+        (this.foregroundTransferQueues.get("upload")?.length ?? 0) +
+        (this.foregroundTransferQueues.get("download")?.length ?? 0) +
+        (this.backgroundTransferQueues.get("upload")?.length ?? 0) +
+        (this.backgroundTransferQueues.get("download")?.length ?? 0),
+      queuedForegroundTransfers:
+        (this.foregroundTransferQueues.get("upload")?.length ?? 0) +
+        (this.foregroundTransferQueues.get("download")?.length ?? 0),
+      queuedBackgroundTransfers:
+        (this.backgroundTransferQueues.get("upload")?.length ?? 0) +
+        (this.backgroundTransferQueues.get("download")?.length ?? 0),
+      queuedBackground:
+        this.backgroundQueue.length +
+        (this.backgroundTransferQueues.get("upload")?.length ?? 0) +
+        (this.backgroundTransferQueues.get("download")?.length ?? 0),
       upload: this.snapshot("upload"),
       download: this.snapshot("download"),
     };
@@ -395,20 +427,28 @@ export class TelegramNetworkTuner {
       this.cooldownTimers.delete(current);
     }
     if (!direction) {
-      for (const queue of [this.interactiveQueue, this.backgroundQueue, ...this.slotQueues.values()]) {
+      for (const queue of [
+        this.interactiveQueue,
+        this.backgroundQueue,
+        ...this.foregroundTransferQueues.values(),
+        ...this.backgroundTransferQueues.values(),
+      ]) {
         for (const waiter of queue.splice(0)) {
           if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
           waiter.reject(new Error("Telegram network tuner reset"));
         }
       }
-      this.slotQueues.clear();
+      this.foregroundTransferQueues.clear();
+      this.backgroundTransferQueues.clear();
       return;
     }
-    const queue = this.slotQueues.get(direction) ?? [];
-    this.slotQueues.delete(direction);
-    for (const waiter of queue) {
-      if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
-      waiter.reject(new Error("Telegram network tuner reset"));
+    for (const queues of [this.foregroundTransferQueues, this.backgroundTransferQueues]) {
+      const queue = queues.get(direction) ?? [];
+      queues.delete(direction);
+      for (const waiter of queue) {
+        if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
+        waiter.reject(new Error("Telegram network tuner reset"));
+      }
     }
     this.drainSlotQueue();
   }
@@ -454,8 +494,9 @@ export async function withTelegramTransferSlot<T>(
   direction: TelegramTransferDirection,
   operation: () => Promise<T>,
   signal?: AbortSignal,
+  priority: TelegramTransferPriority = "foreground",
 ): Promise<T> {
-  const release = await telegramNetworkTuner.acquire(direction, signal);
+  const release = await telegramNetworkTuner.acquire(direction, signal, priority);
   const startedAt = Date.now();
   let completed = false;
   let durationMs = 0;

@@ -616,7 +616,11 @@ export async function uploadFileToTelegram(
           let partStartedAt = 0;
           await withTelegramRetry(
             async () => {
-              const releaseSlot = await telegramNetworkTuner.acquire("upload");
+              const releaseSlot = await telegramNetworkTuner.acquire(
+                "upload",
+                undefined,
+                advanced?.backupUploadId ? "background" : "foreground",
+              );
               try {
                 partStartedAt = Date.now();
                 return await withTimeout(
@@ -882,6 +886,8 @@ export async function uploadFileToTelegram(
               SENDFILE_TIMEOUT_MS,
               finalizeLabel,
             ),
+            undefined,
+            advanced?.backupUploadId ? "background" : "foreground",
           );
         },
         finalizeLabel,

@@ -57,6 +57,37 @@ describe("TelegramNetworkTuner", () => {
     releases.slice(1).forEach((release) => release());
   });
 
+  it("prioritizes a user download over a queued background backup upload", async () => {
+    const tuner = new TelegramNetworkTuner();
+    tuner.getConcurrency("upload", 6, 6);
+    tuner.getConcurrency("download", 6, 6);
+    const occupied = await Promise.all(
+      Array.from({ length: TELEGRAM_MAX_BULK_REQUESTS }, () =>
+        tuner.acquire("upload", undefined, "background"),
+      ),
+    );
+    const order: string[] = [];
+    const backupWaiter = tuner.acquire("upload", undefined, "background").then((release) => {
+      order.push("backup-upload");
+      return release;
+    });
+    const userDownload = tuner.acquire("download", undefined, "foreground").then((release) => {
+      order.push("user-download");
+      return release;
+    });
+
+    occupied[0]();
+    const downloadRelease = await userDownload;
+    expect(order[0]).toBe("user-download");
+    occupied[1]();
+    const backupRelease = await backupWaiter;
+    expect(order).toContain("backup-upload");
+
+    downloadRelease();
+    backupRelease();
+    occupied.slice(2).forEach((release) => release());
+  });
+
   it("prioritizes interactive RPCs over queued background work", async () => {
     const tuner = new TelegramNetworkTuner();
     tuner.getConcurrency("download", 6, 6);
