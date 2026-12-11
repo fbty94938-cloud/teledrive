@@ -605,11 +605,12 @@ export async function uploadFileToTelegram(
         let retriedThisPart = false;
         let task!: Promise<void>;
         task = (async () => {
-          const partStartedAt = Date.now();
+          let partStartedAt = 0;
           await withTelegramRetry(
             async () => {
               const releaseSlot = await telegramNetworkTuner.acquire("upload");
               try {
+                partStartedAt = Date.now();
                 return await withTimeout(
                   isBigSeg
                     ? getClient().invoke(

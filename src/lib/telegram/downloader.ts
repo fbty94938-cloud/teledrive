@@ -27,6 +27,7 @@ import {
 } from "../secure/e2ee";
 import {
   DEFAULT_DOWNLOAD_CONCURRENCY,
+  MAX_DOWNLOAD_CONCURRENCY,
   iteratePipelinedDownloadParts,
 } from "./pipelinedDownload";
 import { isWebRuntime, triggerBrowserBlobDownload } from "../runtime/bridge";
@@ -356,15 +357,22 @@ export async function resolveDownloadSegments(
   messageId: number,
   options?: DownloadFileOptions
 ): Promise<{ peer: any; segments: ResolvedDownloadSegment[]; totalSize: number }> {
-  const client = await ensureConnected();
-  const peer = await resolvePeer(channelId, client);
+  let client = await ensureConnected();
+  let peer = await resolvePeer(channelId, client);
   const segSpecs =
     options?.segments && options.segments.length > 0
       ? options.segments
       : [{ messageId, size: 0 }];
 
   const messages = await withTelegramRetry(
-    () => client.getMessages(peer, { ids: segSpecs.map((s) => s.messageId) }),
+    async () => {
+      // A network failure can replace TelegramClient. Reacquire both the
+      // current client and its peer on every attempt; never retry metadata
+      // lookups through the stale object captured before reconnection.
+      client = await ensureConnected();
+      peer = await resolvePeer(channelId, client);
+      return client.getMessages(peer, { ids: segSpecs.map((s) => s.messageId) });
+    },
     "resolve download segment metadata",
     5,
   );
@@ -437,6 +445,7 @@ export async function* iterateTelegramPlainChunks(params: {
         fileSize: seg.size,
         requestSize: params.requestSize ?? DOWNLOAD_CHUNK_SIZE,
         concurrency: DEFAULT_DOWNLOAD_CONCURRENCY,
+        maxConcurrency: MAX_DOWNLOAD_CONCURRENCY,
         signal: params.signal,
       });
 

@@ -21,8 +21,10 @@ export interface PipelinedDownloadOptions {
   endOffset?: number;
   /** Aligned MTProto request size (default 512 KiB). */
   requestSize?: number;
-  /** Maximum concurrent in-flight upload.GetFile RPCs (default 3). */
+  /** Initial concurrent in-flight upload.GetFile RPCs (default 4). */
   concurrency?: number;
+  /** Adaptive ceiling. Omit to keep the concurrency value as a hard cap. */
+  maxConcurrency?: number;
   signal?: AbortSignal;
   /** Optional pause hook awaited before scheduling or emitting parts; returns false if cancelled. */
   waitWhilePaused?: () => Promise<boolean>;
@@ -163,7 +165,7 @@ export async function* iteratePipelinedDownloadParts(
   );
   const concurrencyCeiling = Math.max(
     requestedConcurrency,
-    Math.min(opts.concurrency ?? MAX_DOWNLOAD_CONCURRENCY, MAX_DOWNLOAD_CONCURRENCY),
+    Math.min(opts.maxConcurrency ?? opts.concurrency ?? MAX_DOWNLOAD_CONCURRENCY, MAX_DOWNLOAD_CONCURRENCY),
   );
   let activeConcurrency = telegramNetworkTuner.getConcurrency(
     "download",

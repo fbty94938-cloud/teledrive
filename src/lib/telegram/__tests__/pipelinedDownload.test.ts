@@ -273,6 +273,39 @@ describe("iteratePipelinedDownloadParts", () => {
     expect(maxInFlightAfterFlood).toBe(1);
   });
 
+  it("starts with four requests and adaptively grows to six when the caller permits it", async () => {
+    const partSize = 512 * 1024;
+    const totalSize = partSize * 24;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const client = {
+      getSender: vi.fn(async (dcId: number) => ({ dcId })),
+      invokeWithSender: vi.fn(async (req: Api.upload.GetFile) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight--;
+        return new Api.upload.File({
+          type: new Api.storage.FileUnknown(),
+          mtime: 1700000000,
+          bytes: Buffer.alloc(Number(req.limit), 1),
+        });
+      }),
+    };
+    let yielded = 0;
+    for await (const _chunk of iteratePipelinedDownloadParts({
+      client,
+      media: makeFakeDocMedia(totalSize),
+      fileSize: totalSize,
+      concurrency: 4,
+      maxConcurrency: 6,
+      requestSize: partSize,
+    })) yielded++;
+
+    expect(yielded).toBe(24);
+    expect(maxInFlight).toBe(6);
+  }, 15_000);
+
   it("defaults to 4 concurrent GetFile requests and allows up to 6 when requested", async () => {
     expect(DEFAULT_DOWNLOAD_CONCURRENCY).toBe(4);
 
