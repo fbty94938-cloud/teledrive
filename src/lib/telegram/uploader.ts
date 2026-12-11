@@ -12,7 +12,7 @@ import bigInt from "big-integer";
 import { Buffer } from "buffer";
 import { invoke } from "@tauri-apps/api/core";
 import { withTimeout } from "../storage/metadataStore";
-import { withTelegramRetry } from "./rateLimit";
+import { parseFloodWaitSeconds, withTelegramRetry } from "./rateLimit";
 import {
   telegramNetworkTuner,
   observeTelegramRequestLatency,
@@ -184,7 +184,13 @@ export async function detectAccountIsPremium(
     const isPremium = typeof me?.premium === "boolean" ? me.premium : null;
     cachedPremium = { isPremium, checkedAt: now };
     return isPremium;
-  } catch {
+  } catch (err) {
+    // A backup must not turn Telegram's server cooldown into "unknown
+    // account status". Let the runner persist and fan out this FloodWait to
+    // every worker; ordinary preflight errors retain the existing null fallback.
+    if (advanced?.backupUploadId && parseFloodWaitSeconds(err) !== null) {
+      throw err;
+    }
     return null;
   }
 }
