@@ -1233,15 +1233,24 @@ function chunkPayload(
 
 async function resolvePeerWithTimeout(client: any, channelId: string): Promise<any> {
   const id = canonicalChannelId(channelId);
+  const scheduledWithTimeout = (operation: () => Promise<any>, label: string) => {
+    const controller = new AbortController();
+    const abortTimer = setTimeout(() => controller.abort(), 5000);
+    return withTimeout(
+      withTelegramRequestPriority("interactive", operation, controller.signal),
+      5000,
+      label,
+    ).finally(() => clearTimeout(abortTimer));
+  };
   try {
-    return await withTelegramRequestPriority("interactive", () => client.getInputEntity(id));
+    return await scheduledWithTimeout(
+      () => client.getInputEntity(id),
+      "client.getInputEntity",
+    );
   } catch {
-    return await withTelegramRequestPriority("interactive", () =>
-      withTimeout(
-        client.getEntity(id),
-        5000,
-        "client.getEntity"
-      ),
+    return scheduledWithTimeout(
+      () => client.getEntity(id),
+      "client.getEntity",
     );
   }
 }
