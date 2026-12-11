@@ -945,9 +945,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         opts.onProgress?.({ uploaded: filesUploaded + filesSkipped, total: totalToUpload, currentFile: target.fileName });
 
         const remaining = filesUploaded + filesSkipped < totalToUpload;
-        if (remaining && isChannelQueueRateLimited?.(channelId)) {
-          await interruptibleSleep(Math.min(backupPacer.delayAfterBatch() * 2, 5_000), opts.signal);
-        } else if (remaining && filesUploaded > 0 && filesUploaded % BACKUP_BATCH_SIZE === 0) {
+        if (remaining && filesUploaded > 0 && filesUploaded % BACKUP_BATCH_SIZE === 0) {
           await interruptibleSleep(backupPacer.delayAfterBatch(), opts.signal);
         }
         return;
@@ -1014,6 +1012,21 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         firstError ??= i18n.t("messages:indexLoad.changesPaused");
         return;
       }
+
+      // The catalog writer and file uploader share Telegram's account/channel
+      // send limits. If the catalog writer receives FLOOD_WAIT, do not keep
+      // starting more document sends during that server-mandated cooldown.
+      // Let the serialized index queue retry its latest coalesced snapshot;
+      // once it commits and clears its retry state, file workers resume.
+      while (
+        isChannelQueueRateLimited(channelId) &&
+        !opts.signal?.aborted &&
+        !stopSchedulingFiles
+      ) {
+        await interruptibleSleep(1_000, opts.signal, true);
+      }
+      if (opts.signal?.aborted || stopSchedulingFiles) return;
+
       const index = nextFileIndex++;
       if (index >= totalToUpload) return;
       await processBackupFile(uploadFiles[index], index);
