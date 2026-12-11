@@ -118,8 +118,22 @@ async function hashLocalFile(absPath: string): Promise<string> {
 }
 
 /** Stable 64-bit marker for reconciling an ambiguous Telegram send acknowledgement. */
-function buildBackupUploadId(absPath: string, size: number, mtimeMs: number): string {
-  const source = `${backupPathKey(absPath)}\u0000${size}\u0000${Math.trunc(mtimeMs)}`;
+function buildBackupUploadId(params: {
+  channelId: string;
+  folderPath: string;
+  fileName: string;
+  absPath: string;
+  size: number;
+  mtimeMs: number;
+}): string {
+  const source = [
+    params.channelId,
+    params.folderPath,
+    params.fileName,
+    backupPathKey(params.absPath),
+    params.size,
+    Math.trunc(params.mtimeMs),
+  ].join("\u0000");
   let first = 0x811c9dc5;
   let second = 0x9e3779b9;
   for (let i = 0; i < source.length; i++) {
@@ -794,11 +808,14 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         size: file.size,
         sourceKey: `backup:${file.absPath}:${file.mtimeMs}`,
       });
-      const backupUploadId = buildBackupUploadId(
-        file.absPath,
-        file.size,
-        file.mtimeMs,
-      );
+      const backupUploadId = buildBackupUploadId({
+        channelId,
+        folderPath: target.folderPath,
+        fileName: target.fileName,
+        absPath: file.absPath,
+        size: file.size,
+        mtimeMs: file.mtimeMs,
+      });
       const upload = await uploadFileToTelegram(
         channelId,
         target.fileName,
