@@ -81,6 +81,34 @@ describe("diffAgainstManifest path matching", () => {
 });
 
 describe("manifest v2", () => {
+  it("replays a Windows path casing change as one manifest entry", async () => {
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    });
+    try {
+      const oldPath = "C:\\Users\\Example\\Documents\\report.pdf";
+      const currentPath = "c:\\users\\example\\documents\\REPORT.pdf";
+      const manifest = {
+        ...emptyManifest(CHANNEL),
+        entries: { [oldPath]: entry(100, { size: 42, mtimeMs: 5000 }) },
+      };
+      manifest.generation = await saveManifest(CHANNEL, manifest);
+      await appendManifestEntry(
+        CHANNEL,
+        manifest.generation,
+        currentPath,
+        entry(101, { size: 42, mtimeMs: 6000 }),
+      );
+
+      const loaded = await loadManifest(CHANNEL);
+      expect(Object.keys(loaded.entries)).toEqual([currentPath]);
+      expect(loaded.entries[currentPath].messageId).toBe(101);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+
   it("round-trips the base and replays journal entries", async () => {
     let manifest = emptyManifest(CHANNEL);
     manifest = recordUpload(manifest, "/a.txt", {
