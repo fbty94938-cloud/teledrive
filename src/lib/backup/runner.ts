@@ -838,6 +838,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
           checkpointKey,
           backupUploadId,
           retainCheckpoint: true,
+          signal: opts.signal,
         },
       );
       const wrapped = isHashedUploadResult(upload) ? upload : null;
