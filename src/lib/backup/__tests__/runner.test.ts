@@ -708,9 +708,9 @@ describe("backup runner", () => {
       return null;
     });
 
-    await expect(runBackup({ triggeredBy: "manual" })).rejects.toThrow(
-      /paused to prevent duplicate uploads/i,
-    );
+    const result = await runBackup({ triggeredBy: "manual" });
+    expect(result.status).toBe("failed");
+    expect(result.error).toMatch(/could not be verified|manifest/i);
     expect(uploadMock).not.toHaveBeenCalled();
   });
 
