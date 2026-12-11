@@ -11,8 +11,6 @@ export interface TelegramTransferSnapshot {
   cooldownUntil: number;
 }
 
-interface DirectionState extends TelegramTransferSnapshot {}
-
 const CLEAN_ACKS_TO_GROW = 8;
 const EWMA_ALPHA = 0.2;
 const MIN_LATENCY_SPIKE_MS = 500;
