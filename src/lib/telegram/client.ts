@@ -572,6 +572,8 @@ export async function ensureConnected(): Promise<TelegramClient> {
 export async function disconnectClient(): Promise<void> {
   clientLifecycleEpoch += 1;
   transportRecoveryInFlight = null;
+  routeOptimizationInFlight = null;
+  lastRouteOptimizationAt = 0;
   const client = clientInstance;
   clientInstance = null;
   isConnectedStatus = false;
@@ -588,6 +590,8 @@ export async function disconnectClient(): Promise<void> {
 export function resetClient(): void {
   clientLifecycleEpoch += 1;
   transportRecoveryInFlight = null;
+  routeOptimizationInFlight = null;
+  lastRouteOptimizationAt = 0;
   clientInstance = null;
   isConnectedStatus = false;
   activeApiId = null;
