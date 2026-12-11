@@ -252,9 +252,10 @@ export async function* iteratePipelinedDownloadParts(
           throw new Error("CDN file redirects are not supported.");
         }
         const rawBytes = result?.bytes;
-        const bytes = rawBytes instanceof Uint8Array
-          ? rawBytes
-          : new Uint8Array(rawBytes ?? []);
+        // GramJS can expose Node Buffer instances, which extend Uint8Array
+        // but retain a distinct constructor/prototype. Normalize to a plain
+        // Uint8Array so callers and comparisons see a stable byte type.
+        const bytes = new Uint8Array(rawBytes ?? []);
         const requestLatencyMs = Date.now() - requestStartedAt;
         activeConcurrency = telegramNetworkTuner.recordSuccess(
           "download",
