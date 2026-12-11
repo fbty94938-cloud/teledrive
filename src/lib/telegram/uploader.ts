@@ -49,7 +49,7 @@ export const PREMIUM_MAX_FILE_PARTS = 8000; // ~4,000 MiB (3.91 GiB) Telegram Pr
 // (leaves >= 199 parts headroom below Telegram's cap for E2EE framing overhead).
 export const SAFE_FREE_SEGMENT_BYTES = 1_900 * 1024 * 1024;
 export const SAFE_PREMIUM_SEGMENT_BYTES = 3_800 * 1024 * 1024;
-export const DEFAULT_BIG_PART_CONCURRENCY = 4;
+export const DEFAULT_BIG_PART_CONCURRENCY = 6;
 export const MAX_BIG_PART_CONCURRENCY = 6;
 export const CLEAN_ACKS_FOR_CONCURRENCY_RECOVERY = 12;
 
