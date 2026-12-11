@@ -33,6 +33,17 @@ describe("Telegram retry cancellation", () => {
     expect(reconnectAfterTransportError).not.toHaveBeenCalled();
   });
 
+  it("does not retry errors that are neither hard-coded nor transient", async () => {
+    const unexpected = new Error("unexpected protocol response");
+    const operation = vi.fn().mockRejectedValue(unexpected);
+
+    await expect(
+      withTelegramRetry(operation, "unclassified failure", 5),
+    ).rejects.toBe(unexpected);
+
+    expect(operation).toHaveBeenCalledTimes(1);
+  });
+
   it("treats Node-style ABORT_ERR as terminal too", () => {
     const abortError = Object.assign(new Error("The operation was aborted"), {
       code: "ABORT_ERR",

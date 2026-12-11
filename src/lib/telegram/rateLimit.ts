@@ -214,6 +214,12 @@ export async function withTelegramRetry<T>(
         // Bubble up hard errors immediately; no point retrying.
         throw err;
       }
+      if (!isTransientError(err)) {
+        // Unknown/programmer/protocol errors are not evidence of a broken
+        // transport. Retrying them only delays the caller and can repeat
+        // non-idempotent work without improving the chance of success.
+        throw err;
+      }
       if (attempt >= maxAttempts) {
         throw new Error(
           `[${label}] Failed after ${maxAttempts} attempts: ${err?.message ?? err}`
