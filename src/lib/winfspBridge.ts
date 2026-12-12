@@ -34,6 +34,7 @@ interface WinFspRequest {
   operationId?: string;
   localPath?: string;
   size?: number;
+  updatedAt?: number;
   wasRemote?: boolean;
   newPath?: string;
   replaceIfExists?: boolean;
@@ -446,7 +447,7 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
         relativePath: request.path,
         localPath: request.localPath,
         size: Math.max(0, Number(request.size)),
-        updatedAt: Date.now(),
+        updatedAt: Math.max(0, Number(request.updatedAt) || Date.now()),
         wasRemote: request.wasRemote === true,
       };
       for (const [oldKey, pending] of pendingStagesByPath) {
