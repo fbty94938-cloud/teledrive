@@ -464,12 +464,45 @@ mod windows_host {
         }
 
         fn persist_stage_record(&self, record: &WinFspStagedWrite) -> winfsp::Result<()> {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::PCWSTR;
+            use windows::Win32::Storage::FileSystem::{
+                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            };
+
             let target = self.stage_record_path(&record.stage_id);
-            let temp = self.staging_root.join(format!("{}.json.tmp", record.stage_id));
+            let temp = self.staging_root.join(format!(
+                "{}.json.tmp-{}",
+                record.stage_id,
+                NEXT_STAGE_ID.fetch_add(1, Ordering::Relaxed),
+            ));
             let bytes = serde_json::to_vec(record)
                 .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            fs::write(&temp, bytes).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            fs::rename(&temp, &target).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+
+            // Flush the complete replacement record before swapping it into
+            // place. std::fs::rename does not replace an existing destination
+            // consistently on Windows; MoveFileExW does so atomically.
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            file.write_all(&bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            drop(file);
+
+            let source_wide: Vec<u16> = temp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let target_wide: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            unsafe {
+                MoveFileExW(
+                    PCWSTR(source_wide.as_ptr()),
+                    PCWSTR(target_wide.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            }
+            .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+
             Ok(())
         }
 
@@ -492,7 +525,10 @@ mod windows_host {
                 size: 0,
                 updated_at: now,
             };
-            self.persist_stage_record(&record)?;
+            if let Err(error) = self.persist_stage_record(&record) {
+                let _ = fs::remove_file(&staged_path);
+                return Err(error);
+            }
             Ok(StagedFile { record })
         }
 
@@ -892,9 +928,10 @@ mod windows_host {
         ) -> winfsp::Result<()> {
             let new_path = Self::relative_path(new_file_name)?;
             if let Some(staged) = &context.staged {
-                let updated = self.update_staged_path(staged, &new_path)?;
-                // Same stage id means the upload checkpoint survives a rename.
-                self.broker.stage(&updated)?;
+                // Persist the new destination, but do not queue the upload
+                // while Windows may still have the file open for writes.
+                // cleanup() publishes the final closed-file stage snapshot.
+                let _updated = self.update_staged_path(staged, &new_path)?;
                 return Ok(());
             }
             self.broker.request_rename(&context.path, &new_path)?;
