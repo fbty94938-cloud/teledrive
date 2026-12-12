@@ -1039,21 +1039,18 @@ mod windows_host {
             let is_directory = remote_info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
             let writable = granted_access & WRITE_ACCESS_MASK != 0;
             let staged = if !is_directory && writable {
-                match existing_stage {
-                    Some(stage) => Some(stage),
-                    None => Some(self.stage_existing(&path, remote_info.file_size)?),
-                }
+                let stage = match existing_stage {
+                    Some(stage) => stage,
+                    None => self.stage_existing(&path, remote_info.file_size)?,
+                };
+                // Withdraw a pending job and bind the stage before exposing a
+                // writable handle. The process lease prevents startup recovery
+                // from uploading bytes while Explorer still has this file open.
+                self.broker.bind_stage(&stage.record)?;
+                Some(self.begin_staged_write(&stage)?)
             } else {
                 existing_stage
             };
-            if writable && !is_directory {
-                if let Some(stage) = &staged {
-                    // Bind before exposing a writable handle. If TeleDrive exits
-                    // while Explorer is editing, startup recovery knows exactly
-                    // which Telegram storage channel owns this durable stage.
-                    self.broker.bind_stage(&stage.record)?;
-                }
-            }
             *file_info.as_mut() = match &staged {
                 Some(stage) => Self::staged_file_info(Path::new(&stage.record.local_path))?,
                 None => remote_info,
@@ -1097,6 +1094,7 @@ mod windows_host {
 
             let staged = self.create_stage(&path, None, true)?;
             self.broker.bind_stage(&staged.record)?;
+            let staged = self.begin_staged_write(&staged)?;
             *file_info.as_mut() = Self::staged_file_info(Path::new(&staged.record.local_path))?;
             Ok(RemoteHandle {
                 path,
