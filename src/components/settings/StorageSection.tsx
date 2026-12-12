@@ -80,6 +80,9 @@ export default function StorageSection() {
 
   const [winfspStatus, setWinfspStatus] = useState<WinFspDriveStatus | null>(null);
   const [winfspBusy, setWinfspBusy] = useState(false);
+  const [autoMountTDrive, setAutoMountTDrive] = useState(
+    () => typeof localStorage === "undefined" || localStorage.getItem("teledrive.autoMountTDrive") !== "false",
+  );
 
   const refreshWinFspStatus = useCallback(async () => {
     if (isWebRuntime()) return;
@@ -99,6 +102,7 @@ export default function StorageSection() {
   const handleMountWinFspRemote = useCallback(async () => {
     setWinfspBusy(true);
     try {
+      sessionStorage.removeItem("teledrive.tdrive.unmounted-this-session");
       await listenForWinFspRequests();
       // Restore staged uploads without starting workers yet. Replay rename/delete
       // journals next, then re-read the stage sidecars so renamed paths are used
@@ -128,6 +132,8 @@ export default function StorageSection() {
     setWinfspBusy(true);
     try {
       await invoke("stop_winfsp_mount");
+      // An explicit unmount wins over startup auto-mount for this app session.
+      sessionStorage.setItem("teledrive.tdrive.unmounted-this-session", "true");
       await refreshWinFspStatus();
       toast.success("TeleDrive T: drive unmounted.");
     } catch (error) {
@@ -632,6 +638,19 @@ export default function StorageSection() {
               ? "T: reads remote files on demand and supports creating, editing, renaming and deleting files. Writes are first synced to durable local staging, then uploaded through the shared TeleDrive queue; the staging copy stays until the Telegram file and catalog commit succeed. Keep active WSL VHDX files local—T: is a file-level cloud drive, not a block device."
               : "Waiting for the active Telegram account and initial catalog sync before mounting."}
           </p>
+          <label className="flex items-center gap-2 text-xs text-[#444746] dark:text-[#C4C7C5]">
+            <input
+              type="checkbox"
+              checked={autoMountTDrive}
+              onChange={(event) => {
+                const enabled = event.target.checked;
+                setAutoMountTDrive(enabled);
+                localStorage.setItem("teledrive.autoMountTDrive", enabled ? "true" : "false");
+              }}
+              className="h-4 w-4 accent-[#0B57D0]"
+            />
+            Automatically mount T: when TeleDrive starts
+          </label>
         </div>
       )}
 
