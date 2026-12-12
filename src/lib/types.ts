@@ -93,6 +93,8 @@ export interface UploadItem {
   sourceUpdatedAt?: number;
   /** A newer sidecar revision arrived while this stage was uploading. */
   uploadAgainAfterCurrent?: boolean;
+  /** T: stage is being written and must not be claimed until the final writer closes. */
+  blockedUntilWinFspClose?: boolean;
   /** Retry bookkeeping for durable filesystem write-back jobs. */
   retryCount?: number;
   nextAttemptAt?: number;
