@@ -426,9 +426,34 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
       if (!request.newPath) throw new Error("T: rename destination is missing.");
       await renameCatalogPath(request.path, request.newPath);
       return { renamed: true };
-    case "delete":
+    case "delete": {
+      if (request.stageId) {
+        const stageQueueId = `winfsp-${request.stageId}`;
+        const queueItem = useFileStore.getState().uploadQueue.find((item) => item.id === stageQueueId);
+        if (queueItem?.status === "uploading") {
+          throw new Error("This T: file is currently uploading. Wait for write-back to finish before deleting it.");
+        }
+        if (queueItem && queueItem.status !== "done") {
+          useFileStore.getState().removeFromQueue(stageQueueId);
+        }
+
+        // A newly-created staged file has no remote catalog row yet. An edit
+        // of an existing file does, and must commit its tombstone before the
+        // local stage is removed.
+        if (findEntry(request.path)) {
+          await trashCatalogPath(request.path);
+        }
+
+        for (const [key, stage] of pendingStagesByPath) {
+          if (stage.stageId === request.stageId) pendingStagesByPath.delete(key);
+        }
+        await invoke("complete_winfsp_staged_write", { stageId: request.stageId });
+        return { deleted: true, staged: true };
+      }
+
       await trashCatalogPath(request.path);
       return { deleted: true };
+    }
     default:
       throw new Error(`Unsupported WinFsp operation: ${request.operation}`);
   }
@@ -475,9 +500,20 @@ export function listenForWinFspRequests(): Promise<() => void> {
         if (stage.stageId === event.payload) pendingStagesByPath.delete(key);
       }
     }),
-  ]).then(([requestUnlisten, completeUnlisten]) => () => {
+    listen<{ stageId: string; path: string; error: string }>("winfsp-writeback-error", (event) => {
+      logger.error(
+        "[WinFsp] Durable write-back retained for retry:",
+        event.payload.path,
+        event.payload.error,
+      );
+      void invoke("log_vault_state", {
+        state: `WINFSP_WRITEBACK_RETAINED stage=${event.payload.stageId} path=${event.payload.path} error=${event.payload.error}`,
+      }).catch(() => {});
+    }),
+  ]).then(([requestUnlisten, completeUnlisten, errorUnlisten]) => () => {
     requestUnlisten();
     completeUnlisten();
+    errorUnlisten();
     requestListenerPromise = null;
   }).catch((error) => {
     requestListenerPromise = null;
