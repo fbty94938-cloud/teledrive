@@ -948,6 +948,7 @@ export interface WinFspStagedWriteInput {
   localPath: string;
   size: number;
   updatedAt?: number;
+  wasRemote?: boolean;
 }
 
 function validateWinFspRelativePath(relativePath: string): string {
@@ -968,7 +969,10 @@ function validateWinFspRelativePath(relativePath: string): string {
 }
 
 /** Enqueue a durable T: write-back record through the same uploader as Drive and Device Backup. */
-export function enqueueWinFspStagedWrite(write: WinFspStagedWriteInput): void {
+export function enqueueWinFspStagedWrite(
+  write: WinFspStagedWriteInput,
+  schedule = true,
+): void {
   if (!/^[A-Za-z0-9_-]{1,100}$/.test(write.stageId)) {
     throw new Error("T: write-back staging identifier is invalid.");
   }
@@ -981,6 +985,7 @@ export function enqueueWinFspStagedWrite(write: WinFspStagedWriteInput): void {
   const name = parts.pop()!;
   const folderPath = normalizeFolderPath(parts.length ? `/${parts.join("/")}` : "/");
   const id = `winfsp-${write.stageId}`;
+  const sourceUpdatedAt = Math.max(0, Number(write.updatedAt) || Date.now());
   const file = {
     name,
     size: Math.floor(write.size),
@@ -991,7 +996,22 @@ export function enqueueWinFspStagedWrite(write: WinFspStagedWriteInput): void {
   const existing = uploadQueue.find((item) => item.id === id);
 
   if (existing?.status === "uploading") {
-    // Repeated close notifications for the same handle are coalesced.
+    // Do not mutate the bytes of the in-flight upload and then delete its
+    // checkpoint. Record the newer durable revision and run it immediately
+    // after this upload/index commit has settled.
+    if (sourceUpdatedAt > (existing.sourceUpdatedAt ?? 0)) {
+      updateQueueItem(id, {
+        name,
+        size: Math.floor(write.size),
+        file,
+        folderPath,
+        sourceUpdatedAt,
+        uploadAgainAfterCurrent: true,
+        priority: "foreground",
+        replaceExisting: true,
+        winfspStageId: write.stageId,
+      });
+    }
     return;
   }
   if (existing) {
@@ -1007,6 +1027,8 @@ export function enqueueWinFspStagedWrite(write: WinFspStagedWriteInput): void {
       priority: "foreground",
       replaceExisting: true,
       winfspStageId: write.stageId,
+      sourceUpdatedAt,
+      uploadAgainAfterCurrent: false,
     });
   } else {
     addManyToQueue([{
@@ -1020,19 +1042,71 @@ export function enqueueWinFspStagedWrite(write: WinFspStagedWriteInput): void {
       priority: "foreground",
       replaceExisting: true,
       winfspStageId: write.stageId,
+      sourceUpdatedAt,
+      uploadAgainAfterCurrent: false,
     }]);
   }
 
   void invoke("log_vault_state", {
     state: `WINFSP_WRITEBACK_QUEUED stage=${write.stageId} path=${relativePath} bytes=${Math.floor(write.size)}`,
   }).catch(() => {});
-  scheduleQueueRetry(25);
+  if (schedule) scheduleQueueRetry(25);
 }
 
-/** Requeue any durable T: staged files left behind by an app or network interruption. */
-export async function recoverPendingWinFspWrites(): Promise<number> {
+export type WinFspStagedDeletePreparation = "deferred" | "cancelled" | "uploaded" | "missing";
+
+/**
+ * Prepare a delete of a staged T: file. An active transfer is not interrupted:
+ * its durable bytes remain and the upload is marked to commit directly into
+ * Trash. Pending work can be cancelled without creating another Telegram RPC.
+ */
+export function prepareWinFspStagedDelete(
+  stageId: string,
+  operationId: string,
+): WinFspStagedDeletePreparation {
+  const id = `winfsp-${stageId}`;
+  const state = useFileStore.getState();
+  const item = state.uploadQueue.find((entry) => entry.id === id);
+  if (!item) return "missing";
+  if (item.status === "uploading") {
+    state.updateQueueItem(id, {
+      deleteAfterUpload: true,
+      winfspDeleteOperationId: operationId,
+    });
+    return "deferred";
+  }
+  if (item.status === "done") return "uploaded";
+  useFileStore.setState((current) => ({
+    uploadQueue: current.uploadQueue.filter((entry) => entry.id !== id),
+  }));
+  return "cancelled";
+}
+
+/** Requeue durable T: stages, optionally deferring workers until pending
+ * rename/delete intents have been replayed in a consistent order. */
+export async function recoverPendingWinFspWrites(
+  deferStart = false,
+): Promise<number> {
   const writes = await invoke<WinFspStagedWriteInput[]>("list_winfsp_pending_writes");
-  for (const write of writes) enqueueWinFspStagedWrite(write);
+  for (const write of writes) {
+    const id = `winfsp-${write.stageId}`;
+    const current = useFileStore.getState().uploadQueue.find((item) => item.id === id);
+    if (current?.status === "uploading" && !activeUploadIds.has(id)) {
+      // Persisted "uploading" has no worker after a process restart. Requeue it
+      // with its stage revision/checkpoint so the next worker resumes safely.
+      useFileStore.getState().updateQueueItem(id, {
+        status: "pending",
+        progress: 0,
+        speed: undefined,
+        eta: undefined,
+        uploadedBytes: 0,
+        error: undefined,
+        nextAttemptAt: undefined,
+        uploadAgainAfterCurrent: false,
+      });
+    }
+    enqueueWinFspStagedWrite(write, !deferStart);
+  }
   return writes.length;
 }
 
