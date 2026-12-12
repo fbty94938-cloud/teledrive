@@ -307,13 +307,10 @@ async function bootstrapTeleDriveInner(
   // IIFE — that would be a synchronous preamble that any IPC wedge would
   // block on, defeating the safety-net below. Any pre-scan logging must
   // happen inside the IIFE so a hung Tauri IPC can't strand bootstrap.
-  const orphanScanController = new AbortController();
-  const orphanScanSignal = orphanScanController.signal;
   const orphanScanBlock = (async () => {
   await invoke("log_vault_state", {
     state: `BOOTSTRAP: Starting orphan scan for channelId=${channelId}`,
   }).catch(() => {});
-  if (orphanScanSignal.aborted) return;
   try {
     let recentMessages: any[] = [];
     try {
@@ -322,7 +319,6 @@ async function bootstrapTeleDriveInner(
           getReadyTelegramClient().then((activeClient) =>
             activeClient.getMessages(channelId, { limit: 400 })
           ),
-          orphanScanSignal,
         ),
         12000,
         "client.getMessages(orphan scan)"
@@ -335,8 +331,7 @@ async function bootstrapTeleDriveInner(
             getReadyTelegramClient().then((activeClient) =>
               activeClient.getMessages(channelId, { limit: 150 })
             ),
-            orphanScanSignal,
-          ),
+            ),
           5000,
           "client.getMessages(orphan fallback)"
         );
@@ -344,8 +339,6 @@ async function bootstrapTeleDriveInner(
         recentMessages = [];
       }
     }
-
-    if (orphanScanSignal.aborted) return;
 
     // Read current files from store
     const currentFiles = useFileStore.getState().files;
@@ -426,8 +419,6 @@ async function bootstrapTeleDriveInner(
         archived: false,
       });
     }
-
-    if (orphanScanSignal.aborted) return;
     if (orphans.length > 0) {
       // Read latest store state — DO NOT use the cached `files` from
       // outer scope. The user may have done a drag/drop/rename since the
@@ -500,7 +491,6 @@ async function bootstrapTeleDriveInner(
         });
         // Reconcile folderPaths: if a user-moved file conflicts with a
         // recovered folder, prefer the user's path.
-        if (orphanScanSignal.aborted) return;
         const finalState = filterDeletedMessages(
           channelId,
           mergeWithUserPreference(cleaned, userOnlyEntries),
@@ -517,12 +507,11 @@ async function bootstrapTeleDriveInner(
         await invoke("log_vault_state", {
           state: `BOOTSTRAP_ORPHAN_RECOVER count=${newOrphans.length} total=${cleaned.length}`,
         }).catch(() => {});
-        if (orphanScanSignal.aborted) return;
-        fireAndForgetSaveIndex(channelId, finalState);
+        // User actions may land while the vault log is being written.
+        // Persist the current store snapshot, not the earlier recovery snapshot.
+        fireAndForgetSaveIndex(channelId, useFileStore.getState().files);
       }
     }
-
-    if (orphanScanSignal.aborted) return;
 
     // Reconciliation runs AFTER the orphan scan: drop superseded message ids
     // and collapse same-path duplicates. Running it before the scan lets the
@@ -533,7 +522,6 @@ async function bootstrapTeleDriveInner(
           getReadyTelegramClient().then((activeClient) =>
             activeClient.getMessages(channelId, { ids })
           ),
-          orphanScanSignal,
         );
         const live = new Set<number>();
         for (const message of messages ?? []) {
@@ -542,7 +530,6 @@ async function bootstrapTeleDriveInner(
         }
         return live;
       });
-      if (orphanScanSignal.aborted) return;
       const current = useFileStore.getState().files;
       const reconciled = filterSupersededBackupFiles(manifest, current);
       if (reconciled.changed) {
@@ -552,12 +539,9 @@ async function bootstrapTeleDriveInner(
     } catch (reconcileErr) {
       logger.warn("[bootstrap] backup reconciliation failed:", reconcileErr);
     }
-
-    if (orphanScanSignal.aborted) return;
     await invoke("log_vault_state", {
       state: `BOOTSTRAP_ORPHAN_SCAN_DONE files=${useFileStore.getState().files.length}`,
     }).catch(() => {});
-    if (orphanScanSignal.aborted) return;
 
     void flushDeletionTombstones(channelId);
 
@@ -569,7 +553,6 @@ async function bootstrapTeleDriveInner(
     // loadIndex), because the orphan scan pulls the freshest slice and any
     // newer messages sent during bootstrap would be missed otherwise.
     try {
-      if (orphanScanSignal.aborted) return;
       const observedIds = (recentMessages || [])
         .map((m: any) => Number(m?.id))
         .filter((id: number) => Number.isFinite(id) && id > 0);
@@ -585,7 +568,6 @@ async function bootstrapTeleDriveInner(
       logger.warn("[bootstrap] Failed to record lastIndexMsgId:", cursorErr);
     }
   } catch (scanErr: any) {
-    if (orphanScanSignal.aborted) return;
     await invoke("log_vault_state", {
       state: `BOOTSTRAP_ORPHAN_SCAN_ERR: ${scanErr?.message || JSON.stringify(scanErr)}`,
     }).catch(() => {});
@@ -605,12 +587,11 @@ async function bootstrapTeleDriveInner(
   let orphanScanWatchdog: ReturnType<typeof setTimeout> | null = null;
   const orphanScanWatchdogPromise = new Promise<void>((resolve) => {
     orphanScanWatchdog = setTimeout(() => {
-      orphanScanController.abort();
       void invoke("log_vault_state", {
-        state: "BOOTSTRAP_ORPHAN_SCAN_HARD_TIMEOUT: 14s safety net triggered; scan cancelled",
+        state: "BOOTSTRAP_ORPHAN_SCAN_DELAYED: 14s elapsed; recovery continues in background",
       }).catch(() => {});
       logger.warn(
-        "[bootstrap] Orphan-scan exceeded 14s; cancellation requested and late state writes are blocked",
+        "[bootstrap] Orphan scan is still running after 14s; bootstrap is released and recovery continues in the background",
       );
       resolve();
     }, 14000);
