@@ -1242,12 +1242,13 @@ class ChannelQueue {
     client: any,
     peer: any,
     chunks: TeleFile[][],
-    savedAt: number,
-    manifestOmitted: boolean,
+    journal: IndexCommitJournal,
     fileCount: number
   ): Promise<void> {
+    const savedAt = journal.savedAt;
+    const manifestOmitted = journal.manifestOmitted;
     await this.log(
-      `INDEX_COMMIT_STRUCTURAL chunks=${chunks.length} files=${fileCount} manifest=${manifestOmitted ? 0 : 1}`
+      `INDEX_COMMIT_STRUCTURAL chunks=${chunks.length} files=${fileCount} manifest=${manifestOmitted ? 0 : 1} transaction=${journal.transactionId.slice(0, 32)}`
     );
     const cache = this.known;
     if (!cache) {
@@ -1255,8 +1256,7 @@ class ChannelQueue {
         client,
         peer,
         chunks,
-        savedAt,
-        manifestOmitted,
+        journal,
         fileCount,
         null
       );
@@ -1272,8 +1272,7 @@ class ChannelQueue {
         client,
         peer,
         chunks,
-        savedAt,
-        true,
+        journal,
         fileCount,
         cache
       );
@@ -1302,9 +1301,21 @@ class ChannelQueue {
       const text = serializeChunk(
         chunkPayload(chunks[i], i, totalChunks, savedAt)
       );
+      const journalMessageId = journal.chunkIds[String(i)];
+      if (journalMessageId) {
+        // A previous attempt already received this Telegram message ID.
+        // Reuse the acknowledged chunk rather than creating another orphan.
+        ids.push(journalMessageId);
+        orphans.push(journalMessageId);
+        texts[i] = text;
+        savedAts[i] = savedAt;
+        await this.log(`INDEX_TRANSACTION_RESUME_CHUNK index=${i} id=${journalMessageId}`);
+        continue;
+      }
       await sleep(CHUNK_SEND_DELAY_MS);
       try {
-        const id = await this.sendChunk(client, peer, text, `new chunk ${i}`);
+        const id = await this.sendChunk(client, peer, text, `new chunk ${i}`, journal, i);
+        this.recordCommitChunk(journal, i, id);
         ids.push(id);
         orphans.push(id);
         texts[i] = text;
@@ -1324,8 +1335,7 @@ class ChannelQueue {
         client,
         peer,
         chunks,
-        savedAt,
-        true,
+        journal,
         fileCount,
         cache
       );
@@ -1358,6 +1368,7 @@ class ChannelQueue {
       hasManifest: true,
     };
     this.deleteUnreferenced(client, peer, oldIds, ids);
+    this.clearCommitJournal(journal);
     await this.log(
       `INDEX_COMMIT_STRUCTURAL_OK chunks=${totalChunks} files=${fileCount} new=${orphans.length}`
     );
@@ -1372,12 +1383,13 @@ class ChannelQueue {
     client: any,
     peer: any,
     chunks: TeleFile[][],
-    savedAt: number,
-    manifestOmitted: boolean,
+    journal: IndexCommitJournal,
     fileCount: number,
     old: KnownIndex | null
   ): Promise<void> {
     const totalChunks = chunks.length;
+    const savedAt = journal.savedAt;
+    const manifestOmitted = journal.manifestOmitted;
     const ids: number[] = Array.from({ length: totalChunks }, () => 0);
     const texts: string[] = Array.from({ length: totalChunks });
     const savedAts: number[] = Array.from({ length: totalChunks }, () => savedAt);
@@ -1387,9 +1399,18 @@ class ChannelQueue {
       const text = serializeChunk(
         chunkPayload(chunks[i], i, totalChunks, savedAt)
       );
+      const journalMessageId = journal.chunkIds[String(i)];
+      if (journalMessageId) {
+        ids[i] = journalMessageId;
+        texts[i] = text;
+        orphans.push(journalMessageId);
+        await this.log(`INDEX_TRANSACTION_RESUME_CHUNK index=${i} id=${journalMessageId}`);
+        continue;
+      }
       if (i > 1) await sleep(CHUNK_SEND_DELAY_MS);
       try {
-        const id = await this.sendChunk(client, peer, text, `chunk ${i}`);
+        const id = await this.sendChunk(client, peer, text, `chunk ${i}`, journal, i);
+        this.recordCommitChunk(journal, i, id);
         ids[i] = id;
         texts[i] = text;
         orphans.push(id);
@@ -1415,13 +1436,21 @@ class ChannelQueue {
       }
     }
 
-    if (totalChunks > 1) await sleep(CHUNK_SEND_DELAY_MS);
-    try {
-      ids[0] = await this.sendChunk(client, peer, zeroText, "chunk 0");
+    const existingZeroId = journal.chunkIds["0"];
+    if (existingZeroId) {
+      ids[0] = existingZeroId;
       texts[0] = zeroText;
-    } catch (err) {
-      await this.logOrphans(orphans);
-      throw err;
+      await this.log(`INDEX_TRANSACTION_RESUME_CHUNK index=0 id=${existingZeroId}`);
+    } else {
+      if (totalChunks > 1) await sleep(CHUNK_SEND_DELAY_MS);
+      try {
+        ids[0] = await this.sendChunk(client, peer, zeroText, "chunk 0", journal, 0);
+        this.recordCommitChunk(journal, 0, ids[0]);
+        texts[0] = zeroText;
+      } catch (err) {
+        await this.logOrphans(orphans);
+        throw err;
+      }
     }
 
     this.known = {
@@ -1434,6 +1463,7 @@ class ChannelQueue {
     this.pinChunk(client, peer, ids[0]);
     if (old) this.deleteUnreferenced(client, peer, old.ids, ids);
     this.recoveryOld = null;
+    this.clearCommitJournal(journal);
     await this.log(
       `INDEX_COMMIT_COW_OK chunks=${totalChunks} files=${fileCount} manifest=${hasManifest ? 1 : 0}`
     );
@@ -1532,14 +1562,19 @@ class ChannelQueue {
     client: any,
     peer: any,
     text: string,
-    label: string
+    label: string,
+    journal: IndexCommitJournal,
+    chunkIndex: number,
   ): Promise<number> {
-    // Reuse this exact request and random_id when a server commit succeeds but
-    // the acknowledgement is lost. Telegram deduplicates a repeated random_id.
+    // Bind Telegram's idempotency key to the durable transaction/chunk, not
+    // an attempt-local timestamp. This also survives a lost response/restart.
     const request = new Api.messages.SendMessage({
       peer,
       message: text,
-      randomId: stableTelegramRandomId(this.channelId, text),
+      randomId: stableTelegramRandomId(
+        this.channelId,
+        `teledrive-index:${journal.transactionId}:chunk:${chunkIndex}`
+      ),
       noWebpage: true,
     });
     const updates = await this.rpc(
