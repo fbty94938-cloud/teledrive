@@ -691,8 +691,39 @@ mod windows_host {
         }
 
         fn close(&self, _context: Self::FileContext) {
-            // Do not delete staging files here. They are the durable write-back
-            // copy and remain until the uploader confirms the catalog commit.
+            // WinFsp cleanup is the point at which the file object has no more
+            // handles. The durable local stage remains until cloud/index commit.
+        }
+
+        fn cleanup(
+            &self,
+            context: &Self::FileContext,
+            _file_name: Option<&U16CStr>,
+            _flags: u32,
+        ) {
+            if context.delete_pending.swap(false, Ordering::AcqRel) {
+                if let Some(staged) = &context.staged {
+                    let _ = fs::remove_file(&staged.record.local_path);
+                    let _ = fs::remove_file(self.stage_record_path(&staged.record.stage_id));
+                }
+                // Deletion is asynchronous: do not make Explorer wait for a
+                // Telegram index commit, but keep the backend operation logged.
+                self.broker.notify("delete", &context.path);
+                return;
+            }
+
+            if let Some(staged) = &context.staged {
+                if let Ok(updated) = self.refresh_stage_record(staged) {
+                    let _ = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&updated.local_path)
+                        .and_then(|file| file.sync_all());
+                    // Upload only after all Windows handles are cleaned up. A
+                    // Flush may happen while Explorer is still writing.
+                    let _ = self.broker.stage(&updated);
+                }
+            }
         }
 
         fn get_file_info(
@@ -846,12 +877,37 @@ mod windows_host {
             file.sync_all()
                 .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
 
-            // This only acknowledges that the durable local write-back copy
-            // was accepted into TeleDrive's persistent upload queue. Telegram
-            // upload and index commit continue asynchronously; the stage is
-            // removed only after both have succeeded.
-            self.broker.stage(&updated)?;
+            // Flush commits to the durable local write-back cache only.
+            // Network upload begins from cleanup after the last writer closes.
             *file_info = Self::staged_file_info(Path::new(&updated.local_path))?;
+            Ok(())
+        }
+
+        fn rename(
+            &self,
+            context: &Self::FileContext,
+            _file_name: &U16CStr,
+            new_file_name: &U16CStr,
+            _replace_if_exists: bool,
+        ) -> winfsp::Result<()> {
+            let new_path = Self::relative_path(new_file_name)?;
+            if let Some(staged) = &context.staged {
+                let updated = self.update_staged_path(staged, &new_path)?;
+                // Same stage id means the upload checkpoint survives a rename.
+                self.broker.stage(&updated)?;
+                return Ok(());
+            }
+            self.broker.request_rename(&context.path, &new_path)?;
+            Ok(())
+        }
+
+        fn set_delete(
+            &self,
+            context: &Self::FileContext,
+            _file_name: &U16CStr,
+            delete_file: bool,
+        ) -> winfsp::Result<()> {
+            context.delete_pending.store(delete_file, Ordering::Release);
             Ok(())
         }
 
@@ -879,15 +935,26 @@ mod windows_host {
                     .and_then(Value::as_array)
                     .ok_or_else(|| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
 
-                for (name, is_directory, size) in [(".", true, 0u64), ("..", true, 0u64)]
-                    .into_iter()
-                    .chain(entries.iter().filter_map(|entry| {
-                        Some((
-                            entry.get("name")?.as_str()?,
-                            entry.get("isDirectory")?.as_bool()?,
-                            entry.get("size").and_then(Value::as_u64).unwrap_or(0),
-                        ))
-                    }))
+                let mut listed: Vec<(String, bool, u64)> =
+                    [(".".to_string(), true, 0u64), ("..".to_string(), true, 0u64)]
+                        .into_iter()
+                        .chain(entries.iter().filter_map(|entry| {
+                            Some((
+                                entry.get("name")?.as_str()?.to_string(),
+                                entry.get("isDirectory")?.as_bool()?,
+                                entry.get("size").and_then(Value::as_u64).unwrap_or(0),
+                            ))
+                        }))
+                        .collect();
+                let mut names: std::collections::HashSet<String> =
+                    listed.iter().map(|(name, _, _)| name.to_ascii_lowercase()).collect();
+                for (name, size) in self.staged_children(&context.path)? {
+                    if names.insert(name.to_ascii_lowercase()) {
+                        listed.push((name, false, size));
+                    }
+                }
+
+                for (name, is_directory, size) in listed.into_iter()
                 {
                     let mut info = DirInfo::<255>::new();
                     *info.file_info_mut() = FileInfo {
@@ -900,7 +967,7 @@ mod windows_host {
                         file_size: size,
                         ..Default::default()
                     };
-                    info.set_name(name)?;
+                    info.set_name(&name)?;
                     lock.write(&mut info)?;
                 }
             }
