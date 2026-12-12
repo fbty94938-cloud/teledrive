@@ -5,10 +5,46 @@ import {
   nextDeferredUploadRetryMs,
   prioritizePendingUploads,
   resolveMaxConcurrentUploads,
+  isRetryableUploadError,
+  uploadRetryDelayMs,
   SMALL_UPLOAD_BATCH_MAX_BYTES,
 } from "../uploadManager";
 import type { UploadItem } from "../../types";
 
+
+describe("resilient upload retry classification", () => {
+  it.each([
+    "A wait of 215 seconds is required (caused by messages.SendMessage)",
+    "Cannot send requests while disconnected. Please reconnect.",
+    "Telegram transport connection timed out after 15000ms",
+    "TelegramClient not initialized. Call initClient first.",
+    "TypeError: Failed to fetch",
+    "ECONNRESET",
+  ])("automatically retries transient error: %s", (message) => {
+    expect(isRetryableUploadError(new Error(message))).toBe(true);
+  });
+
+  it.each([
+    "file not found",
+    "file too large",
+    "invalid media",
+    "channel is private",
+    "permission denied",
+    "auth_key_unregistered",
+  ])("does not retry permanent error: %s", (message) => {
+    expect(isRetryableUploadError(new Error(message))).toBe(false);
+  });
+
+  it("uses capped exponential backoff without discarding multipart checkpoints", () => {
+    expect(uploadRetryDelayMs(1)).toBe(1_000);
+    expect(uploadRetryDelayMs(2)).toBe(2_000);
+    expect(uploadRetryDelayMs(3)).toBe(4_000);
+    expect(uploadRetryDelayMs(8)).toBe(128_000);
+    expect(uploadRetryDelayMs(9)).toBe(256_000);
+    expect(uploadRetryDelayMs(10)).toBe(300_000);
+    expect(uploadRetryDelayMs(100)).toBe(300_000);
+  });
+});
 describe("resolveMaxConcurrentUploads", () => {
   it("allows 4 parallel slots for batches of small files (< 2 MiB)", () => {
     expect(SMALL_UPLOAD_BATCH_MAX_BYTES).toBe(2 * 1024 * 1024);
