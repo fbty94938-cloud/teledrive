@@ -1,9 +1,10 @@
-//! TeleDrive file-level WinFsp filesystem bridge.
+//! Bidirectional, file-level WinFsp filesystem for TeleDrive.
 //!
-//! Filesystem callbacks are forwarded to the authenticated TeleDrive UI process
-//! through a bounded Tauri event/request-response channel. This module never
-//! reads or persists Telegram credentials. The WSL root VHDX must remain local:
-//! this is a file-level remote drive, not a block device.
+//! Reads are resolved from the authenticated TeleDrive catalog. Writes are
+//! staged durably under the application's local-data directory and handed to
+//! the existing TeleDrive upload queue. The staging copy is retained until the
+//! Telegram upload and catalog commit both succeed. This is a file-level
+//! write-back cache, not a block device; keep the active WSL VHDX local.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +23,22 @@ pub struct WinFspRequest {
     pub offset: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub length: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WinFspStagedWrite {
+    pub stage_id: String,
+    pub relative_path: String,
+    pub local_path: String,
+    pub size: u64,
+    pub updated_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -36,15 +53,107 @@ pub struct WinFspDriveStatus {
     pub phase: &'static str,
 }
 
+fn application_staging_root(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    use tauri::Manager;
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|error| format!("Could not resolve TeleDrive local data directory: {error}"))?
+        .join("winfsp-staging");
+    std::fs::create_dir_all(&root)
+        .map_err(|error| format!("Could not create T: write-back staging directory: {error}"))?;
+    Ok(root)
+}
+
+fn valid_stage_id(stage_id: &str) -> bool {
+    !stage_id.is_empty()
+        && stage_id.len() <= 100
+        && stage_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+#[tauri::command]
+pub fn list_winfsp_pending_writes(
+    app: tauri::AppHandle,
+) -> Result<Vec<WinFspStagedWrite>, String> {
+    let root = application_staging_root(&app)?;
+    let mut pending = Vec::new();
+    for entry in std::fs::read_dir(&root)
+        .map_err(|error| format!("Could not inspect T: staging directory: {error}"))?
+    {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        let mut record: WinFspStagedWrite = match serde_json::from_slice(&bytes) {
+            Ok(record) => record,
+            Err(_) => continue,
+        };
+        if !valid_stage_id(&record.stage_id) {
+            continue;
+        }
+        let staged_path = root.join(format!("{}.stage", record.stage_id));
+        if !staged_path.is_file() {
+            let _ = std::fs::remove_file(path);
+            continue;
+        }
+        let canonical_root = std::fs::canonicalize(&root).unwrap_or(root.clone());
+        let canonical_stage = std::fs::canonicalize(&staged_path)
+            .map_err(|error| format!("Could not validate staged file: {error}"))?;
+        if !canonical_stage.starts_with(&canonical_root) {
+            continue;
+        }
+        record.local_path = canonical_stage.to_string_lossy().into_owned();
+        record.size = std::fs::metadata(&canonical_stage)
+            .map(|metadata| metadata.len())
+            .unwrap_or(record.size);
+        pending.push(record);
+    }
+    pending.sort_by(|left, right| left.updated_at.cmp(&right.updated_at));
+    Ok(pending)
+}
+
+#[tauri::command]
+pub fn complete_winfsp_staged_write(
+    app: tauri::AppHandle,
+    stage_id: String,
+) -> Result<(), String> {
+    if !valid_stage_id(&stage_id) {
+        return Err("Invalid T: staging identifier".to_string());
+    }
+    let root = application_staging_root(&app)?;
+    for path in [
+        root.join(format!("{stage_id}.stage")),
+        root.join(format!("{stage_id}.json")),
+    ] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Could not finalize T: staged write: {error}")),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 mod windows_host {
-    use super::{WinFspRequest, REQUEST_TIMEOUT};
+    use super::{valid_stage_id, WinFspRequest, WinFspStagedWrite, REQUEST_TIMEOUT};
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
     use serde_json::Value;
     use std::collections::HashMap;
     use std::ffi::OsStr;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
     use tauri::{AppHandle, Emitter};
     use windows::Win32::Foundation::{
         STATUS_ACCESS_DENIED, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND,
@@ -60,6 +169,10 @@ mod windows_host {
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
     const STATUS_ACCESS_DENIED_I32: i32 = STATUS_ACCESS_DENIED.0;
+    const READ_CHUNK_BYTES: usize = 512 * 1024;
+    const WRITE_ACCESS_MASK: u32 = 0x0000_0002 | 0x0000_0004 | 0x0000_0100
+        | 0x4000_0000 | 0x1000_0000;
+    static NEXT_STAGE_ID: AtomicU64 = AtomicU64::new(1);
 
     type PendingResponse = Result<Value, String>;
 
@@ -78,12 +191,13 @@ mod windows_host {
             }
         }
 
-        pub fn request(
+        fn request_payload(
             &self,
             operation: &str,
             path: &str,
             offset: Option<u64>,
             length: Option<u32>,
+            staged: Option<&WinFspStagedWrite>,
         ) -> winfsp::Result<Value> {
             let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = mpsc::channel();
@@ -98,9 +212,12 @@ mod windows_host {
                 path: path.to_string(),
                 offset,
                 length,
+                stage_id: staged.map(|value| value.stage_id.clone()),
+                local_path: staged.map(|value| value.local_path.clone()),
+                size: staged.map(|value| value.size),
             };
 
-            if let Err(_error) = self.app.emit("winfsp-request", &request) {
+            if self.app.emit("winfsp-request", &request).is_err() {
                 if let Ok(mut pending) = self.pending.lock() {
                     pending.remove(&request_id);
                 }
@@ -133,6 +250,20 @@ mod windows_host {
             }
         }
 
+        pub fn request(
+            &self,
+            operation: &str,
+            path: &str,
+            offset: Option<u64>,
+            length: Option<u32>,
+        ) -> winfsp::Result<Value> {
+            self.request_payload(operation, path, offset, length, None)
+        }
+
+        pub fn stage(&self, staged: &WinFspStagedWrite) -> winfsp::Result<Value> {
+            self.request_payload("stage", &staged.relative_path, None, None, Some(staged))
+        }
+
         pub fn respond(
             &self,
             request_id: u64,
@@ -157,13 +288,21 @@ mod windows_host {
         }
     }
 
+    #[derive(Debug, Clone)]
+    pub struct StagedFile {
+        pub record: WinFspStagedWrite,
+    }
+
     pub struct RemoteHandle {
         path: String,
         directory_buffer: DirBuffer,
+        staged: Option<StagedFile>,
+        is_directory: bool,
     }
 
     pub struct TeleDriveFileSystem {
         broker: Arc<RequestBroker>,
+        staging_root: PathBuf,
     }
 
     impl TeleDriveFileSystem {
@@ -203,9 +342,175 @@ mod windows_host {
             })
         }
 
+        fn staged_file_info(path: &Path) -> winfsp::Result<FileInfo> {
+            let size = fs::metadata(path)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?
+                .len();
+            Ok(FileInfo {
+                file_attributes: FILE_ATTRIBUTE_ARCHIVE,
+                allocation_size: size,
+                file_size: size,
+                ..Default::default()
+            })
+        }
+
         fn file_info(&self, path: &str) -> winfsp::Result<FileInfo> {
+            if let Some(staged) = self.find_staged_for_path(path)? {
+                return Self::staged_file_info(Path::new(&staged.record.local_path));
+            }
             let value = self.request("stat", path)?;
             Self::file_info_from_value(&value)
+        }
+
+        fn make_stage_id() -> String {
+            let epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            format!("stage-{epoch}-{}", NEXT_STAGE_ID.fetch_add(1, Ordering::Relaxed))
+        }
+
+        fn stage_record_path(&self, stage_id: &str) -> PathBuf {
+            self.staging_root.join(format!("{stage_id}.json"))
+        }
+
+        fn stage_data_path(&self, stage_id: &str) -> PathBuf {
+            self.staging_root.join(format!("{stage_id}.stage"))
+        }
+
+        fn persist_stage_record(&self, record: &WinFspStagedWrite) -> winfsp::Result<()> {
+            let target = self.stage_record_path(&record.stage_id);
+            let temp = self.staging_root.join(format!("{}.json.tmp", record.stage_id));
+            let bytes = serde_json::to_vec(record)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            fs::write(&temp, bytes).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            fs::rename(&temp, &target).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            Ok(())
+        }
+
+        fn create_stage(&self, relative_path: &str) -> winfsp::Result<StagedFile> {
+            let stage_id = Self::make_stage_id();
+            let staged_path = self.stage_data_path(&stage_id);
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staged_path)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let record = WinFspStagedWrite {
+                stage_id,
+                relative_path: relative_path.to_string(),
+                local_path: staged_path.to_string_lossy().into_owned(),
+                size: 0,
+                updated_at: now,
+            };
+            self.persist_stage_record(&record)?;
+            Ok(StagedFile { record })
+        }
+
+        fn find_staged_for_path(&self, relative_path: &str) -> winfsp::Result<Option<StagedFile>> {
+            let entries = fs::read_dir(&self.staging_root)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            let mut found: Option<StagedFile> = None;
+            for entry in entries {
+                let entry = entry.map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+                let path = entry.path();
+                if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                    continue;
+                }
+                let bytes = match fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                };
+                let record: WinFspStagedWrite = match serde_json::from_slice(&bytes) {
+                    Ok(record) => record,
+                    Err(_) => continue,
+                };
+                if record.relative_path.eq_ignore_ascii_case(relative_path)
+                    && valid_stage_id(&record.stage_id)
+                {
+                    let staged_path = self.stage_data_path(&record.stage_id);
+                    if !staged_path.is_file() {
+                        continue;
+                    }
+                    found = Some(StagedFile {
+                        record: WinFspStagedWrite {
+                            local_path: staged_path.to_string_lossy().into_owned(),
+                            size: fs::metadata(&staged_path).map(|m| m.len()).unwrap_or(record.size),
+                            ..record
+                        },
+                    });
+                }
+            }
+            Ok(found)
+        }
+
+        fn stage_existing(&self, relative_path: &str, size: u64) -> winfsp::Result<StagedFile> {
+            let staged = self.create_stage(relative_path)?;
+            let path = Path::new(&staged.record.local_path);
+            let mut output = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            let mut offset = 0u64;
+            while offset < size {
+                let length = (size - offset).min(READ_CHUNK_BYTES as u64) as u32;
+                let response = self.broker.request("read", relative_path, Some(offset), Some(length))?;
+                let encoded = response
+                    .get("dataBase64")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+                let bytes = BASE64
+                    .decode(encoded)
+                    .map_err(|_| FspError::NTSTATUS(0xC000003Eu32 as i32))?;
+                if bytes.is_empty() {
+                    return Err(FspError::NTSTATUS(0xC00000E5u32 as i32));
+                }
+                output
+                    .write_all(&bytes)
+                    .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+                offset += bytes.len() as u64;
+            }
+            output
+                .set_len(size)
+                .and_then(|_| output.sync_all())
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            Ok(staged)
+        }
+
+        fn refresh_stage_record(&self, staged: &StagedFile) -> winfsp::Result<WinFspStagedWrite> {
+            let size = fs::metadata(&staged.record.local_path)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?
+                .len();
+            let updated = WinFspStagedWrite {
+                size,
+                updated_at: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+                ..staged.record.clone()
+            };
+            self.persist_stage_record(&updated)?;
+            Ok(updated)
+        }
+
+        fn read_staged(
+            staged: &StagedFile,
+            buffer: &mut [u8],
+            offset: u64,
+        ) -> winfsp::Result<u32> {
+            let mut file = File::open(&staged.record.local_path)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            let count = file
+                .read(buffer)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            Ok(count as u32)
         }
     }
 
@@ -231,25 +536,81 @@ mod windows_host {
             &self,
             file_name: &U16CStr,
             _create_options: u32,
-            _granted_access: u32,
+            granted_access: u32,
             file_info: &mut OpenFileInfo,
         ) -> winfsp::Result<Self::FileContext> {
             let path = Self::relative_path(file_name)?;
-            *file_info.as_mut() = self.file_info(&path)?;
+            let remote_info = self.file_info(&path)?;
+            let is_directory = remote_info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+            let writable = granted_access & WRITE_ACCESS_MASK != 0;
+            let staged = if !is_directory && writable {
+                Some(self.stage_existing(&path, remote_info.file_size)?)
+            } else {
+                self.find_staged_for_path(&path)?
+            };
+            *file_info.as_mut() = match &staged {
+                Some(stage) => Self::staged_file_info(Path::new(&stage.record.local_path))?,
+                None => remote_info,
+            };
             Ok(RemoteHandle {
                 path,
                 directory_buffer: DirBuffer::new(),
+                staged,
+                is_directory,
             })
         }
 
-        fn close(&self, _context: Self::FileContext) {}
+        fn create(
+            &self,
+            file_name: &U16CStr,
+            _create_options: u32,
+            _granted_access: u32,
+            file_attributes: u32,
+            _security_descriptor: Option<&[std::ffi::c_void]>,
+            _allocation_size: u64,
+            _extra_buffer: Option<&[u8]>,
+            _extra_buffer_is_reparse_point: bool,
+            file_info: &mut OpenFileInfo,
+        ) -> winfsp::Result<Self::FileContext> {
+            let path = Self::relative_path(file_name)?;
+            let is_directory = file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+            if is_directory {
+                self.request("mkdir", &path)?;
+                *file_info.as_mut() = self.file_info(&path)?;
+                return Ok(RemoteHandle {
+                    path,
+                    directory_buffer: DirBuffer::new(),
+                    staged: None,
+                    is_directory: true,
+                });
+            }
+
+            let staged = self.create_stage(&path)?;
+            *file_info.as_mut() = Self::staged_file_info(Path::new(&staged.record.local_path))?;
+            Ok(RemoteHandle {
+                path,
+                directory_buffer: DirBuffer::new(),
+                staged: Some(staged),
+                is_directory: false,
+            })
+        }
+
+        fn close(&self, _context: Self::FileContext) {
+            // Do not delete staging files here. They are the durable write-back
+            // copy and remain until the uploader confirms the catalog commit.
+        }
 
         fn get_file_info(
             &self,
             context: &Self::FileContext,
             file_info: &mut FileInfo,
         ) -> winfsp::Result<()> {
-            *file_info = self.file_info(&context.path)?;
+            *file_info = match &context.staged {
+                Some(staged) if Path::new(&staged.record.local_path).is_file() => {
+                    Self::staged_file_info(Path::new(&staged.record.local_path))?
+                }
+                _ => self.file_info(&context.path)?,
+            };
             Ok(())
         }
 
@@ -259,13 +620,18 @@ mod windows_host {
             buffer: &mut [u8],
             offset: u64,
         ) -> winfsp::Result<u32> {
-            let max_len = buffer.len().min(512 * 1024);
+            if let Some(staged) = &context.staged {
+                if Path::new(&staged.record.local_path).is_file() {
+                    return Self::read_staged(staged, buffer, offset);
+                }
+            }
+            let max_len = buffer.len().min(READ_CHUNK_BYTES);
             if max_len == 0 {
                 return Ok(0);
             }
-            let response =
-                self.broker
-                    .request("read", &context.path, Some(offset), Some(max_len as u32))?;
+            let response = self
+                .broker
+                .request("read", &context.path, Some(offset), Some(max_len as u32))?;
             let encoded = response
                 .get("dataBase64")
                 .and_then(Value::as_str)
@@ -276,6 +642,122 @@ mod windows_host {
             let count = bytes.len().min(buffer.len());
             buffer[..count].copy_from_slice(&bytes[..count]);
             Ok(count as u32)
+        }
+
+        fn write(
+            &self,
+            context: &Self::FileContext,
+            buffer: &[u8],
+            offset: u64,
+            write_to_eof: bool,
+            constrained_io: bool,
+            file_info: &mut FileInfo,
+        ) -> winfsp::Result<u32> {
+            let staged = context
+                .staged
+                .as_ref()
+                .ok_or_else(|| FspError::NTSTATUS(STATUS_ACCESS_DENIED_I32))?;
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&staged.record.local_path)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            let current_size = file
+                .metadata()
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?
+                .len();
+            let write_offset = if write_to_eof {
+                current_size
+            } else {
+                offset
+            };
+            let write_len = if constrained_io {
+                current_size.saturating_sub(write_offset).min(buffer.len() as u64) as usize
+            } else {
+                buffer.len()
+            };
+            if write_len == 0 {
+                *file_info = Self::staged_file_info(Path::new(&staged.record.local_path))?;
+                return Ok(0);
+            }
+            file.seek(SeekFrom::Start(write_offset))
+                .and_then(|_| file.write_all(&buffer[..write_len]))
+                .and_then(|_| file.flush())
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            *file_info = Self::staged_file_info(Path::new(&staged.record.local_path))?;
+            Ok(write_len as u32)
+        }
+
+        fn set_file_size(
+            &self,
+            context: &Self::FileContext,
+            new_size: u64,
+            _set_allocation_size: bool,
+            file_info: &mut FileInfo,
+        ) -> winfsp::Result<()> {
+            let staged = context
+                .staged
+                .as_ref()
+                .ok_or_else(|| FspError::NTSTATUS(STATUS_ACCESS_DENIED_I32))?;
+            OpenOptions::new()
+                .write(true)
+                .open(&staged.record.local_path)
+                .and_then(|file| file.set_len(new_size))
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            *file_info = Self::staged_file_info(Path::new(&staged.record.local_path))?;
+            Ok(())
+        }
+
+        fn overwrite(
+            &self,
+            context: &Self::FileContext,
+            _file_attributes: u32,
+            _replace_file_attributes: bool,
+            allocation_size: u64,
+            _extra_buffer: Option<&[u8]>,
+            file_info: &mut FileInfo,
+        ) -> winfsp::Result<()> {
+            let staged = context
+                .staged
+                .as_ref()
+                .ok_or_else(|| FspError::NTSTATUS(STATUS_ACCESS_DENIED_I32))?;
+            OpenOptions::new()
+                .write(true)
+                .open(&staged.record.local_path)
+                .and_then(|file| file.set_len(allocation_size))
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            *file_info = Self::staged_file_info(Path::new(&staged.record.local_path))?;
+            Ok(())
+        }
+
+        fn flush(
+            &self,
+            context: Option<&Self::FileContext>,
+            file_info: &mut FileInfo,
+        ) -> winfsp::Result<()> {
+            let Some(context) = context else {
+                return Ok(());
+            };
+            let Some(staged) = &context.staged else {
+                *file_info = self.file_info(&context.path)?;
+                return Ok(());
+            };
+            let updated = self.refresh_stage_record(staged)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&updated.local_path)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            file.sync_all()
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+
+            // This only acknowledges that the durable local write-back copy
+            // was accepted into TeleDrive's persistent upload queue. Telegram
+            // upload and index commit continue asynchronously; the stage is
+            // removed only after both have succeeded.
+            self.broker.stage(&updated)?;
+            *file_info = Self::staged_file_info(Path::new(&updated.local_path))?;
+            Ok(())
         }
 
         fn read_directory(
@@ -332,8 +814,8 @@ mod windows_host {
         }
 
         fn get_volume_info(&self, volume_info: &mut VolumeInfo) -> winfsp::Result<()> {
-            // TeleDrive is unbounded from the UI perspective. Report a large
-            // virtual capacity; this is not a block device or local disk quota.
+            // The reported capacity is virtual; staged dirty data consumes local
+            // disk space and Telegram's own limits still apply.
             volume_info.total_size = 1u64 << 50;
             volume_info.free_size = volume_info.total_size;
             volume_info.set_volume_label(OsStr::new("TeleDrive"));
@@ -364,7 +846,7 @@ mod windows_host {
     ) -> Result<String, String> {
         let mount_point = requested.unwrap_or_else(|| "T:".to_string());
         if !mount_point.eq_ignore_ascii_case("T:") {
-            return Err("This preview supports T: only; choose another unused letter only after the mount-point safety check is implemented.".to_string());
+            return Err("This build supports T: only; choose another unused letter only after the mount-point safety check is implemented.".to_string());
         }
 
         let mut guard = state
@@ -376,11 +858,12 @@ mod windows_host {
 
         let _init =
             winfsp::winfsp_init().map_err(|e| format!("WinFsp initialization failed: {e}"))?;
+        let staging_root = super::application_staging_root(&app)?;
         let broker = Arc::new(RequestBroker::new(app));
         let mut volume = VolumeParams::new();
         volume
             .filesystem_name("TeleDrive")
-            .read_only_volume(true)
+            .read_only_volume(false)
             .unicode_on_disk(true)
             .case_preserved_names(true)
             .case_sensitive_search(false);
@@ -389,6 +872,7 @@ mod windows_host {
             volume,
             TeleDriveFileSystem {
                 broker: Arc::clone(&broker),
+                staging_root,
             },
         )
         .map_err(|e| format!("Failed to create WinFsp host: {e}"))?;
@@ -487,9 +971,9 @@ pub fn get_winfsp_drive_status(state: tauri::State<'_, WinFspMountState>) -> Win
             runtime_initialized,
             mounted,
             mount_point,
-            read_only: true,
+            read_only: false,
             phase: if mounted {
-                "remote-catalog-mounted"
+                "read-write-remote-catalog-mounted"
             } else if runtime_initialized {
                 "winfsp-ready-remote-not-mounted"
             } else if installed {
@@ -530,8 +1014,8 @@ pub fn start_winfsp_remote_mount(
             runtime_initialized: true,
             mounted: true,
             mount_point: Some(mounted_at),
-            read_only: true,
-            phase: "read-only-remote-catalog-mounted",
+            read_only: false,
+            phase: "read-write-writeback-drive-mounted",
         });
     }
 
@@ -604,7 +1088,7 @@ pub fn normalize_catalog_path(input: &str) -> Result<String, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_catalog_path;
+    use super::{normalize_catalog_path, valid_stage_id};
 
     #[test]
     fn normalizes_separators_and_dot_components() {
@@ -636,5 +1120,12 @@ mod tests {
     #[test]
     fn rejects_control_characters() {
         assert!(normalize_catalog_path("folder/\nfile").is_err());
+    }
+
+    #[test]
+    fn accepts_only_safe_stage_identifiers() {
+        assert!(valid_stage_id("stage-123-7"));
+        assert!(!valid_stage_id("../stage"));
+        assert!(!valid_stage_id("stage/evil"));
     }
 }
