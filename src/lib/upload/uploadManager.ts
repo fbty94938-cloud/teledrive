@@ -1055,9 +1055,10 @@ export function recoverPendingWinFspWrites(): Promise<number> {
     const { phoneNumber } = useAuthStore.getState();
     let activeChannelId: string | null = null;
     if (phoneNumber) {
+      // Never fall back to the global vault key while an account is selected:
+      // that key may still reference another account's storage channel.
       activeChannelId = await getSecret(channelIdKey(phoneNumber)).catch(() => null);
-    }
-    if (!activeChannelId) {
+    } else {
       activeChannelId = await getSecret(VAULT_KEY_CHANNEL_ID).catch(() => null);
     }
     if (!activeChannelId) {
