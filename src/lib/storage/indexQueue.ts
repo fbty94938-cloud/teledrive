@@ -253,7 +253,7 @@ function readIndexCommitJournal(channelId: string): IndexCommitJournal | null {
       typeof value.transactionId !== "string" ||
       value.transactionId.length < 8 ||
       typeof value.snapshotFingerprint !== "string" ||
-      !/^\\d+:[0-9a-f]{16}$/.test(value.snapshotFingerprint) ||
+      ! /^\d+:[0-9a-f]{16}$/.test(value.snapshotFingerprint) ||
       !Array.isArray(value.baseIds) ||
       !value.baseIds.every((id) => Number.isSafeInteger(id) && id > 0) ||
       !Number.isSafeInteger(value.baseEpoch) ||
@@ -273,7 +273,7 @@ function readIndexCommitJournal(channelId: string): IndexCommitJournal | null {
     const chunkIds: Record<string, number> = {};
     for (const [index, id] of Object.entries(value.chunkIds)) {
       if (
-        !/^\\d+$/.test(index) ||
+        ! /^\d+$/.test(index) ||
         Number(index) >= value.totalChunks! ||
         !Number.isSafeInteger(id) ||
         id <= 0
