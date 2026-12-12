@@ -1132,7 +1132,7 @@ mod windows_host {
                         // Flush may happen while Explorer is still writing. On
                         // transport failure the durable stage is retained and
                         // startup recovery will queue it again.
-                        if let Err(error) = self.broker.stage(&updated.record) {
+                        if let Err(error) = self.broker.stage(&updated) {
                             self.broker.report_writeback_error(
                                 &updated,
                                 format!("Could not enqueue staged write-back: {error:?}"),
