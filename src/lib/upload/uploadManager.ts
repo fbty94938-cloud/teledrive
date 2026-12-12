@@ -149,7 +149,11 @@ export function scheduleUploadIndexSave(channelId: string, immediate = false): v
  * Prevents race conditions where concurrent uploads finish around the same millisecond
  * and overwrite each other's optimistic state array.
  */
-async function commitUploadedFileToStore(channelId: string, newFile: TeleFile): Promise<TeleFile[]> {
+async function commitUploadedFileToStore(
+  channelId: string,
+  newFile: TeleFile,
+  replaceExisting = false,
+): Promise<TeleFile[]> {
   return new Promise<TeleFile[]>((resolve, reject) => {
     uploadCommitChain = uploadCommitChain
       .catch(() => {})
@@ -167,12 +171,22 @@ async function commitUploadedFileToStore(channelId: string, newFile: TeleFile): 
             }
           }
 
-          // Build optimistic state, avoiding duplicates by id and messageId
-          const baseFiles = existingFiles.filter(
-            (f) =>
-              f.id !== newFile.id &&
-              (!f.messageId || !newFile.messageId || Number(f.messageId) !== Number(newFile.messageId))
-          );
+          // Build optimistic state, replacing the exact virtual path for T:
+          // write-back jobs while retaining normal duplicate-by-id/message semantics.
+          const targetPath = normalizeFolderFullPath(newFile.folderPath, newFile.name)
+            .normalize("NFC")
+            .toLocaleLowerCase("en-US");
+          const baseFiles = existingFiles.filter((f) => {
+            if (
+              f.id === newFile.id ||
+              (f.messageId && newFile.messageId && Number(f.messageId) === Number(newFile.messageId))
+            ) return false;
+            if (!replaceExisting) return true;
+            const existingPath = normalizeFolderFullPath(f.folderPath, f.name)
+              .normalize("NFC")
+              .toLocaleLowerCase("en-US");
+            return existingPath !== targetPath;
+          });
           const rawFiles = [...baseFiles, newFile];
 
           // Reconstruct parent virtual folders dynamically for any user folder path so they exist in the file tree
@@ -196,6 +210,35 @@ async function commitUploadedFileToStore(channelId: string, newFile: TeleFile): 
 export const SMALL_UPLOAD_BATCH_MAX_BYTES = 2 * 1024 * 1024;
 export const MAX_CONCURRENT_SMALL_UPLOADS = 4;
 export const MAX_CONCURRENT_LARGE_UPLOADS = 2;
+
+/** Stable, fair ordering: T: write-back jobs first, then ordinary queue order. */
+export function prioritizePendingUploads(
+  items: UploadItem[],
+  nowMs = Date.now(),
+): UploadItem[] {
+  return items
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) =>
+      item.status === "pending" &&
+      (!item.nextAttemptAt || item.nextAttemptAt <= nowMs)
+    )
+    .sort((a, b) => {
+      const priority = Number(b.item.priority === "foreground") - Number(a.item.priority === "foreground");
+      return priority || a.index - b.index;
+    })
+    .map(({ item }) => item);
+}
+
+/** Milliseconds until the next deferred retry, or null when none is scheduled. */
+export function nextDeferredUploadRetryMs(
+  items: UploadItem[],
+  nowMs = Date.now(),
+): number | null {
+  const next = items
+    .filter((item) => item.status === "pending" && (item.nextAttemptAt ?? 0) > nowMs)
+    .reduce((value, item) => Math.min(value, item.nextAttemptAt!), Number.POSITIVE_INFINITY);
+  return Number.isFinite(next) ? Math.max(250, next - nowMs) : null;
+}
 
 let isProcessing = false;
 let queueRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -250,7 +293,9 @@ export async function processQueue(): Promise<void> {
     const { uploadQueue, updateQueueItem, bootstrapComplete } =
       useFileStore.getState();
 
-    const pendingItems = uploadQueue.filter((item) => item.status === "pending");
+    const allPendingItems = uploadQueue.filter((item) => item.status === "pending");
+    const pendingItems = prioritizePendingUploads(allPendingItems);
+    const deferredRetryMs = nextDeferredUploadRetryMs(allPendingItems);
     const uploadingItems = uploadQueue.filter((item) => item.status === "uploading");
 
     // Never start uploads onto an unknown index. Items stay `pending`; the
@@ -278,6 +323,8 @@ export async function processQueue(): Promise<void> {
       isProcessing = false;
       if (pendingItems.length > 0) {
         scheduleQueueRetry(3000);
+      } else if (deferredRetryMs !== null) {
+        scheduleQueueRetry(deferredRetryMs);
       }
       return;
     }
@@ -421,7 +468,15 @@ export async function processQueue(): Promise<void> {
             );
 
             if (match?.kind === "exact_in_folder") {
-              updateQueueItem(item.id, { status: "done", progress: 100 });
+              // For a T: write-back stage, the remote bytes already exist.
+              // Flush the current catalog before deleting its durable local copy.
+              if (item.winfspStageId) {
+                await enqueueSave(activeChannelId, useFileStore.getState().files);
+                await invoke("complete_winfsp_staged_write", {
+                  stageId: item.winfspStageId,
+                });
+              }
+              updateQueueItem(item.id, { status: "done", progress: 100, nextAttemptAt: undefined });
               toast.info(
                 i18n.t("messages:upload.duplicateSkipped", {
                   name: item.name,
@@ -479,7 +534,7 @@ export async function processQueue(): Promise<void> {
               sourceKey,
             });
             const wantHashInUpload =
-              !preHash && item.size <= MANUAL_UPLOAD_HASH_CAP_BYTES;
+              !preHash && (Boolean(item.winfspStageId) || item.size <= MANUAL_UPLOAD_HASH_CAP_BYTES);
 
             const uploadResult = await uploadFileToTelegram(
               activeChannelId,
@@ -585,7 +640,11 @@ export async function processQueue(): Promise<void> {
           // a retry would upload the same bytes again.
           let optimisticFiles: TeleFile[] = [];
           try {
-            optimisticFiles = await commitUploadedFileToStore(activeChannelId, newFile);
+            optimisticFiles = await commitUploadedFileToStore(
+              activeChannelId,
+              newFile,
+              item.replaceExisting === true,
+            );
           } catch (indexErr: any) {
             logger.error(`Store commit error for ${item.name}:`, indexErr);
             await invoke("log_vault_state", {
@@ -610,7 +669,21 @@ export async function processQueue(): Promise<void> {
             }
           }
 
-          updateQueueItem(item.id, { status: "done", progress: 100 });
+          if (item.winfspStageId) {
+            // The staged file is the durable local copy. Do not remove it until
+            // the remote catalog transaction has acknowledged this exact file.
+            await enqueueSave(activeChannelId, useFileStore.getState().files);
+            await invoke("complete_winfsp_staged_write", {
+              stageId: item.winfspStageId,
+            });
+          }
+
+          updateQueueItem(item.id, {
+            status: "done",
+            progress: 100,
+            nextAttemptAt: undefined,
+            error: undefined,
+          });
           useSupportStore.getState().incrementUploadCount();
           toast.success(i18n.t("messages:upload.success", { name: item.name }));
 
@@ -626,11 +699,26 @@ export async function processQueue(): Promise<void> {
           await invoke("log_vault_state", {
             state: `UPLOAD_ERR: ${item.name} size=${item.size} err=${err?.message || JSON.stringify(err)}\nStack: ${err?.stack || "no_stack"}`
           }).catch(() => {});
-          updateQueueItem(item.id, {
-            status: "error",
-            error: err.message || i18n.t("messages:upload.failedFallback"),
-          });
-          toast.error(i18n.t("messages:upload.failed", { name: item.name, message: err.message || i18n.t("messages:common.unknownError") }));
+          if (item.winfspStageId) {
+            const retryCount = (item.retryCount ?? 0) + 1;
+            const delayMs = Math.min(5 * 60_000, 1_000 * (2 ** Math.min(retryCount - 1, 8)));
+            updateQueueItem(item.id, {
+              status: "pending",
+              retryCount,
+              nextAttemptAt: Date.now() + delayMs,
+              error: `Write-back retained locally; retry ${retryCount} in ${Math.ceil(delayMs / 1000)}s: ${err.message || "upload/index unavailable"}`,
+            });
+            scheduleQueueRetry(delayMs);
+            await invoke("log_vault_state", {
+              state: `WINFSP_WRITEBACK_RETRY stage=${item.winfspStageId} attempt=${retryCount} delayMs=${delayMs} reason=${err?.message ?? err}`,
+            }).catch(() => {});
+          } else {
+            updateQueueItem(item.id, {
+              status: "error",
+              error: err.message || i18n.t("messages:upload.failedFallback"),
+            });
+            toast.error(i18n.t("messages:upload.failed", { name: item.name, message: err.message || i18n.t("messages:common.unknownError") }));
+          }
         } finally {
           // Re-trigger processQueue to pull the next pending items
           void processQueue();
