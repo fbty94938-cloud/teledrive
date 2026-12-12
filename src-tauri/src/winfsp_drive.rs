@@ -32,6 +32,8 @@ pub struct WinFspRequest {
     pub size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_path: Option<String>,
+    #[serde(default)]
+    pub replace_if_exists: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,7 +94,7 @@ pub fn list_winfsp_pending_writes(app: tauri::AppHandle) -> Result<Vec<WinFspSta
             Ok(bytes) => bytes,
             Err(_) => continue,
         };
-        let mut record: WinFspStagedWrite = match serde_json::from_slice(&bytes) {
+        let mut record: WinFspStagedWrite = match serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
             Ok(record) => record,
             Err(_) => continue,
         };
@@ -444,7 +446,7 @@ mod windows_host {
                     Ok(bytes) => bytes,
                     Err(_) => continue,
                 };
-                let record: WinFspStagedWrite = match serde_json::from_slice(&bytes) {
+                let record: WinFspStagedWrite = match serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
                     Ok(record) if valid_stage_id(&record.stage_id) => record,
                     _ => continue,
                 };
@@ -534,7 +536,7 @@ mod windows_host {
                     Ok(bytes) => bytes,
                     Err(_) => continue,
                 };
-                let record: WinFspStagedWrite = match serde_json::from_slice(&bytes) {
+                let record: WinFspStagedWrite = match serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
                     Ok(record) => record,
                     Err(_) => continue,
                 };
@@ -934,7 +936,7 @@ mod windows_host {
             let new_path = Self::relative_path(new_file_name)?;
             if let Some(staged) = &context.staged {
                 let updated = self.update_staged_path(staged, &new_path)?;
-                self.broker.stage(&updated)?;
+                self.broker.stage(&updated.record)?;
             } else {
                 self.broker
                     .request_rename(&old_path, &new_path, replace_if_exists)?;
