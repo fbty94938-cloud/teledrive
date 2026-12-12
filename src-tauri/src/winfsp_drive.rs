@@ -589,7 +589,12 @@ mod windows_host {
             {
                 let entry = entry.map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
                 let path = entry.path();
-                if path.file_name().and_then(|value| value.to_str()).map(|name| name.starts_with("op-")) != Some(true) {
+                if path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .map(|name| name.starts_with("op-"))
+                    != Some(true)
+                {
                     continue;
                 }
                 let bytes = match fs::read(&path) {
@@ -599,7 +604,11 @@ mod windows_host {
                 if let Ok(operation) = serde_json::from_slice::<WinFspPendingOperation>(&bytes) {
                     if operation.operation == "delete" {
                         pending_delete_paths.insert(
-                            operation.relative_path.replace('\\', "/").trim_matches('/').to_ascii_lowercase()
+                            operation
+                                .relative_path
+                                .replace('\\', "/")
+                                .trim_matches('/')
+                                .to_ascii_lowercase()
                         );
                     }
                 }
@@ -710,7 +719,9 @@ mod windows_host {
                 updated_at: epoch,
             };
             let target = self.operation_record_path(&operation_id);
-            let temp = self.staging_root.join(format!("op-{operation_id}.json.tmp"));
+            let temp = self
+                .staging_root
+                .join(format!("op-{operation_id}.json.tmp"));
             let bytes = serde_json::to_vec(&record)
                 .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
             fs::write(&temp, bytes).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
@@ -730,7 +741,11 @@ mod windows_host {
             Ok(())
         }
 
-        fn create_stage(&self, relative_path: &str, was_remote: bool) -> winfsp::Result<StagedFile> {
+        fn create_stage(
+            &self,
+            relative_path: &str,
+            was_remote: bool,
+        ) -> winfsp::Result<StagedFile> {
             let stage_id = Self::make_stage_id();
             let staged_path = self.stage_data_path(&stage_id);
             OpenOptions::new()
