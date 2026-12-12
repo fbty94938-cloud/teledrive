@@ -81,6 +81,7 @@ let catalogIndex: CatalogIndex | null = null;
 const pendingStagesByPath = new Map<string, WinFspStagedWriteInput>();
 const pendingDeletePaths = new Set<string>();
 const pendingDirectoriesByPath = new Map<string, string>();
+const pendingRenamesBySource = new Map<string, { oldPath: string; newPath: string }>();
 let pendingOperationRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingOperationRetryDelayMs = 2_000;
 
@@ -259,25 +260,50 @@ function getCatalogIndex(): CatalogIndex {
     for (const file of state.files) {
       if (file.trashed || file.archived) continue;
 
-      const fullPathKey = pathKey(normalizeFolderFullPath(file.folderPath, file.name));
-      if (isPendingDeletedPath(fullPathKey)) continue;
-      const previous = byPath.get(fullPathKey);
-      if (!previous || (file.uploadedAt ?? 0) >= (previous.uploadedAt ?? 0)) {
-        byPath.set(fullPathKey, file);
+      const sourcePath = normalizeFolderFullPath(file.folderPath, file.name);
+      const sourcePathKey = pathKey(sourcePath);
+      if (isPendingDeletedPath(sourcePathKey)) continue;
+
+      // Project a journaled rename onto the cached catalog immediately. The
+      // remote metadata transaction can retry in the background without making
+      // Explorer show the old name or lose access to the file.
+      let visiblePath = sourcePath;
+      for (const [oldPathKey, rename] of pendingRenamesBySource) {
+        if (sourcePathKey === oldPathKey) {
+          visiblePath = rename.newPath;
+          break;
+        }
+        if (sourcePathKey.startsWith(oldPathKey + "/")) {
+          visiblePath = normalizeFolderPath(rename.newPath + sourcePath.slice(rename.oldPath.length));
+          break;
+        }
       }
 
-      const parentKey = pathKey(file.folderPath);
+      const visibleParts = visiblePath.replace(/^\/+/, "").split("/").filter(Boolean);
+      const visibleName = visibleParts.pop();
+      if (!visibleName) continue;
+      const visibleParent = normalizeFolderPath(
+        visibleParts.length ? `/${visibleParts.join("/")}` : "/",
+      );
+      const visibleFile = { ...file, name: visibleName, folderPath: visibleParent };
+      const visiblePathKey = pathKey(visiblePath);
+      const previous = byPath.get(visiblePathKey);
+      if (!previous || (file.uploadedAt ?? 0) >= (previous.uploadedAt ?? 0)) {
+        byPath.set(visiblePathKey, visibleFile);
+      }
+
+      const parentKey = pathKey(visibleParent);
       let childMap = childrenByParent.get(parentKey);
       if (!childMap) {
         childMap = new Map();
         childrenByParent.set(parentKey, childMap);
       }
-      const nameKey = file.name.normalize("NFC").toLocaleLowerCase("en-US");
+      const nameKey = visibleName.normalize("NFC").toLocaleLowerCase("en-US");
       const previousChild = childMap.get(nameKey);
       if (!previousChild || (file.uploadedAt ?? 0) >= previousChild.uploadedAt) {
         childMap.set(nameKey, {
           entry: {
-            name: file.name,
+            name: visibleName,
             isDirectory: isFolder(file),
             size: isFolder(file) ? 0 : Math.max(0, Number(file.size) || 0),
           },
@@ -548,7 +574,19 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
         : undefined;
 
       if (remoteBacked) {
-        await renameCatalogPath(request.path, request.newPath, request.replaceIfExists === true);
+        const oldPath = catalogPath(request.path);
+        pendingRenamesBySource.set(pathKey(oldPath), {
+          oldPath,
+          newPath: catalogPath(request.newPath),
+        });
+        indexedFiles = null;
+        catalogIndex = null;
+        try {
+          await renameCatalogPath(request.path, request.newPath, request.replaceIfExists === true);
+        } catch (error) {
+          schedulePendingOperationRetry();
+          throw error;
+        }
       } else {
         // A newly-created local T: file may be renamed before its first
         // Telegram upload. Its native sidecar + upload-queue path are the
@@ -580,6 +618,9 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
         await invoke("complete_winfsp_pending_operation", {
           operationId: request.operationId,
         });
+      }
+      if (remoteBacked) {
+        pendingRenamesBySource.delete(pathKey(catalogPath(request.path)));
       }
       const oldPendingDirectoryKey = pathKey(catalogPath(request.path));
       const pendingDirectory = pendingDirectoriesByPath.get(oldPendingDirectoryKey);
@@ -663,6 +704,18 @@ export async function recoverPendingWinFspOperations(): Promise<number> {
           pathKey(catalogPath(operation.relativePath)),
           catalogPath(operation.relativePath),
         );
+      } else if (operation.operation === "rename" && operation.newPath) {
+        const oldPath = catalogPath(operation.relativePath);
+        pendingRenamesBySource.set(pathKey(oldPath), {
+          oldPath,
+          newPath: catalogPath(operation.newPath),
+        });
+        indexedFiles = null;
+        catalogIndex = null;
+      } else if (operation.operation === "delete") {
+        pendingDeletePaths.add(pathKey(catalogPath(operation.relativePath)));
+        indexedFiles = null;
+        catalogIndex = null;
       }
     }
   }
