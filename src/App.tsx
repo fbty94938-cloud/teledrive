@@ -45,6 +45,7 @@ import { isWebRuntime } from "./lib/runtime/bridge";
 import {
   listenForWinFspRequests,
   recoverPendingWinFspOperations,
+  recoverWinFspInterruptedStages,
 } from "./lib/winfspBridge";
 import {
   initializePersistentUploadQueue,
@@ -300,6 +301,10 @@ function App() {
         }
 
         await listenForWinFspRequests();
+        // No Windows writer handle survives a previous TeleDrive process.
+        // Sync and release any interrupted local stages before resuming their
+        // uploads; an unfinished write is never discarded on startup.
+        await recoverWinFspInterruptedStages();
         await recoverPendingWinFspWrites(true);
         // Replay the native rename/delete/mkdir journal before exposing T:.
         // Failures remain journaled and the bridge retries them in the background.
