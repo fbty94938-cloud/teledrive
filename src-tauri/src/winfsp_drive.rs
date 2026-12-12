@@ -1157,29 +1157,39 @@ mod windows_host {
                             );
                             return;
                         }
-                        if !updated.record.ready_for_upload {
+                        if !updated.materialization_complete {
                             self.broker.report_writeback_error(
-                                &updated.record,
+                                &updated,
                                 "Existing remote file is not fully materialized; local stage retained.".to_string(),
                             );
                             return;
                         }
-                        if updated.record.remote_path.as_deref()
-                            .is_some_and(|remote_path| remote_path != updated.record.relative_path)
+                        if updated.remote_path.as_deref()
+                            .is_some_and(|remote_path| remote_path != updated.relative_path)
                         {
                             self.broker.report_writeback_error(
-                                &updated.record,
+                                &updated,
                                 "Remote rename is pending reconciliation; the local staged copy was retained.".to_string(),
                             );
                             return;
                         }
-                        // Upload only after all Windows handles are cleaned up. A
-                        // Flush may happen while Explorer is still writing. On
-                        // transport failure the durable stage is retained and
-                        // startup recovery will queue it again.
-                        if let Err(error) = self.broker.stage(&updated) {
+                        // Cleanup releases the process lease only after the
+                        // local bytes are flushed. If the Telegram upload fails,
+                        // startup can safely restore this finalized stage.
+                        let mut completed = updated.clone();
+                        completed.ready_for_upload = true;
+                        completed.writer_pid = None;
+                        completed.materialization_complete = true;
+                        if let Err(error) = self.persist_stage_record(&completed) {
                             self.broker.report_writeback_error(
                                 &updated,
+                                format!("Could not finalize staged write-back journal: {error:?}"),
+                            );
+                            return;
+                        }
+                        if let Err(error) = self.broker.stage(&completed) {
+                            self.broker.report_writeback_error(
+                                &completed,
                                 format!("Could not enqueue staged write-back: {error:?}"),
                             );
                         }
