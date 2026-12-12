@@ -73,7 +73,6 @@ import { logVaultState } from "@/lib/runtime/bridge";
 import { isHardError, isTransientError, parseFloodWaitSeconds } from "../telegram/rateLimit";
 import { isIndexReady, waitForIndexReady } from "../telegram/indexReadiness";
 import { folderIdForPath, reconstructMissingFolders } from "../storage/metadataStore";
-import { isChannelQueueRateLimited } from "../storage/indexQueue";
 import {
   isTelegramFloodWaitActive,
   recordTelegramFloodWait,
@@ -113,8 +112,9 @@ export function resetBackupFloodWaitStateForTests(): void {
 }
 
 function isBackupTelegramPaused(channelId: string): boolean {
-  return isChannelQueueRateLimited(channelId) ||
-    isTelegramFloodWaitActive(channelId);
+  // Catalog-only cooldowns are handled by the durable index queue. Only
+  // transfer-specific and unclassified/global FloodWaits pause file traffic.
+  return isTelegramFloodWaitActive(channelId, "transfer");
 }
 
 /** Wait without owning a Telegram scheduler slot until persisted cooldowns clear. */
@@ -159,8 +159,8 @@ async function withBackupTelegramRequest<T>(
   }
 }
 
-function recordBackupFloodWait(channelId: string, seconds: number): number {
-  return recordTelegramFloodWait(channelId, seconds);
+function recordBackupFloodWait(channelId: string, seconds: number, cause?: unknown): number {
+  return recordTelegramFloodWait(channelId, seconds, cause);
 }
 
 /**
@@ -926,9 +926,9 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
   let fatalRunError = false;
 
   // Recheck at the actual file-send boundary as well as before workers claim
-  // work. A worker may spend time hashing/comparing a file while another
-  // worker's catalog commit enters FLOOD_WAIT.
-  const waitForCatalogQueue = async (): Promise<boolean> => {
+  // work. A worker may spend time hashing/comparing a file while a transfer
+  // or unclassified/global request enters FLOOD_WAIT.
+  const waitForTransferCooldown = async (): Promise<boolean> => {
     while (
       isBackupTelegramPaused(channelId) &&
       !opts.signal?.aborted &&
@@ -939,9 +939,9 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
     return !opts.signal?.aborted && !stopSchedulingFiles;
   };
 
-  // Gate every MTProto part/finalize request from files that were already
-  // running when either the catalog or an upload part received FLOOD_WAIT.
-  const waitForCatalogTelegramRequest = async (): Promise<void> => {
+  // Gate every MTProto part/finalize request from files already running
+  // when a transfer-specific or unclassified/global FLOOD_WAIT is received.
+  const waitForTransferRequest = async (): Promise<void> => {
     while (isBackupTelegramPaused(channelId) && !opts.signal?.aborted) {
       await interruptibleSleep(250, opts.signal, true);
     }
@@ -1031,7 +1031,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
     });
 
     while (!opts.signal?.aborted) {
-      if (!(await waitForCatalogQueue())) return;
+      if (!(await waitForTransferCooldown())) return;
       try {
         opts.onProgress?.({ uploaded: filesUploaded + filesSkipped, total: totalToUpload, currentFile: target.fileName });
         const upload = await uploadFileToTelegram(
@@ -1043,7 +1043,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
           (sent, total) => useBackupProgressStore.getState().setTransfer(sent, total),
           (e) => {
             if (e.floodSeconds !== null) {
-              recordBackupFloodWait(channelId, e.floodSeconds);
+              recordBackupFloodWait(channelId, e.floodSeconds, e.error);
             }
             backupPacer.noteFloodWait(e.floodSeconds);
             useBackupProgressStore.getState().setRetry({
@@ -1060,7 +1060,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
             backupUploadId,
             retainCheckpoint: true,
             signal: opts.signal,
-            waitForTelegramUploadPermit: waitForCatalogTelegramRequest,
+            waitForTelegramUploadPermit: waitForTransferRequest,
             isTelegramUploadPermitted: () => !isBackupTelegramPaused(channelId),
           },
         );
@@ -1156,8 +1156,8 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
           // onRetry callback normally records FloodWaits, but its last exhausted
           // retry does not call onRetry before throwing; this catch is the
           // authoritative fallback for that path.
-          const until = recordBackupFloodWait(channelId, floodSeconds);
-          logger.warn(`[backup.runner] Telegram asked to wait ${floodSeconds}s; pausing all backup traffic until ${new Date(until).toISOString()}`);
+          const until = recordBackupFloodWait(channelId, floodSeconds, err);
+          logger.warn(`[backup.runner] Telegram asked to wait ${floodSeconds}s; pausing backup transfers until ${new Date(until).toISOString()}`);
           useBackupProgressStore.getState().setWaitingUntil(until);
           await interruptibleSleep(until - Date.now(), opts.signal);
           useBackupProgressStore.getState().setWaitingUntil(null);
@@ -1199,12 +1199,10 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
         return;
       }
 
-      // The catalog writer and file uploader share Telegram's account/channel
-      // send limits. If the catalog writer receives FLOOD_WAIT, do not keep
-      // starting more document sends during that server-mandated cooldown.
-      // Let the serialized index queue retry its latest coalesced snapshot;
-      // once it commits and clears its retry state, file workers resume.
-      if (!(await waitForCatalogQueue())) return;
+      // Catalog persistence has its own durable queue and cooldown. Do not
+      // let a catalog-only FloodWait stop independent file-part transfers;
+      // transfer-specific and unknown/global deadlines are still enforced.
+      if (!(await waitForTransferCooldown())) return;
 
       const index = nextFileIndex++;
       if (index >= totalToUpload) return;
