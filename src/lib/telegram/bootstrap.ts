@@ -304,26 +304,30 @@ async function bootstrapTeleDriveInner(
   try {
     let recentMessages: any[] = [];
     try {
-      recentMessages = await withTimeout(
-        withTelegramChannelRequest(channelId, "background", () =>
+      recentMessages = await withTelegramChannelRequest(
+        channelId,
+        "background",
+        () => withTimeout(
           getReadyTelegramClient().then((activeClient) =>
             activeClient.getMessages(channelId, { limit: 400 })
           ),
+          12000,
+          "client.getMessages(orphan scan)",
         ),
-        12000,
-        "client.getMessages(orphan scan)"
       );
     } catch (fetchErr: any) {
       logger.warn("[bootstrap] Standard orphan scan timed out, attempting fast fallback:", fetchErr);
       try {
-        recentMessages = await withTimeout(
-          withTelegramChannelRequest(channelId, "background", () =>
+        recentMessages = await withTelegramChannelRequest(
+          channelId,
+          "background",
+          () => withTimeout(
             getReadyTelegramClient().then((activeClient) =>
               activeClient.getMessages(channelId, { limit: 150 })
             ),
-            ),
-          5000,
-          "client.getMessages(orphan fallback)"
+            5000,
+            "client.getMessages(orphan fallback)",
+          ),
         );
       } catch {
         recentMessages = [];
