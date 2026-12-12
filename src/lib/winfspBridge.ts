@@ -14,13 +14,21 @@ import {
   StreamDecryptor,
 } from "@/lib/secure/e2ee";
 import { isWebRuntime } from "@/lib/runtime/bridge";
+import { enqueueWinFspStagedWrite, createWinFspDirectory, type WinFspStagedWriteInput } from "@/lib/upload/uploadManager";
+import { enqueueSave } from "@/lib/storage/indexQueue";
+import { useAuthStore } from "@/stores/authStore";
+import { getStorageChannelId } from "@/lib/telegram/channelManager";
 
 interface WinFspRequest {
   requestId: number;
-  operation: "stat" | "list" | "read";
+  operation: "stat" | "list" | "read" | "stage" | "mkdir" | "rename" | "delete";
   path: string;
   offset?: number;
   length?: number;
+  stageId?: string;
+  localPath?: string;
+  size?: number;
+  newPath?: string;
 }
 
 interface WinFspEntry {
@@ -51,6 +59,115 @@ interface CatalogIndex {
 
 let indexedFiles: TeleFile[] | null = null;
 let catalogIndex: CatalogIndex | null = null;
+const pendingStagesByPath = new Map<string, WinFspStagedWriteInput>();
+
+function stagedPathEntry(relativePath: string): WinFspStagedWriteInput | undefined {
+  return pendingStagesByPath.get(pathKey(catalogPath(relativePath)));
+}
+
+async function activeStorageChannelId(): Promise<string> {
+  const existing = useFileStore.getState().files.find((file) => file.channelId)?.channelId;
+  if (existing) return existing;
+  const phoneNumber = useAuthStore.getState().phoneNumber;
+  const channelId = await getStorageChannelId(phoneNumber);
+  if (!channelId) throw new Error("Telegram storage channel is not configured.");
+  return channelId;
+}
+
+function splitVirtualPath(fullPath: string): { name: string; folderPath: string } {
+  const parts = fullPath.replace(/^\/+/, "").split("/").filter(Boolean);
+  const name = parts.pop();
+  if (!name) throw new Error("The destination path must name a file or folder.");
+  return {
+    name,
+    folderPath: normalizeFolderPath(parts.length ? `/${parts.join("/")}` : "/"),
+  };
+}
+
+function scheduleCatalogSnapshot(files: TeleFile[], channelId: string): void {
+  useFileStore.getState().setFiles(files);
+  void enqueueSave(channelId, files).catch((error) => {
+    logger.warn("[WinFsp] Catalog mutation queued for retry:", error);
+  });
+}
+
+async function renameCatalogPath(oldRelativePath: string, newRelativePath: string): Promise<void> {
+  const state = useFileStore.getState();
+  if (state.indexLoadState !== "ready" || !state.bootstrapComplete) {
+    throw new Error("TeleDrive index is not ready for rename.");
+  }
+  const oldPath = catalogPath(oldRelativePath);
+  const newPath = catalogPath(newRelativePath);
+  if (oldPath === "/" || newPath === "/") throw new Error("Renaming the drive root is not allowed.");
+  const oldKey = pathKey(oldPath);
+  const newKey = pathKey(newPath);
+  const source = state.files.find((file) =>
+    pathKey(normalizeFolderFullPath(file.folderPath, file.name)) === oldKey && !file.trashed
+  );
+  if (!source) throw new Error("source not found");
+  const isDirectory = isFolder(source);
+  const sourcePrefix = oldKey + "/";
+  const destinationExists = state.files.some((file) => {
+    const key = pathKey(normalizeFolderFullPath(file.folderPath, file.name));
+    return !file.trashed && (key === newKey || (isDirectory && key.startsWith(newKey + "/")));
+  });
+  const oldPathFiles = state.files.filter((file) => {
+    const key = pathKey(normalizeFolderFullPath(file.folderPath, file.name));
+    return key === oldKey || (isDirectory && key.startsWith(sourcePrefix));
+  });
+  const replaceIfExists = false;
+  if (destinationExists && !replaceIfExists) {
+    throw new Error("destination already exists");
+  }
+  const movingIds = new Set(oldPathFiles.map((file) => file.id));
+  const channelId = await activeStorageChannelId();
+  const { name: destinationName, folderPath: destinationParent } = splitVirtualPath(newPath);
+  const next = state.files
+    .filter((file) => {
+      if (movingIds.has(file.id)) return true;
+      const key = pathKey(normalizeFolderFullPath(file.folderPath, file.name));
+      return !(key === newKey || (isDirectory && key.startsWith(newKey + "/")));
+    })
+    .map((file) => {
+      if (!movingIds.has(file.id)) return file;
+      const currentPath = normalizeFolderFullPath(file.folderPath, file.name);
+      const suffix = currentPath.slice(oldPath.length);
+      const target = normalizeFolderPath(newPath + suffix);
+      const parts = target.replace(/^\/+/, "").split("/").filter(Boolean);
+      const name = parts.pop()!;
+      return {
+        ...file,
+        name: currentPath === oldPath ? destinationName : name,
+        folderPath: currentPath === oldPath
+          ? destinationParent
+          : normalizeFolderPath(parts.length ? `/${parts.join("/")}` : "/"),
+      };
+    });
+  scheduleCatalogSnapshot(next, channelId);
+}
+
+async function trashCatalogPath(relativePath: string): Promise<void> {
+  const state = useFileStore.getState();
+  if (state.indexLoadState !== "ready" || !state.bootstrapComplete) {
+    throw new Error("TeleDrive index is not ready for deletion.");
+  }
+  const target = catalogPath(relativePath);
+  if (target === "/") throw new Error("Deleting the T: root is not allowed.");
+  const targetKey = pathKey(target);
+  const source = state.files.find((file) =>
+    pathKey(normalizeFolderFullPath(file.folderPath, file.name)) === targetKey && !file.trashed
+  );
+  if (!source) throw new Error("file not found");
+  const recursive = isFolder(source);
+  const next = state.files.map((file) => {
+    const key = pathKey(normalizeFolderFullPath(file.folderPath, file.name));
+    return key === targetKey || (recursive && key.startsWith(targetKey + "/"))
+      ? { ...file, trashed: true }
+      : file;
+  });
+  const channelId = await activeStorageChannelId();
+  scheduleCatalogSnapshot(next, channelId);
+}
 
 function getCatalogIndex(): CatalogIndex {
   const state = useFileStore.getState();
@@ -119,6 +236,10 @@ function statEntry(relativePath: string) {
   if (fullPath === "/") {
     return { exists: true, isDirectory: true, size: 0, indexNumber: 1 };
   }
+  const staged = stagedPathEntry(relativePath);
+  if (staged) {
+    return { exists: true, isDirectory: false, size: staged.size, indexNumber: 0, staged: true };
+  }
   const file = findEntry(relativePath);
   if (!file) return { exists: false, isDirectory: false, size: 0 };
   return {
@@ -134,7 +255,27 @@ function listDirectory(relativePath: string): { entries: WinFspEntry[] } {
   if (parent !== "/" && !statEntry(relativePath).isDirectory) {
     throw new Error("not a directory");
   }
-  const entries = getCatalogIndex().children.get(pathKey(parent)) ?? [];
+  const merged = new Map<string, WinFspEntry>();
+  for (const entry of getCatalogIndex().children.get(pathKey(parent)) ?? []) {
+    merged.set(entry.name.normalize("NFC").toLocaleLowerCase("en-US"), entry);
+  }
+  for (const staged of pendingStagesByPath.values()) {
+    const stagedFullPath = catalogPath(staged.relativePath);
+    const parts = stagedFullPath.replace(/^\/+/, "").split("/").filter(Boolean);
+    const name = parts.pop();
+    if (!name) continue;
+    const stagedParent = normalizeFolderPath(parts.length ? `/${parts.join("/")}` : "/");
+    if (pathKey(stagedParent) === pathKey(parent)) {
+      merged.set(name.normalize("NFC").toLocaleLowerCase("en-US"), {
+        name,
+        isDirectory: false,
+        size: staged.size,
+      });
+    }
+  }
+  const entries = Array.from(merged.values()).sort((a, b) =>
+    a.name.localeCompare(b.name, "en", { sensitivity: "base" })
+  );
   return { entries };
 }
 
@@ -205,9 +346,9 @@ async function readWireRange(
 }
 
 async function readFileRange(file: TeleFile, offset: number, requestedLength: number): Promise<Uint8Array> {
-  if (file.messageId <= 0) throw new Error("This catalog entry has no Telegram file message.");
   const plainSize = Math.max(0, Number(file.size) || 0);
-  if (offset >= plainSize || requestedLength <= 0) return new Uint8Array(0);
+  if (plainSize === 0 || offset >= plainSize || requestedLength <= 0) return new Uint8Array(0);
+  if (file.messageId <= 0) throw new Error("This catalog entry has no Telegram file message.");
   const length = Math.min(requestedLength, READ_CHUNK_BYTES, plainSize - offset);
   const { peer, segments } = await resolveDownloadSegments(file.channelId, file.messageId, {
     segments: file.segments,
@@ -257,6 +398,30 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
       const bytes = await readFileRange(entry, offset, length);
       return { dataBase64: bytesToBase64(bytes), bytesRead: bytes.length };
     }
+    case "stage": {
+      if (!request.stageId || !request.localPath || !Number.isFinite(request.size)) {
+        throw new Error("T: write-back stage metadata is incomplete.");
+      }
+      const stage: WinFspStagedWriteInput = {
+        stageId: request.stageId,
+        relativePath: request.path,
+        localPath: request.localPath,
+        size: Math.max(0, Number(request.size)),
+      };
+      pendingStagesByPath.set(pathKey(catalogPath(stage.relativePath)), stage);
+      enqueueWinFspStagedWrite(stage);
+      return { queued: true, stageId: stage.stageId };
+    }
+    case "mkdir":
+      await createWinFspDirectory(request.path);
+      return { created: true };
+    case "rename":
+      if (!request.newPath) throw new Error("T: rename destination is missing.");
+      await renameCatalogPath(request.path, request.newPath);
+      return { renamed: true };
+    case "delete":
+      await trashCatalogPath(request.path);
+      return { deleted: true };
     default:
       throw new Error(`Unsupported WinFsp operation: ${request.operation}`);
   }
@@ -268,28 +433,45 @@ export function listenForWinFspRequests(): Promise<() => void> {
   if (isWebRuntime()) return Promise.resolve(() => undefined);
   if (requestListenerPromise) return requestListenerPromise;
 
-  requestListenerPromise = listen<WinFspRequest>("winfsp-request", (event) => {
-    const request = event.payload;
-    void (async () => {
-      try {
-        const result = await handleRequest(request);
-        await invoke("respond_winfsp_request", {
-          requestId: request.requestId,
-          result,
-          error: null,
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        logger.warn("[WinFsp] Remote request failed:", request.operation, request.path, message);
-        await invoke("respond_winfsp_request", {
-          requestId: request.requestId,
-          result: null,
-          error: message,
-        }).catch((respondError) => {
-          logger.warn("[WinFsp] Could not return request error:", respondError);
-        });
+  requestListenerPromise = Promise.all([
+    listen<WinFspRequest>("winfsp-request", (event) => {
+      const request = event.payload;
+      void (async () => {
+        try {
+          const result = await handleRequest(request);
+          // requestId 0 is a best-effort notification (currently WinFsp cleanup
+          // after delete); the filesystem callback must never wait for it.
+          if (request.requestId !== 0) {
+            await invoke("respond_winfsp_request", {
+              requestId: request.requestId,
+              result,
+              error: null,
+            });
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          logger.warn("[WinFsp] Remote request failed:", request.operation, request.path, message);
+          if (request.requestId !== 0) {
+            await invoke("respond_winfsp_request", {
+              requestId: request.requestId,
+              result: null,
+              error: message,
+            }).catch((respondError) => {
+              logger.warn("[WinFsp] Could not return request error:", respondError);
+            });
+          }
+        }
+      })();
+    }),
+    listen<string>("winfsp-writeback-complete", (event) => {
+      for (const [key, stage] of pendingStagesByPath) {
+        if (stage.stageId === event.payload) pendingStagesByPath.delete(key);
       }
-    })();
+    }),
+  ]).then(([requestUnlisten, completeUnlisten]) => () => {
+    requestUnlisten();
+    completeUnlisten();
+    requestListenerPromise = null;
   }).catch((error) => {
     requestListenerPromise = null;
     throw error;
