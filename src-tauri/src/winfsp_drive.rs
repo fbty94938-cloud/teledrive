@@ -611,6 +611,45 @@ pub fn list_winfsp_staged_writes(app: tauri::AppHandle) -> Result<Vec<WinFspStag
     list_winfsp_staged_writes_from_app(&app)
 }
 
+fn recover_interrupted_stage_at_root(
+    root: &std::path::Path,
+    record: &mut WinFspStagedWrite,
+) -> Result<(), String> {
+    let staged_path = root.join(format!("{}.stage", record.stage_id));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&staged_path)
+        .map_err(|error| format!("Could not open local stage: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("Could not sync local stage: {error}"))?;
+    drop(file);
+
+    record.ready_to_upload = true;
+    record.updated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let sidecar = root.join(format!("{}.json", record.stage_id));
+    let temporary = root.join(format!("{}.json.recover.tmp", record.stage_id));
+    let bytes = serde_json::to_vec(record)
+        .map_err(|error| format!("Could not serialize recovery marker: {error}"))?;
+    let mut output = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(|error| format!("Could not open recovery marker: {error}"))?;
+    output
+        .write_all(&bytes)
+        .and_then(|_| output.sync_all())
+        .map_err(|error| format!("Could not sync recovery marker: {error}"))?;
+    drop(output);
+    std::fs::rename(&temporary, &sidecar)
+        .map_err(|error| format!("Could not activate recovery marker: {error}"))?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WinFspInterruptedStageRecovery {
@@ -633,49 +672,12 @@ pub fn recover_winfsp_interrupted_stages(
         if record.ready_to_upload {
             continue;
         }
-        let result = (|| -> Result<(), String> {
-            let staged_path = root.join(format!("{}.stage", record.stage_id));
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&staged_path)
-                .map_err(|error| format!("Could not open local stage: {error}"))?;
-            file.sync_all()
-                .map_err(|error| format!("Could not sync local stage: {error}"))?;
-            drop(file);
-
-            record.ready_to_upload = true;
-            record.updated_at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            let sidecar = root.join(format!("{}.json", record.stage_id));
-            let temporary = root.join(format!("{}.json.recover.tmp", record.stage_id));
-            let bytes = serde_json::to_vec(&record)
-                .map_err(|error| format!("Could not serialize recovery marker: {error}"))?;
-            let mut output = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&temporary)
-                .map_err(|error| format!("Could not open recovery marker: {error}"))?;
-            output
-                .write_all(&bytes)
-                .and_then(|_| output.sync_all())
-                .map_err(|error| format!("Could not sync recovery marker: {error}"))?;
-            drop(output);
-            std::fs::rename(&temporary, &sidecar)
-                .map_err(|error| format!("Could not activate recovery marker: {error}"))?;
-            Ok(())
-        })();
-
-        match result {
+        match recover_interrupted_stage_at_root(&root, &mut record) {
             Ok(()) => recovered.push(record),
             Err(error) => {
                 failures.push(format!("{}: {error}", record.relative_path));
-                let _ = std::fs::remove_file(
-                    root.join(format!("{}.json.recover.tmp", record.stage_id)),
-                );
+                let _ =
+                    std::fs::remove_file(root.join(format!("{}.json.recover.tmp", record.stage_id)));
             }
         }
     }
@@ -2273,7 +2275,10 @@ pub fn normalize_catalog_path(input: &str) -> Result<String, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{migrate_staging_files, normalize_catalog_path, valid_stage_id, WinFspStagedWrite};
+    use super::{
+        migrate_staging_files, normalize_catalog_path, recover_interrupted_stage_at_root,
+        valid_stage_id, WinFspStagedWrite,
+    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TestStagingRoots {
@@ -2366,6 +2371,55 @@ mod tests {
         assert!(migrate_staging_files(&roots.old, &roots.new).is_err());
         let original_bytes = std::fs::read(roots.old.join(format!("{stage_id}.stage"))).unwrap();
         assert_eq!(original_bytes.as_slice(), original);
+    }
+
+    #[test]
+    fn interrupted_stage_is_synced_and_promoted_to_uploadable() {
+        let roots = TestStagingRoots::new();
+        let stage_id = "stage-interrupted-123";
+        let bytes = b"durable local write-back bytes";
+        let staged_path = roots.new.join(format!("{stage_id}.stage"));
+        let sidecar_path = roots.new.join(format!("{stage_id}.json"));
+        std::fs::write(&staged_path, bytes).unwrap();
+        let mut record = WinFspStagedWrite {
+            stage_id: stage_id.to_string(),
+            relative_path: "Projects/TraceVeil/config.json".to_string(),
+            local_path: staged_path.to_string_lossy().into_owned(),
+            size: bytes.len() as u64,
+            updated_at: 123,
+            was_remote: true,
+            ready_to_upload: false,
+        };
+        std::fs::write(&sidecar_path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        recover_interrupted_stage_at_root(&roots.new, &mut record).unwrap();
+
+        assert!(record.ready_to_upload);
+        let persisted: WinFspStagedWrite =
+            serde_json::from_slice(&std::fs::read(sidecar_path).unwrap()).unwrap();
+        assert!(persisted.ready_to_upload);
+        assert_eq!(std::fs::read(staged_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn missing_interrupted_stage_is_not_promoted() {
+        let roots = TestStagingRoots::new();
+        let mut record = WinFspStagedWrite {
+            stage_id: "stage-missing-123".to_string(),
+            relative_path: "Projects/TraceVeil/missing.json".to_string(),
+            local_path: roots
+                .new
+                .join("stage-missing-123.stage")
+                .to_string_lossy()
+                .into_owned(),
+            size: 10,
+            updated_at: 123,
+            was_remote: false,
+            ready_to_upload: false,
+        };
+
+        assert!(recover_interrupted_stage_at_root(&roots.new, &mut record).is_err());
+        assert!(!record.ready_to_upload);
     }
 
     #[test]
