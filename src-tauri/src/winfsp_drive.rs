@@ -211,6 +211,49 @@ mod windows_host {
         | 0x4000_0000 | 0x1000_0000;
     static NEXT_STAGE_ID: AtomicU64 = AtomicU64::new(1);
 
+    #[cfg(test)]
+    mod staging_record_tests {
+        use super::{persist_stage_record_file, WinFspStagedWrite};
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        #[test]
+        fn replaces_existing_record_and_preserves_channel_binding() {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!("teledrive-winfsp-stage-{nonce}"));
+            fs::create_dir_all(&root).unwrap();
+
+            let first = WinFspStagedWrite {
+                stage_id: "stage-test-atomic".to_string(),
+                relative_path: "Projects/TRACEVEIL-X/a.txt".to_string(),
+                local_path: root.join("stage-test-atomic.stage").to_string_lossy().into_owned(),
+                size: 10,
+                updated_at: 1,
+                channel_id: Some("-100123456".to_string()),
+            };
+            persist_stage_record_file(&root, &first).unwrap();
+
+            let replacement = WinFspStagedWrite {
+                relative_path: "Projects/MULTIVERSE/a.txt".to_string(),
+                size: 25,
+                updated_at: 2,
+                ..first
+            };
+            persist_stage_record_file(&root, &replacement).unwrap();
+
+            let bytes = fs::read(root.join("stage-test-atomic.json")).unwrap();
+            let stored: WinFspStagedWrite = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(stored.relative_path, "Projects/MULTIVERSE/a.txt");
+            assert_eq!(stored.size, 25);
+            assert_eq!(stored.channel_id.as_deref(), Some("-100123456"));
+
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     fn persist_stage_record_file(
         staging_root: &Path,
         record: &WinFspStagedWrite,
