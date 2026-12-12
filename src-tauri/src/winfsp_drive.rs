@@ -83,17 +83,260 @@ pub struct WinFspDriveStatus {
     pub phase: &'static str,
 }
 
-fn application_staging_root(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+fn application_data_root(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     use tauri::Manager;
-    let root = app
-        .path()
+    app.path()
         .app_local_data_dir()
-        .map_err(|error| format!("Could not resolve TeleDrive local data directory: {error}"))?
-        .join("winfsp-staging");
+        .map_err(|error| format!("Could not resolve TeleDrive local data directory: {error}"))
+}
+
+fn default_application_staging_root(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(application_data_root(app)?.join("winfsp-staging"))
+}
+
+fn staging_location_config_paths(
+    app: &tauri::AppHandle,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let data_root = application_data_root(app)?;
+    Ok((
+        data_root.join("winfsp-staging-location.json"),
+        data_root.join("winfsp-staging-location.json.bak"),
+    ))
+}
+
+/// Validate a user-selected local Windows volume. In particular, never allow
+/// T: itself or a UNC/mapped network share to become the write-back backing
+/// store; doing so would create a recursive or non-durable filesystem.
+#[cfg(target_os = "windows")]
+fn validate_staging_override(input: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.contains(['\\0', '\r', '\n']) {
+        return Err("Choose a valid local folder for T: write-back staging.".to_string());
+    }
+
+    let normalized = trimmed.replace('/', "\\");
+    if normalized.starts_with("\\\\")
+        || normalized.starts_with("\\\\?\\")
+        || normalized.len() < 3
+        || !normalized.as_bytes()[0].is_ascii_alphabetic()
+        || normalized.as_bytes()[1] != b':'
+        || normalized.as_bytes()[2] != b'\\'
+    {
+        return Err("T: staging must be an absolute local drive folder, not a UNC/network path.".to_string());
+    }
+    if normalized[..2].eq_ignore_ascii_case("T:") {
+        return Err("T: cannot stage its own write-back data. Choose a different local drive.".to_string());
+    }
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, DRIVE_FIXED, DRIVE_REMOVABLE};
+    let drive_root = format!("{}\\", &normalized[..2]);
+    let wide: Vec<u16> = drive_root.encode_utf16().chain(std::iter::once(0)).collect();
+    let drive_type = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+    if drive_type != DRIVE_FIXED && drive_type != DRIVE_REMOVABLE {
+        return Err("T: staging must be on a local fixed or removable disk, not a mapped network drive.".to_string());
+    }
+
+    Ok(std::path::PathBuf::from(normalized))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn validate_staging_override(_input: &str) -> Result<std::path::PathBuf, String> {
+    Err("T: write-back staging location can only be configured on Windows.".to_string())
+}
+
+fn configured_application_staging_root(
+    app: &tauri::AppHandle,
+) -> Result<std::path::PathBuf, String> {
+    let (primary, backup) = staging_location_config_paths(app)?;
+    let mut found_config = false;
+    for config in [primary, backup] {
+        if !config.is_file() {
+            continue;
+        }
+        found_config = true;
+        let bytes = std::fs::read(&config)
+            .map_err(|error| format!("Could not read T: staging location: {error}"))?;
+        let raw: String = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("T: staging location is invalid; restore the previous local folder: {error}"))?;
+        let root = validate_staging_override(&raw)?;
+        if !root.is_dir() {
+            return Err(format!(
+                "Configured T: staging disk is unavailable: {}. Reconnect that local disk or restore the previous staging path.",
+                root.display()
+            ));
+        }
+        return Ok(root);
+    }
+
+    if found_config {
+        return Err("No valid T: staging location is available; pending write-back data has been preserved.".to_string());
+    }
+    default_application_staging_root(app)
+}
+
+fn application_staging_root(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let root = configured_application_staging_root(app)?;
     std::fs::create_dir_all(&root)
         .map_err(|error| format!("Could not create T: write-back staging directory: {error}"))?;
     Ok(root)
 }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WinFspStagingInfo {
+    pub path: String,
+    pub is_default: bool,
+}
+
+#[tauri::command]
+pub fn get_winfsp_staging_directory(app: tauri::AppHandle) -> Result<WinFspStagingInfo, String> {
+    let path = application_staging_root(&app)?;
+    let default = default_application_staging_root(&app)?;
+    Ok(WinFspStagingInfo {
+        is_default: path == default,
+        path: path.to_string_lossy().into_owned(),
+    })
+}
+
+fn migrate_staging_files(
+    old_root: &std::path::Path,
+    new_root: &std::path::Path,
+) -> Result<(), String> {
+    if old_root == new_root {
+        return Ok(());
+    }
+    std::fs::create_dir_all(new_root)
+        .map_err(|error| format!("Could not create selected T: staging folder: {error}"))?;
+
+    for entry in std::fs::read_dir(old_root)
+        .map_err(|error| format!("Could not inspect previous T: staging folder: {error}"))?
+    {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.ends_with(".stage") || name.ends_with(".json") || name.ends_with(".tmp")) {
+            continue;
+        }
+
+        let source = entry.path();
+        let destination = new_root.join(name.as_ref());
+        if destination.exists() {
+            let old_bytes = std::fs::read(&source)
+                .map_err(|error| format!("Could not read pending T: stage {}: {error}", source.display()))?;
+            let new_bytes = std::fs::read(&destination)
+                .map_err(|error| format!("Could not verify existing T: stage {}: {error}", destination.display()))?;
+            if old_bytes != new_bytes {
+                return Err(format!(
+                    "The selected staging folder already contains a different file named {name}; no staging location was changed."
+                ));
+            }
+            continue;
+        }
+
+        let temporary = new_root.join(format!(".teledrive-migrate-{name}"));
+        std::fs::copy(&source, &temporary)
+            .map_err(|error| format!("Could not copy pending T: stage {name}: {error}"))?;
+        let copied_size = std::fs::metadata(&temporary)
+            .map_err(|error| error.to_string())?
+            .len();
+        let source_size = std::fs::metadata(&source)
+            .map_err(|error| error.to_string())?
+            .len();
+        if copied_size != source_size {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(format!("Incomplete copy of pending T: stage {name}; previous staging folder remains active."));
+        }
+        std::fs::rename(&temporary, &destination)
+            .map_err(|error| format!("Could not finalize copied T: stage {name}: {error}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_winfsp_staging_directory(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, WinFspMountState>,
+    directory: String,
+) -> Result<WinFspStagingInfo, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state, directory);
+        return Err("T: write-back staging location can only be configured on Windows.".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if windows_host::mount_point(&state.inner).is_some() {
+            return Err("Unmount T: before changing its local write-back staging folder.".to_string());
+        }
+
+        let selected = validate_staging_override(&directory)?;
+        std::fs::create_dir_all(&selected)
+            .map_err(|error| format!("Could not create selected T: staging folder: {error}"))?;
+        let selected = std::fs::canonicalize(&selected)
+            .map_err(|error| format!("Could not resolve selected T: staging folder: {error}"))?;
+
+        // Prove that this folder is writable before copying or changing config.
+        let probe = selected.join(format!(".teledrive-write-test-{}.tmp", std::process::id()));
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&probe)
+                .map_err(|error| format!("Selected T: staging folder is not writable: {error}"))?;
+            use std::io::Write as _;
+            file.write_all(b"teledrive")
+                .and_then(|_| file.sync_all())
+                .map_err(|error| format!("Could not flush T: staging write test: {error}"))?;
+        }
+        let _ = std::fs::remove_file(&probe);
+
+        let old_root = application_staging_root(&app)?;
+        migrate_staging_files(&old_root, &selected)?;
+
+        let (config_path, backup_path) = staging_location_config_paths(&app)?;
+        if config_path.is_file() {
+            // Keep the previous pointer as a recovery fallback before replacing
+            // it. If the process exits between remove and rename, startup can
+            // still locate the prior folder and all pending sidecars.
+            std::fs::copy(&config_path, &backup_path)
+                .map_err(|error| format!("Could not back up the previous T: staging setting: {error}"))?;
+        }
+        let temporary = config_path.with_extension("json.tmp");
+        let encoded = serde_json::to_vec(&selected.to_string_lossy().to_string())
+            .map_err(|error| format!("Could not encode T: staging location: {error}"))?;
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&temporary)
+                .map_err(|error| format!("Could not create T: staging setting: {error}"))?;
+            file.write_all(&encoded)
+                .and_then(|_| file.sync_all())
+                .map_err(|error| format!("Could not flush T: staging setting: {error}"))?;
+        }
+        if config_path.exists() {
+            std::fs::remove_file(&config_path)
+                .map_err(|error| format!("Could not replace T: staging setting: {error}"))?;
+        }
+        std::fs::rename(&temporary, &config_path)
+            .map_err(|error| format!("Could not activate T: staging folder: {error}"))?;
+
+        Ok(WinFspStagingInfo {
+            path: selected.to_string_lossy().into_owned(),
+            is_default: selected == default_application_staging_root(&app)?,
+        })
+    }
+}
+
+
 
 fn valid_stage_id(stage_id: &str) -> bool {
     !stage_id.is_empty()
