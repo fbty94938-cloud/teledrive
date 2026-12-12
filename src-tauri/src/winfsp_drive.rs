@@ -611,63 +611,75 @@ pub fn list_winfsp_staged_writes(app: tauri::AppHandle) -> Result<Vec<WinFspStag
     list_winfsp_staged_writes_from_app(&app)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WinFspInterruptedStageRecovery {
+    pub recovered: Vec<WinFspStagedWrite>,
+    pub failures: Vec<String>,
+}
+
 /// Reconcile write leases left by a previous TeleDrive process. No Windows
 /// handles survive the process restart, so sync the durable local bytes and
 /// promote interrupted stages back to the normal resumable upload queue.
+/// One bad/locked sidecar must not block recovery of unrelated project files.
 #[tauri::command]
 pub fn recover_winfsp_interrupted_stages(
     app: tauri::AppHandle,
-) -> Result<Vec<WinFspStagedWrite>, String> {
+) -> Result<WinFspInterruptedStageRecovery, String> {
     let root = application_staging_root(&app)?;
     let mut recovered = Vec::new();
+    let mut failures = Vec::new();
     for mut record in list_winfsp_staged_writes_from_app(&app)? {
         if record.ready_to_upload {
             continue;
         }
-        let staged_path = root.join(format!("{}.stage", record.stage_id));
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&staged_path)
-            .map_err(|error| {
-                format!(
-                    "Could not open interrupted T: stage {}: {error}",
-                    record.stage_id
-                )
-            })?;
-        file.sync_all().map_err(|error| {
-            format!(
-                "Could not sync interrupted T: stage {}: {error}",
-                record.stage_id
-            )
-        })?;
-        drop(file);
+        let result = (|| -> Result<(), String> {
+            let staged_path = root.join(format!("{}.stage", record.stage_id));
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&staged_path)
+                .map_err(|error| format!("Could not open local stage: {error}"))?;
+            file.sync_all()
+                .map_err(|error| format!("Could not sync local stage: {error}"))?;
+            drop(file);
 
-        record.ready_to_upload = true;
-        record.updated_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let sidecar = root.join(format!("{}.json", record.stage_id));
-        let temporary = root.join(format!("{}.json.recover.tmp", record.stage_id));
-        let bytes = serde_json::to_vec(&record)
-            .map_err(|error| format!("Could not serialize recovered T: stage: {error}"))?;
-        let mut output = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary)
-            .map_err(|error| format!("Could not persist T: recovery marker: {error}"))?;
-        output
-            .write_all(&bytes)
-            .and_then(|_| output.sync_all())
-            .map_err(|error| format!("Could not sync T: recovery marker: {error}"))?;
-        drop(output);
-        std::fs::rename(&temporary, &sidecar)
-            .map_err(|error| format!("Could not activate T: recovery marker: {error}"))?;
-        recovered.push(record);
+            record.ready_to_upload = true;
+            record.updated_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let sidecar = root.join(format!("{}.json", record.stage_id));
+            let temporary = root.join(format!("{}.json.recover.tmp", record.stage_id));
+            let bytes = serde_json::to_vec(&record)
+                .map_err(|error| format!("Could not serialize recovery marker: {error}"))?;
+            let mut output = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&temporary)
+                .map_err(|error| format!("Could not open recovery marker: {error}"))?;
+            output
+                .write_all(&bytes)
+                .and_then(|_| output.sync_all())
+                .map_err(|error| format!("Could not sync recovery marker: {error}"))?;
+            drop(output);
+            std::fs::rename(&temporary, &sidecar)
+                .map_err(|error| format!("Could not activate recovery marker: {error}"))?;
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => recovered.push(record),
+            Err(error) => {
+                failures.push(format!("{}: {error}", record.relative_path));
+                let _ = std::fs::remove_file(
+                    root.join(format!("{}.json.recover.tmp", record.stage_id)),
+                );
+            }
+        }
     }
-    Ok(recovered)
+    Ok(WinFspInterruptedStageRecovery { recovered, failures })
 }
 
 /// Only stages whose final writer closed and whose bytes were synced are
