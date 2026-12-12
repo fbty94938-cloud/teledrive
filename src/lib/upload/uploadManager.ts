@@ -508,15 +508,22 @@ export async function processQueue(): Promise<void> {
             };
             await commitUploadedFileToStore(activeChannelId, emptyFile, true);
             await enqueueSave(activeChannelId, useFileStore.getState().files);
-            await invoke("complete_winfsp_staged_write", {
-              stageId: item.winfspStageId,
-            });
+            if (requeueLatestWinFspStageRevision(item)) return;
+            const deleteCommitted = await commitWinFspDeleteAfterUpload(item, activeChannelId);
+            if (!deleteCommitted) {
+              await invoke("complete_winfsp_staged_write", {
+                stageId: item.winfspStageId,
+              });
+            }
             updateQueueItem(item.id, {
               status: "done",
               progress: 100,
               nextAttemptAt: undefined,
               error: undefined,
             });
+            if (!deleteCommitted) {
+              await commitWinFspDeleteAfterUpload(item, activeChannelId);
+            }
             await invoke("log_vault_state", {
               state: `WINFSP_WRITEBACK_OK stage=${item.winfspStageId} bytes=0`,
             }).catch(() => {});
@@ -589,14 +596,23 @@ export async function processQueue(): Promise<void> {
 
             if (match?.kind === "exact_in_folder") {
               // For a T: write-back stage, the remote bytes already exist.
-              // Flush the current catalog before deleting its durable local copy.
+              // A newer local sidecar revision must still be uploaded before
+              // the durable stage can be finalized.
               if (item.winfspStageId) {
+                if (requeueLatestWinFspStageRevision(item)) return;
                 await enqueueSave(activeChannelId, useFileStore.getState().files);
-                await invoke("complete_winfsp_staged_write", {
-                  stageId: item.winfspStageId,
-                });
+                if (requeueLatestWinFspStageRevision(item)) return;
+                const deleteCommitted = await commitWinFspDeleteAfterUpload(item, activeChannelId);
+                if (!deleteCommitted) {
+                  await invoke("complete_winfsp_staged_write", {
+                    stageId: item.winfspStageId,
+                  });
+                }
               }
               updateQueueItem(item.id, { status: "done", progress: 100, nextAttemptAt: undefined });
+              if (item.winfspStageId) {
+                await commitWinFspDeleteAfterUpload(item, activeChannelId);
+              }
               toast.info(
                 i18n.t("messages:upload.duplicateSkipped", {
                   name: item.name,
@@ -796,12 +812,18 @@ export async function processQueue(): Promise<void> {
           }
 
           if (item.winfspStageId) {
-            // The staged file is the durable local copy. Do not remove it until
-            // the remote catalog transaction has acknowledged this exact file.
+            // Do not finalize a sidecar if Windows changed it while this
+            // revision was in flight. Requeue the newest revision with a
+            // distinct checkpoint identity.
+            if (requeueLatestWinFspStageRevision(item)) return;
             await enqueueSave(activeChannelId, useFileStore.getState().files);
-            await invoke("complete_winfsp_staged_write", {
-              stageId: item.winfspStageId,
-            });
+            if (requeueLatestWinFspStageRevision(item)) return;
+            const deleteCommitted = await commitWinFspDeleteAfterUpload(item, activeChannelId);
+            if (!deleteCommitted) {
+              await invoke("complete_winfsp_staged_write", {
+                stageId: item.winfspStageId,
+              });
+            }
           }
 
           updateQueueItem(item.id, {
@@ -810,6 +832,11 @@ export async function processQueue(): Promise<void> {
             nextAttemptAt: undefined,
             error: undefined,
           });
+          // Close the narrow race where Windows requests deletion after the
+          // stage commit but before the queue item transitions to "done".
+          if (item.winfspStageId) {
+            await commitWinFspDeleteAfterUpload(item, activeChannelId);
+          }
           useSupportStore.getState().incrementUploadCount();
           toast.success(i18n.t("messages:upload.success", { name: item.name }));
 
