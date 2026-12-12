@@ -32,6 +32,77 @@ async fn log_vault_state(app: tauri::AppHandle, state: String) {
     .await;
 }
 
+/// Load the durable native-path upload queue. Only metadata and local source
+/// paths are stored here; Telegram multipart checkpoints remain in their own
+/// checkpoint store and are not duplicated in this file.
+#[tauri::command]
+fn load_upload_queue(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|error| format!("Could not locate TeleDrive app data: {error}"))?;
+    let path = root.join("upload-queue.json");
+    if !path.exists() {
+        return Ok(serde_json::Value::Array(Vec::new()));
+    }
+    let bytes = std::fs::read(&path)
+        .map_err(|error| format!("Could not read durable upload queue: {error}"))?;
+    let queue: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Durable upload queue is invalid JSON: {error}"))?;
+    if !queue.is_array() {
+        return Err("Durable upload queue must contain a JSON array".to_string());
+    }
+    Ok(queue)
+}
+
+/// Atomically persist resumable path-based upload jobs between app launches.
+/// The frontend deliberately excludes browser File/Blob objects and stores
+/// only Tauri-native source paths plus retry metadata.
+#[tauri::command]
+fn save_upload_queue(
+    app: tauri::AppHandle,
+    queue: serde_json::Value,
+) -> Result<(), String> {
+    const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_QUEUE_ITEMS: usize = 100_000;
+
+    let items = queue
+        .as_array()
+        .ok_or_else(|| "Durable upload queue must be a JSON array".to_string())?;
+    if items.len() > MAX_QUEUE_ITEMS {
+        return Err(format!("Upload queue exceeds the {MAX_QUEUE_ITEMS} item safety limit"));
+    }
+    let bytes = serde_json::to_vec(&queue)
+        .map_err(|error| format!("Could not encode durable upload queue: {error}"))?;
+    if bytes.len() > MAX_QUEUE_BYTES {
+        return Err(format!("Upload queue exceeds the {MAX_QUEUE_BYTES} byte safety limit"));
+    }
+
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|error| format!("Could not locate TeleDrive app data: {error}"))?;
+    std::fs::create_dir_all(&root)
+        .map_err(|error| format!("Could not create TeleDrive app data directory: {error}"))?;
+
+    let path = root.join("upload-queue.json");
+    let temp = root.join("upload-queue.json.tmp");
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temp)
+            .map_err(|error| format!("Could not create upload queue checkpoint: {error}"))?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|error| format!("Could not flush upload queue checkpoint: {error}"))?;
+    }
+    std::fs::rename(&temp, &path)
+        .map_err(|error| format!("Could not atomically replace upload queue checkpoint: {error}"))?;
+    Ok(())
+}
+
 /// Returns the last N lines of vault_state.log for the diagnostics page.
 /// Reads the same file the frontend writes to via log_vault_state, so the
 /// output mirrors the live state of the index pipeline without requiring
@@ -2308,6 +2379,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             log_vault_state,
             get_vault_state,
+            load_upload_queue,
+            save_upload_queue,
             save_session,
             save_account_session,
             load_accounts,
