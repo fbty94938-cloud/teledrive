@@ -376,7 +376,33 @@ export async function processQueue(): Promise<void> {
     const { uploadQueue, updateQueueItem, bootstrapComplete } =
       useFileStore.getState();
 
-    const allPendingItems = uploadQueue.filter((item) => item.status === "pending");
+    // Upload queue state is persisted, but a process restart destroys the
+    // promises that owned its "uploading" rows. Reclaim only rows that have
+    // no worker in this WebView session; leave genuine in-flight workers alone.
+    const staleUploading = uploadQueue.filter(
+      (item) => item.status === "uploading" && !activeUploadIds.has(item.id),
+    );
+    for (const item of staleUploading) {
+      updateQueueItem(item.id, {
+        status: "pending",
+        progress: 0,
+        speed: undefined,
+        eta: undefined,
+        uploadedBytes: 0,
+        error: item.winfspStageId
+          ? "Recovered interrupted T: write-back; resuming from its durable stage."
+          : "Recovered interrupted upload; resuming from its saved source/checkpoint.",
+        nextAttemptAt: undefined,
+      });
+    }
+    if (staleUploading.length > 0) {
+      await invoke("log_vault_state", {
+        state: `UPLOAD_QUEUE_RECOVERED_STALE count=${staleUploading.length} ids=${staleUploading.map((item) => item.id).slice(0, 20).join(",")}`,
+      }).catch(() => {});
+    }
+
+    const refreshedQueue = useFileStore.getState().uploadQueue;
+    const allPendingItems = refreshedQueue.filter((item) => item.status === "pending");
     const pendingItems = prioritizePendingUploads(allPendingItems);
     const deferredRetryMs = nextDeferredUploadRetryMs(allPendingItems);
     const uploadingItems = uploadQueue.filter((item) => item.status === "uploading");
