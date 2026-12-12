@@ -79,4 +79,23 @@ export interface UploadItem {
   eta?: number;
   /** Bytes uploaded so far — updated during upload */
   uploadedBytes?: number;
+  /** Put filesystem write-back jobs ahead of bulk backup jobs. */
+  priority?: "foreground" | "normal";
+  /** Replace an existing file at the same virtual path after upload succeeds. */
+  replaceExisting?: boolean;
+  /** Durable WinFsp staging identifier; removed only after upload + index commit. */
+  winfspStageId?: string;
+  /** Pending T: delete intent to apply after this active upload is committed. */
+  deleteAfterUpload?: boolean;
+  /** Durable T: delete operation journal to clear after the trashed index commit. */
+  winfspDeleteOperationId?: string;
+  /** Sidecar revision used to avoid finalizing a T: stage changed during an upload. */
+  sourceUpdatedAt?: number;
+  /** A newer sidecar revision arrived while this stage was uploading. */
+  uploadAgainAfterCurrent?: boolean;
+  /** T: stage is being written and must not be claimed until the final writer closes. */
+  blockedUntilWinFspClose?: boolean;
+  /** Retry bookkeeping for durable filesystem write-back jobs. */
+  retryCount?: number;
+  nextAttemptAt?: number;
 }

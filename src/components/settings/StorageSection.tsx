@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open as openDirectoryDialog } from "@tauri-apps/plugin-dialog";
 import { logger } from "@/lib/logger";
 import { HardDrive, RefreshCw, Info, Loader2, Files, Folder, Trash2, ShieldCheck, RotateCcw, Radio, MessageSquare, ArrowLeftRight } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
@@ -20,7 +21,14 @@ import { Button } from "@/components/ui/button";
 import { getErrorMessage } from "@/lib/utils";
 import { toast } from "sonner";
 import { isWebRuntime } from "@/lib/runtime/bridge";
-import { listenForWinFspRequests } from "@/lib/winfspBridge";
+import {
+  listenForWinFspRequests,
+  recoverPendingWinFspOperations,
+} from "@/lib/winfspBridge";
+import {
+  processQueue,
+  recoverPendingWinFspWrites,
+} from "@/lib/upload/uploadManager";
 
 
 interface WinFspDriveStatus {
@@ -31,6 +39,13 @@ interface WinFspDriveStatus {
   mountPoint: string | null;
   readOnly: boolean;
   phase: string;
+}
+
+interface WinFspStagingInfo {
+  path: string;
+  isDefault: boolean;
+  freeBytes: number;
+  totalBytes: number;
 }
 
 function formatBytes(bytes: number): string {
@@ -72,7 +87,11 @@ export default function StorageSection() {
   const openRecovery = useRecoveryStore((s) => s.openFor);
 
   const [winfspStatus, setWinfspStatus] = useState<WinFspDriveStatus | null>(null);
+  const [winfspStagingInfo, setWinfspStagingInfo] = useState<WinFspStagingInfo | null>(null);
   const [winfspBusy, setWinfspBusy] = useState(false);
+  const [autoMountTDrive, setAutoMountTDrive] = useState(
+    () => typeof localStorage === "undefined" || localStorage.getItem("teledrive.autoMountTDrive") !== "false",
+  );
 
   const refreshWinFspStatus = useCallback(async () => {
     if (isWebRuntime()) return;
@@ -83,6 +102,13 @@ export default function StorageSection() {
       logger.debug("[StorageSection] WinFsp status unavailable:", error);
       setWinfspStatus(null);
     }
+    try {
+      const staging = await invoke<WinFspStagingInfo>("get_winfsp_staging_directory");
+      setWinfspStagingInfo(staging);
+    } catch (error) {
+      logger.debug("[StorageSection] T: staging directory unavailable:", error);
+      setWinfspStagingInfo(null);
+    }
   }, []);
 
   useEffect(() => {
@@ -92,13 +118,25 @@ export default function StorageSection() {
   const handleMountWinFspRemote = useCallback(async () => {
     setWinfspBusy(true);
     try {
+      sessionStorage.removeItem("teledrive.tdrive.unmounted-this-session");
       await listenForWinFspRequests();
+      // Restore staged uploads without starting workers yet. Replay rename/delete
+      // journals next, then re-read the stage sidecars so renamed paths are used
+      // and deleted stages are not queued.
+      await recoverPendingWinFspWrites(true);
+      const recoveredOperations = await recoverPendingWinFspOperations();
+      const recoveredWrites = await recoverPendingWinFspWrites(true);
+      await processQueue();
       const status = await invoke<WinFspDriveStatus>(
         "start_winfsp_remote_mount",
         { mountPoint: "T:" },
       );
       setWinfspStatus(status);
-      toast.success("TeleDrive read-only cloud drive mounted at T:.");
+      toast.success(
+        recoveredWrites > 0 || recoveredOperations > 0
+          ? `TeleDrive read/write T: mounted. Resumed ${recoveredWrites} staged write(s) and recovered ${recoveredOperations} filesystem operation(s).`
+          : "TeleDrive read/write T: mounted.",
+      );
     } catch (error) {
       toast.error(getErrorMessage(error, "Could not mount the TeleDrive drive."));
     } finally {
@@ -110,6 +148,8 @@ export default function StorageSection() {
     setWinfspBusy(true);
     try {
       await invoke("stop_winfsp_mount");
+      // An explicit unmount wins over startup auto-mount for this app session.
+      sessionStorage.setItem("teledrive.tdrive.unmounted-this-session", "true");
       await refreshWinFspStatus();
       toast.success("TeleDrive T: drive unmounted.");
     } catch (error) {
@@ -118,6 +158,33 @@ export default function StorageSection() {
       setWinfspBusy(false);
     }
   }, [refreshWinFspStatus]);
+
+  const handleChooseWinFspStagingDirectory = useCallback(async () => {
+    if (isWebRuntime()) return;
+    if (winfspStatus?.mounted) {
+      toast.error("Unmount T: before changing its local write-back folder.");
+      return;
+    }
+    try {
+      const selected = await openDirectoryDialog({
+        directory: true,
+        multiple: false,
+        title: "Choose a local folder for TeleDrive T: write-back staging",
+      });
+      if (typeof selected !== "string" || !selected) return;
+
+      setWinfspBusy(true);
+      const staging = await invoke<WinFspStagingInfo>("set_winfsp_staging_directory", {
+        directory: selected,
+      });
+      setWinfspStagingInfo(staging);
+      toast.success("T: write-back folder changed. Existing pending stages were preserved.");
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Could not change the T: write-back folder."));
+    } finally {
+      setWinfspBusy(false);
+    }
+  }, [winfspStatus?.mounted]);
 
 
   useEffect(() => {
@@ -574,7 +641,7 @@ export default function StorageSection() {
       </div>
 
 
-      {/* WinFsp read-only preview backed by the active Telegram catalog. */}
+      {/* WinFsp bidirectional file-level drive backed by the active Telegram catalog. */}
       {winfspStatus?.platformSupported && (
         <div className="p-5 border border-slate-200/90 dark:border-white/[0.06] rounded-2xl bg-white dark:bg-[#0c0d0f] shadow-xs space-y-3.5">
           <div className="flex items-center gap-3">
@@ -587,7 +654,7 @@ export default function StorageSection() {
               </h3>
               <p className="text-xs text-[#747775] dark:text-[#8E918F]">
                 {winfspStatus.mounted
-                  ? `Mounted at ${winfspStatus.mountPoint ?? "T:"} · read-only remote catalog`
+                  ? `Mounted at ${winfspStatus.mountPoint ?? "T:"} · read/write with local write-back`
                   : winfspStatus.driverInstalled
                     ? "WinFsp detected · ready to mount your Telegram file catalog"
                     : "WinFsp driver not detected"}
@@ -610,8 +677,59 @@ export default function StorageSection() {
             </Button>
           </div>
           <p className="text-xs text-[#747775] dark:text-[#8E918F] leading-relaxed">
-            {indexLoadState === "ready" && bootstrapComplete ? "This is a read-only cloud file drive backed by your existing TeleDrive catalog. Files are read on demand through your authenticated Telegram session. Upload and write support is not enabled yet." : "Waiting for the active Telegram account and initial catalog sync before mounting."} It is not a bootable Ubuntu disk.
+            {indexLoadState === "ready" && bootstrapComplete
+              ? "T: reads remote files on demand and supports creating, editing, renaming and deleting files. Writes are first synced to durable local staging, then uploaded through the shared TeleDrive queue; the staging copy stays until the Telegram file and catalog commit succeed. Keep active WSL VHDX files local—T: is a file-level cloud drive, not a block device."
+              : "Waiting for the active Telegram account and initial catalog sync before mounting."}
           </p>
+          <div className="rounded-xl bg-slate-50 dark:bg-white/[0.03] border border-slate-200/70 dark:border-white/[0.06] p-3 space-y-2">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-medium text-[#444746] dark:text-[#C4C7C5]">
+                  Local write-back folder
+                </p>
+                <p className="text-[11px] text-[#747775] dark:text-[#8E918F] break-all">
+                  {winfspStagingInfo?.path ?? "Loading local staging path…"}
+                  {winfspStagingInfo?.isDefault ? " · default AppData location" : ""}
+                </p>
+                {winfspStagingInfo && (
+                  <p className="mt-1 text-[11px] text-[#747775] dark:text-[#8E918F]">
+                    {formatBytes(winfspStagingInfo.freeBytes)} free of {formatBytes(winfspStagingInfo.totalBytes)}
+                  </p>
+                )}
+                {winfspStagingInfo && winfspStagingInfo.freeBytes > 0 &&
+                  winfspStagingInfo.freeBytes < 2 * 1024 * 1024 * 1024 && (
+                    <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">
+                      Low local staging space. T: writes are stored here before Telegram upload. Choose another local disk with enough free space before writing large files.
+                    </p>
+                  )}
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={winfspBusy || winfspStatus.mounted}
+                onClick={() => void handleChooseWinFspStagingDirectory()}
+                className="rounded-full text-xs font-medium h-8 px-3 shrink-0"
+              >
+                Choose folder
+              </Button>
+            </div>
+            <p className="text-[11px] text-[#747775] dark:text-[#8E918F]">
+              Choose a local fixed/removable disk with enough free space (for example D:\TeleDrive-Staging). Network shares and T: itself are rejected. Pending write-back files and journals are copied before the location changes.
+            </p>
+          </div>
+          <label className="flex items-center gap-2 text-xs text-[#444746] dark:text-[#C4C7C5]">
+            <input
+              type="checkbox"
+              checked={autoMountTDrive}
+              onChange={(event) => {
+                const enabled = event.target.checked;
+                setAutoMountTDrive(enabled);
+                localStorage.setItem("teledrive.autoMountTDrive", enabled ? "true" : "false");
+              }}
+              className="h-4 w-4 accent-[#0B57D0]"
+            />
+            Automatically mount T: when TeleDrive starts
+          </label>
         </div>
       )}
 

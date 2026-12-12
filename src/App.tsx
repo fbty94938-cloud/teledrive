@@ -41,6 +41,40 @@ import {
 } from "./lib/storage/localIndexCache";
 import { listSavedAccounts } from "./lib/telegram/accounts";
 import { getStorageChannelId } from "./lib/telegram/channelManager";
+import { isWebRuntime } from "./lib/runtime/bridge";
+import {
+  listenForWinFspRequests,
+  recoverPendingWinFspOperations,
+  recoverWinFspInterruptedStages,
+} from "./lib/winfspBridge";
+import {
+  initializePersistentUploadQueue,
+  processQueue,
+  recoverPendingWinFspWrites,
+} from "./lib/upload/uploadManager";
+
+let startupWinFspMountInFlight = false;
+let startupWinFspMountedThisSession = false;
+let startupWinFspRecoveryPromise: Promise<void> | null = null;
+
+function recoverStartupWinFspWork(): Promise<void> {
+  if (startupWinFspRecoveryPromise) return startupWinFspRecoveryPromise;
+  startupWinFspRecoveryPromise = (async () => {
+    await listenForWinFspRequests();
+    // Recover interrupted local stages regardless of whether auto-mount is on.
+    await recoverWinFspInterruptedStages();
+    await recoverPendingWinFspWrites(true);
+    // Replay rename/delete/mkdir intents before dispatching queued write-backs.
+    await recoverPendingWinFspOperations();
+    await recoverPendingWinFspWrites(true);
+    await processQueue();
+  })().catch((error) => {
+    logger.warn("[WinFsp] Startup write-back recovery failed; durable local state is retained:", error);
+  }).finally(() => {
+    startupWinFspRecoveryPromise = null;
+  });
+  return startupWinFspRecoveryPromise;
+}
 
 // Full-screen spinner fallback
 function LoadingFallback() {
@@ -122,6 +156,9 @@ function App() {
   const [isRestoring, setIsRestoring] = useState(true);
   const [splashProgress, setSplashProgress] = useState(20);
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
+  const indexLoadState = useFileStore((state) => state.indexLoadState);
+  const bootstrapComplete = useFileStore((state) => state.bootstrapComplete);
+  const cachedFileCount = useFileStore((state) => state.files.length);
   const { t } = useTranslation("drive");
   const [status, setStatus] = useState(() => t("splash.connecting"));
 
@@ -151,6 +188,11 @@ function App() {
         }
 
         if (sessionString && active) {
+          // Restore native path-based upload jobs before Telegram bootstrap. They
+          // remain pending until index discovery is ready and reuse their saved
+          // per-file multipart checkpoints.
+          await initializePersistentUploadQueue();
+
           // Pre-authenticate the user immediately so route guards resolve and layouts mount
           useAuthStore.getState().setSession(sessionString, phoneNumber, {
             accountId: activeAccount?.id ?? (phoneNumber.trim() || null),
@@ -233,6 +275,91 @@ function App() {
       active = false;
     };
   }, []);
+
+  // Durable T: write-back recovery is independent of the mount preference.
+  // Pending stages and operation journals must sync to Telegram after login
+  // even when the user has explicitly chosen not to expose T: in Explorer.
+  useEffect(() => {
+    if (!isAuthenticated || isWebRuntime() || !bootstrapComplete) return;
+    void recoverStartupWinFspWork();
+  }, [isAuthenticated, bootstrapComplete]);
+
+  // Automatically mount T: on Windows once a cached/complete catalog is
+  // available. The recovery sequence above runs independently; mounting only
+  // exposes the filesystem to Explorer. An explicit unmount is respected for
+  // the rest of this app session.
+  const canAutoMountTDrive =
+    bootstrapComplete && (indexLoadState === "ready" || cachedFileCount > 0);
+
+  useEffect(() => {
+    if (
+      !isAuthenticated ||
+      isWebRuntime() ||
+      !canAutoMountTDrive ||
+      localStorage.getItem("teledrive.autoMountTDrive") === "false" ||
+      sessionStorage.getItem("teledrive.tdrive.unmounted-this-session") === "true" ||
+      startupWinFspMountedThisSession
+    ) {
+      return;
+    }
+
+    let active = true;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let completed = false;
+
+    const attemptMount = async () => {
+      if (startupWinFspMountInFlight || startupWinFspMountedThisSession) return;
+      startupWinFspMountInFlight = true;
+      try {
+        const status = await invoke<{
+          platformSupported: boolean;
+          driverInstalled: boolean;
+          runtimeInitialized: boolean;
+          mounted: boolean;
+        }>("get_winfsp_drive_status");
+        if (!active) return;
+        if (!status.platformSupported || !status.driverInstalled || !status.runtimeInitialized) {
+          completed = true;
+          return;
+        }
+        if (status.mounted) {
+          completed = true;
+          startupWinFspMountedThisSession = true;
+          return;
+        }
+
+        await recoverStartupWinFspWork();
+
+        if (!active) return;
+        await invoke("start_winfsp_remote_mount", { mountPoint: "T:" });
+        completed = true;
+        startupWinFspMountedThisSession = true;
+        logger.info("[WinFsp] T: automatically mounted; durable write-back work recovered.");
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        logger.info("[WinFsp] Automatic T: mount attempt failed:", message);
+        if (/failed to mount T:|already mounted|mount point.*(?:busy|in use)/i.test(message)) {
+          // Do not hammer Windows every 30 seconds when T: belongs to another drive.
+          completed = true;
+        }
+      } finally {
+        startupWinFspMountInFlight = false;
+      }
+
+      if (active && !completed && !retryTimer) {
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          void attemptMount();
+        }, 30_000);
+      }
+    };
+
+    void attemptMount();
+    return () => {
+      active = false;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
+  }, [isAuthenticated, canAutoMountTDrive]);
 
   if (isRestoring) {
     return <SplashLoader status={status} progress={splashProgress} />;

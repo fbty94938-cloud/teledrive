@@ -15,13 +15,12 @@ export const PARTIAL_RETRY_MS = 60 * 60 * 1000;
 
 export function isBackupDue(input: BackupDueInput): boolean {
   const { intervalMinutes } = input;
-  // Disabling scheduled backups must also suppress launch-time catch-up.
-  // Otherwise a stale activeRunId from a prior crash can silently start a
-  // large upload as soon as the app opens, even when the user chose Off.
-  if (!intervalMinutes || intervalMinutes <= 0) return false;
-  // With scheduling enabled, recover an interrupted run before starting a
-  // fresh interval-based run so completed manifest journal entries are reused.
+  // An activeRunId is a durable intent written before the first transfer.
+  // Recover that interrupted run even when the periodic schedule is Off:
+  // Off prevents new scheduled runs, not completion of work the user already
+  // explicitly started. Manual cancellation clears activeRunId.
   if (input.activeRunId) return true;
+  if (!intervalMinutes || intervalMinutes <= 0) return false;
   // A run that left failed files is retried after an hour instead of waiting
   // a whole interval (which could be a day). Missing source folders alone
   // are not retried early: nothing changes until the folder returns.

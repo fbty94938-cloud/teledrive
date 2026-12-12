@@ -160,7 +160,7 @@ export async function* iteratePipelinedDownloadParts(
     while (true) {
       if (signal?.aborted) throw new DOMException("Download aborted", "AbortError");
       if (waitWhilePaused && !(await waitWhilePaused())) return;
-      if (opts.channelId && !(await waitForTelegramFloodWait(opts.channelId, signal))) {
+      if (opts.channelId && !(await waitForTelegramFloodWait(opts.channelId, signal, "transfer"))) {
         throw new DOMException("Download aborted", "AbortError");
       }
       const next = await sequential.next();
@@ -209,7 +209,7 @@ export async function* iteratePipelinedDownloadParts(
         try {
           const request = () => activeClient.getMessages(peer, { ids: [messageId] });
           const msgs = opts.channelId
-            ? await withTelegramChannelRequest(opts.channelId, "interactive", request, signal)
+            ? await withTelegramChannelRequest(opts.channelId, "interactive", request, signal, "transfer")
             : await withTelegramRequestPriority("interactive", request, signal);
           const refreshedMsg = Array.isArray(msgs) ? msgs[0] : null;
           if (refreshedMsg?.media) {
@@ -242,11 +242,11 @@ export async function* iteratePipelinedDownloadParts(
 
       let releaseSlot: (() => void) | undefined;
       try {
-        if (opts.channelId && !(await waitForTelegramFloodWait(opts.channelId, signal))) {
+        if (opts.channelId && !(await waitForTelegramFloodWait(opts.channelId, signal, "transfer"))) {
           throw new DOMException("Download aborted", "AbortError");
         }
         releaseSlot = await telegramNetworkTuner.acquire("download", signal);
-        if (opts.channelId && isTelegramFloodWaitActive(opts.channelId)) {
+        if (opts.channelId && isTelegramFloodWaitActive(opts.channelId, "transfer")) {
           releaseSlot();
           releaseSlot = undefined;
           continue;
@@ -295,7 +295,7 @@ export async function* iteratePipelinedDownloadParts(
         }
         const floodSecs = parseFloodWaitSeconds(err);
         if (floodSecs !== null) {
-          if (opts.channelId) recordTelegramFloodWait(opts.channelId, floodSecs);
+          if (opts.channelId) recordTelegramFloodWait(opts.channelId, floodSecs, err);
           activeConcurrency = telegramNetworkTuner.recordCongestion(
             "download",
             concurrencyCeiling,
@@ -305,7 +305,7 @@ export async function* iteratePipelinedDownloadParts(
           // server cooldown. Other channels' interactive traffic must proceed.
           releaseSlot?.();
           releaseSlot = undefined;
-          if (opts.channelId) await waitForTelegramFloodWait(opts.channelId, signal);
+          if (opts.channelId) await waitForTelegramFloodWait(opts.channelId, signal, "transfer");
           else await sleep(floodSecs * 1000);
           continue;
         }
