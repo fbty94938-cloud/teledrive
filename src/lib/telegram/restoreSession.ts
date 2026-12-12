@@ -28,6 +28,22 @@ import {
  * users who configure custom credentials retain that preference.
  */
 let restoreSessionInFlight: Promise<boolean> | null = null;
+let lastRestoreNetworkError: unknown = null;
+
+/** Actual transient error from the last failed restore; null for missing/unauthorized sessions. */
+export function getLastRestoreNetworkError(): unknown {
+  return lastRestoreNetworkError;
+}
+
+function isRestoreNetworkError(error: unknown): boolean {
+  const value = error as { message?: unknown } | null;
+  const message = String(value?.message ?? error ?? "").toLowerCase();
+  return [
+    "timeout", "network", "fetch", "connect", "disconnect", "socket",
+    "dns", "resolve", "etimedout", "enotfound", "econnrefused",
+    "econnreset", "handshake", "proxy", "unreachable", "socks", "tls",
+  ].some((part) => message.includes(part));
+}
 
 /**
  * Share one startup/session restoration across the app and any feature that
@@ -51,6 +67,7 @@ export function restoreSession(): Promise<boolean> {
 }
 
 async function restoreSessionInner(): Promise<boolean> {
+  lastRestoreNetworkError = null;
   logger.log("restoreSession: Starting session restoration...");
   try {
     // ── 1. Load the session token from the file-backed store ──────────────────
@@ -90,7 +107,8 @@ async function restoreSessionInner(): Promise<boolean> {
       await logVaultState(
         `RESTORE_LOAD_ERR: ${loadErr?.message ?? JSON.stringify(loadErr)}`
       );
-      // If we can't load, fall through and return false
+      if (isRestoreNetworkError(loadErr)) lastRestoreNetworkError = loadErr;
+      // Preserve the saved session. Transport recovery can retry this read.
       return false;
     }
 
@@ -154,26 +172,8 @@ async function restoreSessionInner(): Promise<boolean> {
     const errorStr = `RESTORE_EXC: ${error?.message ?? "no_msg"}\nStack: ${error?.stack ?? "no_stack"}`;
     await logVaultState(errorStr);
     
-    // Check if this error is due to a network connection failure (e.g. offline)
-    const errorMsg = (error?.message || "").toLowerCase();
-    const isNetworkError =
-      errorMsg.includes("timeout") ||
-      errorMsg.includes("network") ||
-      errorMsg.includes("fetch") ||
-      errorMsg.includes("connect") ||
-      errorMsg.includes("disconnect") ||
-      errorMsg.includes("socket") ||
-      errorMsg.includes("dns") ||
-      errorMsg.includes("resolve") ||
-      errorMsg.includes("etimedout") ||
-      errorMsg.includes("enotfound") ||
-      errorMsg.includes("econnrefused") ||
-      errorMsg.includes("econnreset") ||
-      errorMsg.includes("handshake") ||
-      errorMsg.includes("proxy") ||
-      errorMsg.includes("unreachable") ||
-      errorMsg.includes("socks") ||
-      errorMsg.includes("tls");
+    const isNetworkError = isRestoreNetworkError(error);
+    if (isNetworkError) lastRestoreNetworkError = error;
 
     if (!isNetworkError) {
       logger.warn("restoreSession: Authentication failure or invalid credentials, clearing session...", error);

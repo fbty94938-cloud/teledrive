@@ -1,6 +1,6 @@
 import { Api } from "telegram";
 import { logger } from "@/lib/logger";
-import { getReadyClient } from "./client";
+import { getReadyTelegramClient } from "./readyClient";
 import { canonicalChannelId } from "./peerId";
 // NOTE: we deliberately do NOT import @tauri-apps/plugin-fs here. Its
 // `open()` is gated by capability scopes (`fs:allow-open` etc.) — those
@@ -178,7 +178,7 @@ export async function detectAccountIsPremium(
     return cachedPremium.isPremium;
   }
   try {
-    const client = await getReadyClient() as any;
+    const client = await getReadyTelegramClient() as any;
     if (typeof client?.getMe !== "function") {
       return null;
     }
@@ -401,7 +401,7 @@ async function sendBackupDocumentWithStableRandomId(params: {
   thumbFile?: File | Buffer;
   advanced?: UploadAdvancedOptions;
 }): Promise<any> {
-  const client = await getReadyClient() as any;
+  const client = await getReadyTelegramClient() as any;
   const peer: any = await withTelegramUploadRequestPermit<any>(
     params.advanced,
     () => client.getInputEntity(canonicalChannelId(params.channelId)),
@@ -472,7 +472,7 @@ async function findCommittedBackupSegment(
   const messages = await withTimeout(
     withTelegramUploadRequestPermit(
       advanced,
-      () => getReadyClient().then((client) => client.getMessages(canonicalChannelId(channelId), {
+      () => getReadyTelegramClient().then((client) => client.getMessages(canonicalChannelId(channelId), {
         search: backupUploadId,
         limit: 20,
       })),
@@ -721,7 +721,7 @@ async function uploadFileToTelegramAttempt(
           let partStartedAt = 0;
           await withTelegramRetry(
             async () => {
-              const client = await getReadyClient();
+              const client = await getReadyTelegramClient();
               const request = isBigSeg
                 ? new Api.upload.SaveBigFilePart({
                     fileId: segFileId,
@@ -1005,7 +1005,7 @@ async function uploadFileToTelegramAttempt(
             );
           }
 
-          const client = await getReadyClient();
+          const client = await getReadyTelegramClient();
           return withTelegramUploadRequestPermit(
             advanced,
             () => withTimeout(

@@ -117,6 +117,33 @@ describe("Telegram nested RPC error classification", () => {
     vi.useRealTimers();
   });
 
+  it("classifies restore-aware transport and missing-session errors distinctly", () => {
+    const transport = Object.assign(
+      new Error("Telegram network transport is unavailable; the saved session is preserved."),
+      { code: "TELEGRAM_TRANSPORT_UNAVAILABLE" },
+    );
+    const missing = Object.assign(
+      new Error("No authorized Telegram session is available."),
+      { code: "TELEGRAM_SESSION_UNAVAILABLE" },
+    );
+    expect(isTransientError(transport)).toBe(true);
+    expect(isHardError(transport)).toBe(false);
+    expect(isHardError(missing)).toBe(true);
+    expect(isTransientError(missing)).toBe(false);
+  });
+
+  it("does not start a duplicate transport rebuild during a failed restore cooldown", async () => {
+    const transport = Object.assign(new Error("Telegram network transport is unavailable"), {
+      code: "TELEGRAM_TRANSPORT_UNAVAILABLE",
+    });
+    const operation = vi.fn().mockRejectedValue(transport);
+    vi.mocked(reconnectAfterTransportError).mockClear();
+
+    await expect(withTelegramRetry(operation, "restore cooldown", 2)).rejects.toThrow(/Failed after 2 attempts/);
+    expect(reconnectAfterTransportError).not.toHaveBeenCalled();
+    expect(operation).toHaveBeenCalledTimes(2);
+  });
+
   it("recognizes a transient network reason in errorMessage when message is generic", () => {
     const error = Object.assign(new Error("RPC_CALL_FAIL"), {
       errorMessage: "network blip: connection reset",
