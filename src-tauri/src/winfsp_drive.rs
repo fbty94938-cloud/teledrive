@@ -202,6 +202,7 @@ mod windows_host {
             offset: Option<u64>,
             length: Option<u32>,
             new_path: Option<&str>,
+            replace_if_exists: bool,
             staged: Option<&WinFspStagedWrite>,
         ) -> winfsp::Result<Value> {
             let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -221,6 +222,7 @@ mod windows_host {
                 local_path: staged.map(|value| value.local_path.clone()),
                 size: staged.map(|value| value.size),
                 new_path: new_path.map(str::to_string),
+                replace_if_exists,
             };
 
             if self.app.emit("winfsp-request", &request).is_err() {
@@ -263,15 +265,24 @@ mod windows_host {
             offset: Option<u64>,
             length: Option<u32>,
         ) -> winfsp::Result<Value> {
-            self.request_payload(operation, path, offset, length, None, None)
+            self.request_payload(operation, path, offset, length, None, false, None)
         }
 
         pub fn request_rename(
             &self,
             old_path: &str,
             new_path: &str,
+            replace_if_exists: bool,
         ) -> winfsp::Result<Value> {
-            self.request_payload("rename", old_path, None, None, Some(new_path), None)
+            self.request_payload(
+                "rename",
+                old_path,
+                None,
+                None,
+                Some(new_path),
+                replace_if_exists,
+                None,
+            )
         }
 
         pub fn notify(&self, operation: &str, path: &str) {
@@ -285,12 +296,13 @@ mod windows_host {
                 local_path: None,
                 size: None,
                 new_path: None,
+                replace_if_exists: false,
             };
             let _ = self.app.emit("winfsp-request", &request);
         }
 
         pub fn stage(&self, staged: &WinFspStagedWrite) -> winfsp::Result<Value> {
-            self.request_payload("stage", &staged.relative_path, None, None, None, Some(staged))
+            self.request_payload("stage", &staged.relative_path, None, None, None, false, Some(staged))
         }
 
         pub fn respond(
@@ -328,6 +340,7 @@ mod windows_host {
         staged: Option<StagedFile>,
         is_directory: bool,
         delete_pending: AtomicBool,
+        renamed_path: Mutex<Option<String>>,
     }
 
     pub struct TeleDriveFileSystem {
@@ -567,20 +580,31 @@ mod windows_host {
             Ok(staged)
         }
 
+        fn current_path(&self, context: &RemoteHandle) -> String {
+            context
+                .renamed_path
+                .lock()
+                .ok()
+                .and_then(|path| path.clone())
+                .unwrap_or_else(|| context.path.clone())
+        }
+
         fn refresh_stage_record(&self, staged: &StagedFile) -> winfsp::Result<WinFspStagedWrite> {
+            let mut base = fs::read(self.stage_record_path(&staged.record.stage_id))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<WinFspStagedWrite>(&bytes).ok())
+                .unwrap_or_else(|| staged.record.clone());
             let size = fs::metadata(&staged.record.local_path)
                 .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?
                 .len();
-            let updated = WinFspStagedWrite {
-                size,
-                updated_at: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-                ..staged.record.clone()
-            };
-            self.persist_stage_record(&updated)?;
-            Ok(updated)
+            base.local_path = staged.record.local_path.clone();
+            base.size = size;
+            base.updated_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            self.persist_stage_record(&base)?;
+            Ok(base)
         }
 
         fn read_staged(
@@ -650,6 +674,7 @@ mod windows_host {
                 staged,
                 is_directory,
                 delete_pending: AtomicBool::new(false),
+                renamed_path: Mutex::new(None),
             })
         }
 
@@ -676,6 +701,7 @@ mod windows_host {
                     staged: None,
                     is_directory: true,
                     delete_pending: AtomicBool::new(false),
+                renamed_path: Mutex::new(None),
                 });
             }
 
@@ -687,6 +713,7 @@ mod windows_host {
                 staged: Some(staged),
                 is_directory: false,
                 delete_pending: AtomicBool::new(false),
+                renamed_path: Mutex::new(None),
             })
         }
 
@@ -702,13 +729,19 @@ mod windows_host {
             _flags: u32,
         ) {
             if context.delete_pending.swap(false, Ordering::AcqRel) {
+                let mut delete_path = self.current_path(context);
                 if let Some(staged) = &context.staged {
+                    if let Ok(bytes) = fs::read(self.stage_record_path(&staged.record.stage_id)) {
+                        if let Ok(record) = serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
+                            delete_path = record.relative_path;
+                        }
+                    }
                     let _ = fs::remove_file(&staged.record.local_path);
                     let _ = fs::remove_file(self.stage_record_path(&staged.record.stage_id));
                 }
                 // Deletion is asynchronous: do not make Explorer wait for a
-                // Telegram index commit, but keep the backend operation logged.
-                self.broker.notify("delete", &context.path);
+                // Telegram index commit, but preserve the current renamed path.
+                self.broker.notify("delete", &delete_path);
                 return;
             }
 
@@ -735,7 +768,7 @@ mod windows_host {
                 Some(staged) if Path::new(&staged.record.local_path).is_file() => {
                     Self::staged_file_info(Path::new(&staged.record.local_path))?
                 }
-                _ => self.file_info(&context.path)?,
+                _ => self.file_info(&self.current_path(context))?,
             };
             Ok(())
         }
@@ -757,7 +790,7 @@ mod windows_host {
             }
             let response = self
                 .broker
-                .request("read", &context.path, Some(offset), Some(max_len as u32))?;
+                .request("read", &self.current_path(context), Some(offset), Some(max_len as u32))?;
             let encoded = response
                 .get("dataBase64")
                 .and_then(Value::as_str)
@@ -865,7 +898,7 @@ mod windows_host {
                 return Ok(());
             };
             let Some(staged) = &context.staged else {
-                *file_info = self.file_info(&context.path)?;
+                *file_info = self.file_info(&self.current_path(context))?;
                 return Ok(());
             };
             let updated = self.refresh_stage_record(staged)?;
@@ -888,16 +921,19 @@ mod windows_host {
             context: &Self::FileContext,
             _file_name: &U16CStr,
             new_file_name: &U16CStr,
-            _replace_if_exists: bool,
+            replace_if_exists: bool,
         ) -> winfsp::Result<()> {
+            let old_path = self.current_path(context);
             let new_path = Self::relative_path(new_file_name)?;
             if let Some(staged) = &context.staged {
                 let updated = self.update_staged_path(staged, &new_path)?;
-                // Same stage id means the upload checkpoint survives a rename.
                 self.broker.stage(&updated)?;
-                return Ok(());
+            } else {
+                self.broker.request_rename(&old_path, &new_path, replace_if_exists)?;
             }
-            self.broker.request_rename(&context.path, &new_path)?;
+            if let Ok(mut renamed) = context.renamed_path.lock() {
+                *renamed = Some(new_path);
+            }
             Ok(())
         }
 
@@ -918,7 +954,8 @@ mod windows_host {
             marker: DirMarker,
             buffer: &mut [u8],
         ) -> winfsp::Result<u32> {
-            let stat = self.request("stat", &context.path)?;
+            let current_path = self.current_path(context);
+            let stat = self.request("stat", &current_path)?;
             if !stat
                 .get("isDirectory")
                 .and_then(Value::as_bool)
@@ -929,7 +966,7 @@ mod windows_host {
 
             let lock = context.directory_buffer.acquire(marker.is_none(), None)?;
             if marker.is_none() {
-                let response = self.request("list", &context.path)?;
+                let response = self.request("list", &current_path)?;
                 let entries = response
                     .get("entries")
                     .and_then(Value::as_array)
@@ -948,7 +985,7 @@ mod windows_host {
                         .collect();
                 let mut names: std::collections::HashSet<String> =
                     listed.iter().map(|(name, _, _)| name.to_ascii_lowercase()).collect();
-                for (name, size) in self.staged_children(&context.path)? {
+                for (name, size) in self.staged_children(&current_path)? {
                     if names.insert(name.to_ascii_lowercase()) {
                         listed.push((name, false, size));
                     }
