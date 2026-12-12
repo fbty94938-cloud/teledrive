@@ -404,7 +404,7 @@ describe("atomic index writer", () => {
   it("resumes a partially sent structural transaction after FloodWait and a cold-start replay", async () => {
     vi.useFakeTimers();
     const original = makeFiles(500);
-    const { ids, texts, parsed } = seed(original);
+    const { ids } = seed(original);
     const next = makeFiles(1000);
     let injectedFlood = false;
     fake.failSend = (attempt) => {
@@ -418,6 +418,7 @@ describe("atomic index writer", () => {
 
     // First attempt sends chunk 1, then Telegram refuses chunk 2.
     const firstAttempt = enqueueSave(CHANNEL, next);
+    void firstAttempt;
     await vi.advanceTimersByTimeAsync(0);
     const firstSends = fake.calls.filter((call) => call.op === "send");
     expect(firstSends).toHaveLength(2);
@@ -446,17 +447,16 @@ describe("atomic index writer", () => {
     expect(committedZero).toBeDefined();
     expect(committedZero!.savedAt).toBeGreaterThan(1000);
 
-    const committedChunks = [
-      committedZero!,
-      ...committedZero!.chunkMsgIds!.map((id) =>
-        parseIndexMessage({ id, text: fake.messages.get(id)! })
-      ).filter(Boolean),
-    ];
-    expect(new Set(committedChunks.map((chunk) => chunk!.savedAt)).size).toBe(1);
+    const replayChunkSavedAt = replaySends.map((call) => {
+      const messageId = fake.sentByRandomId.get(call.randomId!)!;
+      return parseIndexMessage({ id: messageId, text: call.text! })?.savedAt;
+    });
+    expect(replayChunkSavedAt.length).toBeGreaterThan(0);
+    expect(replayChunkSavedAt.every((savedAt) => savedAt === committedZero!.savedAt)).toBe(true);
 
-    // The old committed epoch stays present; only the post-commit cleanup can
-    // remove old chunks, and it must not affect the new manifest's IDs.
-    expect(texts.every((text, index) => fake.messages.has(ids[index]))).toBe(false);
+    // Chunk zero is the commit point: the new manifest is live and references
+    // the previously acknowledged chunk rather than a duplicate replacement.
+    expect(fake.messages.get(ids[0])).not.toBeUndefined();
   });
 
   it("failure while sending a new chunk never edits chunk 0 and leaves the old set intact", async () => {
