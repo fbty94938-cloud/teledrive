@@ -27,6 +27,8 @@ pub struct WinFspRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub local_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
@@ -351,6 +353,7 @@ mod windows_host {
                 offset,
                 length,
                 stage_id: staged.map(|value| value.stage_id.clone()),
+                operation_id: None,
                 local_path: staged.map(|value| value.local_path.clone()),
                 size: staged.map(|value| value.size),
                 new_path: new_path.map(str::to_string),
@@ -424,7 +427,8 @@ mod windows_host {
                 path: operation.relative_path.clone(),
                 offset: None,
                 length: None,
-                stage_id: Some(operation.operation_id.clone()),
+                stage_id: operation.stage_id.clone(),
+                operation_id: Some(operation.operation_id.clone()),
                 local_path: None,
                 size: None,
                 new_path: operation.new_path.clone(),
