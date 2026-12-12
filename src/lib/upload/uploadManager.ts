@@ -241,6 +241,9 @@ export function nextDeferredUploadRetryMs(
 }
 
 let isProcessing = false;
+// Tracks work owned by this WebView session. A persisted "uploading" item
+// without a live worker is stale and is made resumable on the next mount.
+const activeUploadIds = new Set<string>();
 let queueRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let queueRetryAtMs = 0;
 let floodBackoffUntilMs = 0;
@@ -383,7 +386,12 @@ export async function processQueue(): Promise<void> {
 
     // Immediately set status to uploading to prevent double processing in concurrent processQueue calls
     for (const item of itemsToStart) {
-      updateQueueItem(item.id, { status: "uploading", progress: 0 });
+      updateQueueItem(item.id, {
+        status: "uploading",
+        progress: 0,
+        uploadAgainAfterCurrent: false,
+      });
+      activeUploadIds.add(item.id);
     }
 
     isProcessing = false; // Allow other calls to trigger if needed
@@ -557,12 +565,18 @@ export async function processQueue(): Promise<void> {
               : null;
 
           if (!clonedZeroByte) {
-            const sourceKey =
+            const baseSourceKey =
               fileSource instanceof File
                 ? fileSource.lastModified
                 : typeof fileSource === "string"
                 ? fileSource
                 : "";
+            // A T: sidecar revision is part of the checkpoint identity. If a
+            // writer changes a same-sized file while an upload is in flight,
+            // the next revision must not reuse the older multipart checkpoint.
+            const sourceKey = item.winfspStageId
+              ? `${baseSourceKey}|winfsp-revision:${item.sourceUpdatedAt ?? 0}`
+              : baseSourceKey;
             const checkpointKey = buildUploadCheckpointKey({
               channelId: activeChannelId,
               folderPath: destinationFolder,
@@ -757,7 +771,8 @@ export async function processQueue(): Promise<void> {
             toast.error(i18n.t("messages:upload.failed", { name: item.name, message: err.message || i18n.t("messages:common.unknownError") }));
           }
         } finally {
-          // Re-trigger processQueue to pull the next pending items
+          activeUploadIds.delete(item.id);
+          // Re-trigger processQueue to pull the next pending items.
           void processQueue();
         }
       })();
