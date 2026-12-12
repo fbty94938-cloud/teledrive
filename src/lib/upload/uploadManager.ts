@@ -110,6 +110,28 @@ let uploadCommitChain = Promise.resolve();
 let indexSaveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let activeSavingChannelId: string | null = null;
 let winfspRecoveryPromise: Promise<number> | null = null;
+const winfspStagesBeingEdited = new Set<string>();
+
+/**
+ * Atomically reserve a durable T: stage against queue starts while Explorer
+ * has it open. JavaScript handlers run synchronously until their first await,
+ * so marking the stage here closes the candidate-selection race.
+ */
+export function beginWinFspStageEdit(stageId: string): void {
+  const queueId = `winfsp-${stageId}`;
+  const queued = useFileStore.getState().uploadQueue.find((item) => item.id === queueId);
+  if (queued?.status === "uploading") {
+    throw new Error("This T: file is already uploading. Wait for write-back to finish before editing it.");
+  }
+  winfspStagesBeingEdited.add(stageId);
+  if (queued && queued.status !== "done") {
+    useFileStore.getState().removeFromQueue(queueId);
+  }
+}
+
+export function endWinFspStageEdit(stageId: string): void {
+  winfspStagesBeingEdited.delete(stageId);
+}
 
 /**
  * Coalesces/debounces index saves to Telegram during active uploads.
@@ -376,7 +398,9 @@ export async function processQueue(): Promise<void> {
     // when their stage was created. Do not replay them into a different account
     // after an account switch; leave them pending until their channel is active.
     const channelPendingItems = pendingItems.filter(
-      (item) => !item.telegramChannelId || item.telegramChannelId === activeChannelId,
+      (item) =>
+        (!item.telegramChannelId || item.telegramChannelId === activeChannelId) &&
+        (!item.winfspStageId || !winfspStagesBeingEdited.has(item.winfspStageId)),
     );
 
     // Determine how many parallel uploads we can start (max 2 concurrent)
@@ -402,15 +426,25 @@ export async function processQueue(): Promise<void> {
       return;
     }
 
+    // Recheck edit locks after the awaited diagnostic write. An Explorer open
+    // may have reserved a T: stage while this queue pass was suspended.
+    const safeItemsToStart = itemsToStart.filter(
+      (item) => !item.winfspStageId || !winfspStagesBeingEdited.has(item.winfspStageId),
+    );
+    if (safeItemsToStart.length === 0) {
+      isProcessing = false;
+      return;
+    }
+
     // Immediately set status to uploading to prevent double processing in concurrent processQueue calls
-    for (const item of itemsToStart) {
+    for (const item of safeItemsToStart) {
       updateQueueItem(item.id, { status: "uploading", progress: 0 });
     }
 
     isProcessing = false; // Allow other calls to trigger if needed
 
     // Start each upload process asynchronously
-    for (const item of itemsToStart) {
+    for (const item of safeItemsToStart) {
       // Run the upload task
       void (async () => {
         try {
@@ -1013,6 +1047,7 @@ export function enqueueWinFspStagedWrite(write: WinFspStagedWriteInput): void {
   const name = parts.pop()!;
   const folderPath = normalizeFolderPath(parts.length ? `/${parts.join("/")}` : "/");
   const id = `winfsp-${write.stageId}`;
+  endWinFspStageEdit(write.stageId);
   const file = {
     name,
     size: Math.floor(write.size),
