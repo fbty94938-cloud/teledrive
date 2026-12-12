@@ -684,6 +684,11 @@ mod windows_host {
                     Ok(record) if valid_stage_id(&record.stage_id) => record,
                     _ => continue,
                 };
+                if !record.ready_for_upload {
+                    let _ = fs::remove_file(self.stage_data_path(&record.stage_id));
+                    let _ = fs::remove_file(self.stage_record_path(&record.stage_id));
+                    continue;
+                }
                 let relative = record.relative_path.replace('\\', "/");
                 let (candidate_parent, name) = match relative.rsplit_once('/') {
                     Some((candidate_parent, name)) => (candidate_parent, name),
@@ -722,7 +727,12 @@ mod windows_host {
             persist_stage_record_file(&self.staging_root, record)
         }
 
-        fn create_stage(&self, relative_path: &str) -> winfsp::Result<StagedFile> {
+        fn create_stage(
+            &self,
+            relative_path: &str,
+            remote_path: Option<&str>,
+            ready_for_upload: bool,
+        ) -> winfsp::Result<StagedFile> {
             let stage_id = Self::make_stage_id();
             let staged_path = self.stage_data_path(&stage_id);
             OpenOptions::new()
@@ -741,6 +751,9 @@ mod windows_host {
                 size: 0,
                 updated_at: now,
                 channel_id: None,
+                remote_path: remote_path.map(str::to_string),
+                rename_replace_if_exists: false,
+                ready_for_upload,
             };
             if let Err(error) = self.persist_stage_record(&record) {
                 let _ = fs::remove_file(&staged_path);
@@ -767,6 +780,11 @@ mod windows_host {
                     Ok(record) => record,
                     Err(_) => continue,
                 };
+                if !record.ready_for_upload {
+                    let _ = fs::remove_file(self.stage_data_path(&record.stage_id));
+                    let _ = fs::remove_file(self.stage_record_path(&record.stage_id));
+                    continue;
+                }
                 if record.relative_path.eq_ignore_ascii_case(relative_path)
                     && valid_stage_id(&record.stage_id)
                 {
@@ -813,7 +831,7 @@ mod windows_host {
         }
 
         fn stage_existing(&self, relative_path: &str, size: u64) -> winfsp::Result<StagedFile> {
-            let staged = self.create_stage(relative_path)?;
+            let staged = self.create_stage(relative_path, Some(relative_path), false)?;
             let path = Path::new(&staged.record.local_path);
             let mut output = OpenOptions::new()
                 .write(true)
@@ -843,7 +861,14 @@ mod windows_host {
                 .set_len(size)
                 .and_then(|_| output.sync_all())
                 .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            Ok(staged)
+            let mut record = staged.record.clone();
+            record.ready_for_upload = true;
+            record.updated_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            self.persist_stage_record(&record)?;
+            Ok(StagedFile { record })
         }
 
         fn refresh_stage_record(&self, staged: &StagedFile) -> winfsp::Result<WinFspStagedWrite> {
@@ -960,7 +985,7 @@ mod windows_host {
                 });
             }
 
-            let staged = self.create_stage(&path)?;
+            let staged = self.create_stage(&path, None, true)?;
             *file_info.as_mut() = Self::staged_file_info(Path::new(&staged.record.local_path))?;
             Ok(RemoteHandle {
                 path,
