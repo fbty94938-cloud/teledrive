@@ -1,6 +1,6 @@
 import { Api } from "telegram";
 import { logger } from "@/lib/logger";
-import { ensureConnected, getClient } from "../telegram/client";
+import { getReadyTelegramClient } from "../telegram/readyClient";
 import { canonicalChannelId } from "../telegram/peerId";
 import { TeleFile } from "../types";
 import { useFileStore } from "../../stores/fileStore";
@@ -300,9 +300,12 @@ export async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, lab
 
 export async function resolveChannelInputPeer(
   channelId: string,
-  client = getClient(),
+  client?: any,
   priority: "interactive" | "background" = "interactive",
 ) {
+  // A caller may omit the client; never synchronously read the module's
+  // mutable client slot while a reconnect/restore is replacing it.
+  const activeClient = client ?? await getReadyTelegramClient();
   const id = canonicalChannelId(channelId);
   const scheduledWithTimeout = <T>(operation: () => Promise<T>, label: string) => {
     const controller = new AbortController();
@@ -317,13 +320,13 @@ export async function resolveChannelInputPeer(
   };
   try {
     return await scheduledWithTimeout(
-      () => client.getInputEntity(id),
+      () => activeClient.getInputEntity(id),
       "client.getInputEntity",
     );
   } catch (err) {
     logger.warn("[metadataStore] getInputEntity failed, falling back to getEntity with timeout:", err);
     return scheduledWithTimeout(
-      () => client.getEntity(id),
+      () => activeClient.getEntity(id),
       "client.getEntity",
     );
   }
@@ -709,7 +712,7 @@ export async function discoverIndex(channelId: string): Promise<DiscoveryResult>
   let peerResolution: Promise<void> | null = null;
 
   const getCurrentClientAndPeer = async (): Promise<{ client: any; peer: any }> => {
-    const currentClient = await ensureConnected();
+    const currentClient = await getReadyTelegramClient();
     if (currentClient !== peerClient || !peer) {
       if (!peerResolution) {
         peerResolution = (async () => {
@@ -1170,7 +1173,7 @@ export async function hasIndexRevisionChanged(
   const known = getIndexQueue(channelId).getKnownIndexMeta();
   if (!known || known.ids.length === 0) return false;
 
-  const client = getClient();
+  const client = await getReadyTelegramClient();
   let peer: any;
   try {
     peer = await resolveChannelInputPeer(channelId, client, "background");
@@ -1254,7 +1257,7 @@ export async function loadIndexIncremental(
   channelId: string,
   sinceMsgId: number
 ): Promise<IncrementalIndexResult> {
-  const client = getClient();
+  const client = await getReadyTelegramClient();
   let peer: any;
   try {
     peer = await resolveChannelInputPeer(channelId, client, "background");
@@ -1397,7 +1400,7 @@ export async function deleteTelegramMessage(
   priority: "interactive" | "background" = "interactive",
 ): Promise<void> {
   if (!messageId || messageId === 0) return;
-  const client = getClient();
+  const client = await getReadyTelegramClient();
   const peer = await resolveChannelInputPeer(channelId, client, priority);
   await withTelegramRetry(
     () =>
