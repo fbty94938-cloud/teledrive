@@ -160,6 +160,45 @@ describe("folder upload & native drop batch queue", () => {
     });
   });
 
+  it("preserves unbound and other-account T: stages instead of uploading them to the active channel", async () => {
+    const active = {
+      stageId: "stage-active",
+      relativePath: "Projects/TRACEVEIL-X/active.txt",
+      localPath: "C:\\TeleDrive\\winfsp-staging\\stage-active.stage",
+      size: 10,
+      channelId: "-100123456",
+    };
+    const otherAccount = {
+      ...active,
+      stageId: "stage-other",
+      relativePath: "Projects/MULTIVERSE/private.txt",
+      channelId: "-100999999",
+    };
+    const legacyUnbound = {
+      ...active,
+      stageId: "stage-legacy",
+      relativePath: "Projects/OMNIMESH/legacy.txt",
+      channelId: undefined,
+    };
+    h.invoke.mockImplementation(async (command: string) => {
+      if (command === "list_winfsp_pending_writes") {
+        return [active, otherAccount, legacyUnbound];
+      }
+      return null;
+    });
+
+    const recovered = await recoverPendingWinFspWrites();
+
+    expect(recovered).toBe(1);
+    expect(useFileStore.getState().uploadQueue).toHaveLength(1);
+    expect(useFileStore.getState().uploadQueue[0]).toMatchObject({
+      id: "winfsp-stage-active",
+      telegramChannelId: "-100123456",
+    });
+    expect(useFileStore.getState().uploadQueue.some((item) => item.id === "winfsp-stage-other")).toBe(false);
+    expect(useFileStore.getState().uploadQueue.some((item) => item.id === "winfsp-stage-legacy")).toBe(false);
+  });
+
   it("summarizes multiple 0-byte skipped files into a single toast and retries failed batch items", () => {
     const emptyA = new File([], "a.keep");
     const emptyB = new File([], "b.keep");
