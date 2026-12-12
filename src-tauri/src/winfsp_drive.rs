@@ -48,7 +48,18 @@ pub struct WinFspStagedWrite {
     /// Older stage records deserialize as unbound and are not auto-uploaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<String>,
+    /// Original remote catalog path for an existing file being edited.
+    /// A mismatch with relative_path means a catalog rename must be reconciled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_path: Option<String>,
+    #[serde(default)]
+    pub rename_replace_if_exists: bool,
+    /// Existing files are not uploadable until their initial remote copy finishes.
+    #[serde(default = "default_stage_ready")]
+    pub ready_for_upload: bool,
 }
+
+fn default_stage_ready() -> bool { true }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,7 +133,9 @@ pub fn list_winfsp_pending_writes(
         record.size = std::fs::metadata(&canonical_stage)
             .map(|metadata| metadata.len())
             .unwrap_or(record.size);
-        pending.push(record);
+        if record.ready_for_upload {
+            pending.push(record);
+        }
     }
     pending.sort_by(|left, right| left.updated_at.cmp(&right.updated_at));
     Ok(pending)
@@ -153,6 +166,26 @@ pub fn bind_winfsp_staged_write_channel(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (app, stage_id, channel_id);
+        Err("WinFsp staging is supported only on Windows".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn complete_winfsp_staged_rename(
+    app: tauri::AppHandle,
+    stage_id: String,
+    expected_remote_path: String,
+) -> Result<(), String> {
+    if !valid_stage_id(&stage_id) {
+        return Err("Invalid T: staging identifier".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return windows_host::complete_staged_rename(&app, &stage_id, &expected_remote_path);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, stage_id, expected_remote_path);
         Err("WinFsp staging is supported only on Windows".to_string())
     }
 }
@@ -302,6 +335,33 @@ mod windows_host {
             return Err(FspError::NTSTATUS(0xC00000E5u32 as i32));
         }
         Ok(())
+    }
+
+    pub fn complete_staged_rename(
+        app: &AppHandle,
+        stage_id: &str,
+        expected_remote_path: &str,
+    ) -> Result<(), String> {
+        let root = super::application_staging_root(app)?;
+        let path = root.join(format!("{stage_id}.json"));
+        let bytes = fs::read(&path)
+            .map_err(|error| format!("Could not load T: staging record: {error}"))?;
+        let mut record: WinFspStagedWrite = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("T: staging record is invalid: {error}"))?;
+        if record.stage_id != stage_id {
+            return Err("T: staging record identifier mismatch".to_string());
+        }
+        if record.remote_path.as_deref() != Some(expected_remote_path) {
+            return Err("T: staged rename state changed; refusing to overwrite newer metadata".to_string());
+        }
+        record.remote_path = Some(record.relative_path.clone());
+        record.rename_replace_if_exists = false;
+        record.updated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        persist_stage_record_file(&root, &record)
+            .map_err(|_| "Could not persist completed T: rename state".to_string())
     }
 
     pub fn bind_staged_write_channel(
