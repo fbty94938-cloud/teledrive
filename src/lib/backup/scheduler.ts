@@ -165,6 +165,34 @@ export async function loadBackupLastRun(): Promise<BackupLastRun | null> {
  * Run one scheduled backup if (and only if) the interval is due. Used by the
  * Rust tick, app launch, focus, and the 5-minute JS check.
  */
+/**
+ * Resume only a backup whose durable activeRunId survived an index/flush
+ * interruption. This is separate from periodic scheduling: it completes work
+ * the user already started, even when the recurring schedule is Off.
+ */
+export async function resumeInterruptedBackupAfterIndexReady(
+  expectedChannelId?: string,
+): Promise<boolean> {
+  if (isBackupRunning() || !isIndexReady()) return false;
+  const channelId = await resolveChannelId();
+  if (!channelId || (expectedChannelId && expectedChannelId !== channelId)) return false;
+  const folders = useLicenseStore.getState().backupFolders;
+  if (!folders.paths?.length) return false;
+
+  let state;
+  try {
+    state = await loadDueState(channelId);
+  } catch (err) {
+    logger.warn("[backup.scheduler] interrupted-run state unavailable:", err);
+    return false;
+  }
+  if (!state.activeRunId) return false;
+
+  logger.info("[backup.scheduler] resuming interrupted device backup from durable manifest marker");
+  await startBackup({ triggeredBy: "auto", reason: "catch-up" });
+  return true;
+}
+
 export async function checkDueBackup(): Promise<boolean> {
   if (isBackupRunning()) return false;
   const interval =
