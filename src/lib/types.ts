@@ -89,6 +89,10 @@ export interface UploadItem {
   deleteAfterUpload?: boolean;
   /** Durable T: delete operation journal to clear after the trashed index commit. */
   winfspDeleteOperationId?: string;
+  /** Sidecar revision used to avoid finalizing a T: stage changed during an upload. */
+  sourceUpdatedAt?: number;
+  /** A newer sidecar revision arrived while this stage was uploading. */
+  uploadAgainAfterCurrent?: boolean;
   /** Retry bookkeeping for durable filesystem write-back jobs. */
   retryCount?: number;
   nextAttemptAt?: number;
