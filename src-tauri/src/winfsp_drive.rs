@@ -676,12 +676,16 @@ pub fn recover_winfsp_interrupted_stages(
             Ok(()) => recovered.push(record),
             Err(error) => {
                 failures.push(format!("{}: {error}", record.relative_path));
-                let _ =
-                    std::fs::remove_file(root.join(format!("{}.json.recover.tmp", record.stage_id)));
+                let _ = std::fs::remove_file(
+                    root.join(format!("{}.json.recover.tmp", record.stage_id)),
+                );
             }
         }
     }
-    Ok(WinFspInterruptedStageRecovery { recovered, failures })
+    Ok(WinFspInterruptedStageRecovery {
+        recovered,
+        failures,
+    })
 }
 
 /// Only stages whose final writer closed and whose bytes were synced are
