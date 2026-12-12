@@ -243,6 +243,79 @@ pub fn get_winfsp_staging_directory(app: tauri::AppHandle) -> Result<WinFspStagi
     })
 }
 
+fn staged_sidecar_record(path: &std::path::Path) -> Result<Option<WinFspStagedWrite>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(format!("Could not read T: stage metadata {}: {error}", path.display())),
+    };
+    Ok(serde_json::from_slice::<WinFspStagedWrite>(&bytes).ok())
+}
+
+fn rewrite_staged_sidecar_location(
+    sidecar: &std::path::Path,
+    staging_root: &std::path::Path,
+) -> Result<(), String> {
+    let Some(mut record) = staged_sidecar_record(sidecar)? else {
+        return Ok(());
+    };
+    if !valid_stage_id(&record.stage_id) {
+        return Err(format!("Invalid stage identifier in {}", sidecar.display()));
+    }
+    record.local_path = staging_root
+        .join(format!("{}.stage", record.stage_id))
+        .to_string_lossy()
+        .into_owned();
+    let encoded = serde_json::to_vec(&record)
+        .map_err(|error| format!("Could not encode T: stage metadata: {error}"))?;
+    let temporary = staging_root.join(format!(".teledrive-sidecar-{}.tmp", record.stage_id));
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temporary)
+            .map_err(|error| format!("Could not create migrated T: sidecar: {error}"))?;
+        file.write_all(&encoded)
+            .and_then(|_| file.sync_all())
+            .map_err(|error| format!("Could not flush migrated T: sidecar: {error}"))?;
+    }
+    if sidecar.exists() {
+        std::fs::remove_file(sidecar)
+            .map_err(|error| format!("Could not replace migrated T: sidecar: {error}"))?;
+    }
+    std::fs::rename(&temporary, sidecar)
+        .map_err(|error| format!("Could not finalize migrated T: sidecar: {error}"))?;
+    Ok(())
+}
+
+fn files_match(left: &std::path::Path, right: &std::path::Path) -> Result<bool, String> {
+    use sha2::{Digest, Sha256};
+    fn digest(path: &std::path::Path) -> Result<[u8; 32], String> {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(path)
+            .map_err(|error| format!("Could not read staging file {}: {error}", path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 128 * 1024];
+        loop {
+            let count = file
+                .read(&mut buffer)
+                .map_err(|error| format!("Could not hash staging file {}: {error}", path.display()))?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+        Ok(hasher.finalize().into())
+    }
+    if std::fs::metadata(left).map_err(|error| error.to_string())?.len()
+        != std::fs::metadata(right).map_err(|error| error.to_string())?.len()
+    {
+        return Ok(false);
+    }
+    Ok(digest(left)? == digest(right)?)
+}
+
 fn migrate_staging_files(
     old_root: &std::path::Path,
     new_root: &std::path::Path,
@@ -269,12 +342,23 @@ fn migrate_staging_files(
 
         let source = entry.path();
         let destination = new_root.join(name.as_ref());
+
         if destination.exists() {
-            let old_bytes = std::fs::read(&source)
-                .map_err(|error| format!("Could not read pending T: stage {}: {error}", source.display()))?;
-            let new_bytes = std::fs::read(&destination)
-                .map_err(|error| format!("Could not verify existing T: stage {}: {error}", destination.display()))?;
-            if old_bytes != new_bytes {
+            if let (Some(old_record), Some(new_record)) =
+                (staged_sidecar_record(&source)?, staged_sidecar_record(&destination)?)
+            {
+                let mut normalized_old = old_record.clone();
+                let mut normalized_new = new_record.clone();
+                normalized_old.local_path.clear();
+                normalized_new.local_path.clear();
+                if normalized_old != normalized_new {
+                    return Err(format!(
+                        "The selected staging folder already contains different metadata for stage {}; no staging location was changed.",
+                        old_record.stage_id
+                    ));
+                }
+                rewrite_staged_sidecar_location(&destination, new_root)?;
+            } else if !files_match(&source, &destination)? {
                 return Err(format!(
                     "The selected staging folder already contains a different file named {name}; no staging location was changed."
                 ));
@@ -285,18 +369,17 @@ fn migrate_staging_files(
         let temporary = new_root.join(format!(".teledrive-migrate-{name}"));
         std::fs::copy(&source, &temporary)
             .map_err(|error| format!("Could not copy pending T: stage {name}: {error}"))?;
-        let copied_size = std::fs::metadata(&temporary)
-            .map_err(|error| error.to_string())?
-            .len();
-        let source_size = std::fs::metadata(&source)
-            .map_err(|error| error.to_string())?
-            .len();
-        if copied_size != source_size {
+        if !files_match(&source, &temporary)? {
             let _ = std::fs::remove_file(&temporary);
-            return Err(format!("Incomplete copy of pending T: stage {name}; previous staging folder remains active."));
+            return Err(format!(
+                "Integrity check failed while copying T: stage {name}; previous staging folder remains active."
+            ));
         }
         std::fs::rename(&temporary, &destination)
             .map_err(|error| format!("Could not finalize copied T: stage {name}: {error}"))?;
+        if name.ends_with(".json") {
+            rewrite_staged_sidecar_location(&destination, new_root)?;
+        }
     }
     Ok(())
 }
