@@ -126,19 +126,30 @@ fn validate_staging_override(input: &str) -> Result<std::path::PathBuf, String> 
         || normalized.as_bytes()[1] != b':'
         || normalized.as_bytes()[2] != b'\\'
     {
-        return Err("T: staging must be an absolute local drive folder, not a UNC/network path.".to_string());
+        return Err(
+            "T: staging must be an absolute local drive folder, not a UNC/network path."
+                .to_string(),
+        );
     }
     if normalized[..2].eq_ignore_ascii_case("T:") {
-        return Err("T: cannot stage its own write-back data. Choose a different local drive.".to_string());
+        return Err(
+            "T: cannot stage its own write-back data. Choose a different local drive.".to_string(),
+        );
     }
 
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{GetDriveTypeW, DRIVE_FIXED, DRIVE_REMOVABLE};
     let drive_root = format!("{}\\", &normalized[..2]);
-    let wide: Vec<u16> = drive_root.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = drive_root
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let drive_type = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
     if drive_type != DRIVE_FIXED && drive_type != DRIVE_REMOVABLE {
-        return Err("T: staging must be on a local fixed or removable disk, not a mapped network drive.".to_string());
+        return Err(
+            "T: staging must be on a local fixed or removable disk, not a mapped network drive."
+                .to_string(),
+        );
     }
 
     Ok(std::path::PathBuf::from(normalized))
@@ -246,7 +257,12 @@ pub fn get_winfsp_staging_directory(app: tauri::AppHandle) -> Result<WinFspStagi
 fn staged_sidecar_record(path: &std::path::Path) -> Result<Option<WinFspStagedWrite>, String> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) => return Err(format!("Could not read T: stage metadata {}: {error}", path.display())),
+        Err(error) => {
+            return Err(format!(
+                "Could not read T: stage metadata {}: {error}",
+                path.display()
+            ))
+        }
     };
     Ok(serde_json::from_slice::<WinFspStagedWrite>(&bytes).ok())
 }
@@ -298,9 +314,9 @@ fn files_match(left: &std::path::Path, right: &std::path::Path) -> Result<bool, 
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; 128 * 1024];
         loop {
-            let count = file
-                .read(&mut buffer)
-                .map_err(|error| format!("Could not hash staging file {}: {error}", path.display()))?;
+            let count = file.read(&mut buffer).map_err(|error| {
+                format!("Could not hash staging file {}: {error}", path.display())
+            })?;
             if count == 0 {
                 break;
             }
@@ -308,8 +324,12 @@ fn files_match(left: &std::path::Path, right: &std::path::Path) -> Result<bool, 
         }
         Ok(hasher.finalize().into())
     }
-    if std::fs::metadata(left).map_err(|error| error.to_string())?.len()
-        != std::fs::metadata(right).map_err(|error| error.to_string())?.len()
+    if std::fs::metadata(left)
+        .map_err(|error| error.to_string())?
+        .len()
+        != std::fs::metadata(right)
+            .map_err(|error| error.to_string())?
+            .len()
     {
         return Ok(false);
     }
@@ -344,9 +364,10 @@ fn migrate_staging_files(
         let destination = new_root.join(name.as_ref());
 
         if destination.exists() {
-            if let (Some(old_record), Some(new_record)) =
-                (staged_sidecar_record(&source)?, staged_sidecar_record(&destination)?)
-            {
+            if let (Some(old_record), Some(new_record)) = (
+                staged_sidecar_record(&source)?,
+                staged_sidecar_record(&destination)?,
+            ) {
                 let mut normalized_old = old_record.clone();
                 let mut normalized_new = new_record.clone();
                 normalized_old.local_path.clear();
@@ -399,7 +420,9 @@ pub fn set_winfsp_staging_directory(
     #[cfg(target_os = "windows")]
     {
         if windows_host::mount_point(&state.inner).is_some() {
-            return Err("Unmount T: before changing its local write-back staging folder.".to_string());
+            return Err(
+                "Unmount T: before changing its local write-back staging folder.".to_string(),
+            );
         }
 
         let selected = validate_staging_override(&directory)?;
@@ -410,7 +433,9 @@ pub fn set_winfsp_staging_directory(
         // Windows canonicalize can return an extended-length local path. Store
         // the ordinary drive path so it can be validated again on the next run.
         let selected_text = selected.to_string_lossy();
-        let selected_text = selected_text.strip_prefix(r"\\?\").unwrap_or(&selected_text);
+        let selected_text = selected_text
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&selected_text);
         let selected = validate_staging_override(selected_text)?;
 
         // Prove that this folder is writable before copying or changing config.
@@ -436,8 +461,9 @@ pub fn set_winfsp_staging_directory(
             // Keep the previous pointer as a recovery fallback before replacing
             // it. If the process exits between remove and rename, startup can
             // still locate the prior folder and all pending sidecars.
-            std::fs::copy(&config_path, &backup_path)
-                .map_err(|error| format!("Could not back up the previous T: staging setting: {error}"))?;
+            std::fs::copy(&config_path, &backup_path).map_err(|error| {
+                format!("Could not back up the previous T: staging setting: {error}")
+            })?;
         }
         let temporary = config_path.with_extension("json.tmp");
         let encoded = serde_json::to_vec(&selected.to_string_lossy().to_string())
@@ -467,8 +493,6 @@ pub fn set_winfsp_staging_directory(
         })
     }
 }
-
-
 
 fn valid_stage_id(stage_id: &str) -> bool {
     !stage_id.is_empty()
