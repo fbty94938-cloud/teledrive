@@ -14,6 +14,12 @@ use tauri::Emitter;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+fn legacy_stage_is_ready() -> bool {
+    // Older sidecars were only written after cleanup/close. Treat them as
+    // uploadable so upgrading does not strand valid completed write-backs.
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WinFspRequest {
@@ -37,6 +43,8 @@ pub struct WinFspRequest {
     #[serde(default)]
     pub was_remote: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready_to_upload: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub new_path: Option<String>,
     #[serde(default)]
     pub replace_if_exists: bool,
@@ -52,6 +60,8 @@ pub struct WinFspStagedWrite {
     pub updated_at: u64,
     #[serde(default)]
     pub was_remote: bool,
+    #[serde(default = "legacy_stage_is_ready")]
+    pub ready_to_upload: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -507,10 +517,11 @@ fn valid_stage_id(stage_id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-#[tauri::command]
-pub fn list_winfsp_pending_writes(app: tauri::AppHandle) -> Result<Vec<WinFspStagedWrite>, String> {
-    let root = application_staging_root(&app)?;
-    let mut pending = Vec::new();
+fn list_winfsp_staged_writes_from_app(
+    app: &tauri::AppHandle,
+) -> Result<Vec<WinFspStagedWrite>, String> {
+    let root = application_staging_root(app)?;
+    let mut staged = Vec::new();
     for entry in std::fs::read_dir(&root)
         .map_err(|error| format!("Could not inspect T: staging directory: {error}"))?
     {
@@ -546,10 +557,31 @@ pub fn list_winfsp_pending_writes(app: tauri::AppHandle) -> Result<Vec<WinFspSta
         record.size = std::fs::metadata(&canonical_stage)
             .map(|metadata| metadata.len())
             .unwrap_or(record.size);
-        pending.push(record);
+        staged.push(record);
     }
-    pending.sort_by(|left, right| left.updated_at.cmp(&right.updated_at));
-    Ok(pending)
+    staged.sort_by(|left, right| left.updated_at.cmp(&right.updated_at));
+    Ok(staged)
+}
+
+/// All local stages, including unfinished writes that must remain visible on T:
+/// but must never enter the remote upload queue until the final writer closes.
+#[tauri::command]
+pub fn list_winfsp_staged_writes(
+    app: tauri::AppHandle,
+) -> Result<Vec<WinFspStagedWrite>, String> {
+    list_winfsp_staged_writes_from_app(&app)
+}
+
+/// Only stages whose final writer closed and whose bytes were synced are
+/// eligible for upload/recovery.
+#[tauri::command]
+pub fn list_winfsp_pending_writes(
+    app: tauri::AppHandle,
+) -> Result<Vec<WinFspStagedWrite>, String> {
+    Ok(list_winfsp_staged_writes_from_app(&app)?
+        .into_iter()
+        .filter(|record| record.ready_to_upload)
+        .collect())
 }
 
 #[tauri::command]
@@ -771,6 +803,7 @@ mod windows_host {
                 size: staged.map(|value| value.size),
                 updated_at: staged.map(|value| value.updated_at),
                 was_remote: staged.map(|value| value.was_remote).unwrap_or(false),
+                ready_to_upload: staged.map(|value| value.ready_to_upload),
                 new_path: new_path.map(str::to_string),
                 replace_if_exists,
             };
@@ -848,6 +881,7 @@ mod windows_host {
                 size: None,
                 updated_at: None,
                 was_remote: operation.stage_was_remote,
+                ready_to_upload: None,
                 new_path: operation.new_path.clone(),
                 replace_if_exists: operation.replace_if_exists,
             };
@@ -900,6 +934,7 @@ mod windows_host {
         directory_buffer: DirBuffer,
         staged: Option<StagedFile>,
         is_directory: bool,
+        write_handle: bool,
         delete_pending: AtomicBool,
         renamed_path: Mutex<Option<String>>,
     }
@@ -907,6 +942,9 @@ mod windows_host {
     pub struct TeleDriveFileSystem {
         broker: Arc<RequestBroker>,
         staging_root: PathBuf,
+        // Multiple Windows handles can write the same file at once. Do not
+        // publish a stage as uploadable until the final writer is cleaned up.
+        active_writer_handles: Mutex<HashMap<String, usize>>,
     }
 
     impl TeleDriveFileSystem {
@@ -1131,9 +1169,28 @@ mod windows_host {
                 .join(format!("op-{operation_id}.json.tmp"));
             let bytes = serde_json::to_vec(&record)
                 .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            fs::write(&temp, bytes).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            fs::rename(&temp, &target).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            Self::write_synced_atomic(&temp, &target, &bytes)?;
             Ok(record)
+        }
+
+        fn write_synced_atomic(
+            temporary: &Path,
+            target: &Path,
+            bytes: &[u8],
+        ) -> winfsp::Result<()> {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(temporary)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            file.write_all(bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            drop(file);
+            fs::rename(temporary, target)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            Ok(())
         }
 
         fn persist_stage_record(&self, record: &WinFspStagedWrite) -> winfsp::Result<()> {
@@ -1143,9 +1200,7 @@ mod windows_host {
                 .join(format!("{}.json.tmp", record.stage_id));
             let bytes =
                 serde_json::to_vec(record).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            fs::write(&temp, bytes).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            fs::rename(&temp, &target).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            Ok(())
+            Self::write_synced_atomic(&temp, &target, &bytes)
         }
 
         fn create_stage(
@@ -1171,6 +1226,7 @@ mod windows_host {
                 size: 0,
                 updated_at: now,
                 was_remote,
+                ready_to_upload: false,
             };
             if let Err(error) = self.persist_stage_record(&record) {
                 let _ = fs::remove_file(&staged_path);
@@ -1276,6 +1332,7 @@ mod windows_host {
                     size,
                     updated_at: now,
                     was_remote: true,
+                    ready_to_upload: false,
                 };
                 self.persist_stage_record(&record)?;
                 Ok(StagedFile { record })
@@ -1300,7 +1357,11 @@ mod windows_host {
                 .unwrap_or_else(|| context.path.clone())
         }
 
-        fn refresh_stage_record(&self, staged: &StagedFile) -> winfsp::Result<WinFspStagedWrite> {
+        fn refresh_stage_record(
+            &self,
+            staged: &StagedFile,
+            ready_to_upload: Option<bool>,
+        ) -> winfsp::Result<WinFspStagedWrite> {
             let mut base = fs::read(self.stage_record_path(&staged.record.stage_id))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<WinFspStagedWrite>(&bytes).ok())
@@ -1314,8 +1375,40 @@ mod windows_host {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64;
+            if let Some(ready) = ready_to_upload {
+                base.ready_to_upload = ready;
+            }
             self.persist_stage_record(&base)?;
             Ok(base)
+        }
+
+        fn begin_write_handle(&self, staged: &StagedFile) -> winfsp::Result<StagedFile> {
+            // Persist the non-uploadable state before Windows can modify bytes.
+            let updated = self.refresh_stage_record(staged, Some(false))?;
+            self.broker.stage(&updated)?;
+            let mut active = self
+                .active_writer_handles
+                .lock()
+                .map_err(|_| FspError::NTSTATUS(0xC0000184u32 as i32))?;
+            *active.entry(updated.stage_id.clone()).or_insert(0) += 1;
+            Ok(StagedFile { record: updated })
+        }
+
+        fn release_write_handle(&self, stage_id: &str) -> bool {
+            let Ok(mut active) = self.active_writer_handles.lock() else {
+                return false;
+            };
+            match active.get_mut(stage_id) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    active.remove(stage_id);
+                    true
+                }
+                None => false,
+            }
         }
 
         fn read_staged(staged: &StagedFile, buffer: &mut [u8], offset: u64) -> winfsp::Result<u32> {
@@ -1364,10 +1457,11 @@ mod windows_host {
             let is_directory = remote_info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
             let writable = granted_access & WRITE_ACCESS_MASK != 0;
             let staged = if !is_directory && writable {
-                match existing_stage {
-                    Some(stage) => Some(stage),
-                    None => Some(self.stage_existing(&path, remote_info.file_size)?),
-                }
+                let candidate = match existing_stage {
+                    Some(stage) => stage,
+                    None => self.stage_existing(&path, remote_info.file_size)?,
+                };
+                Some(self.begin_write_handle(&candidate)?)
             } else {
                 existing_stage
             };
@@ -1380,6 +1474,7 @@ mod windows_host {
                 directory_buffer: DirBuffer::new(),
                 staged,
                 is_directory,
+                write_handle: !is_directory && writable,
                 delete_pending: AtomicBool::new(false),
                 renamed_path: Mutex::new(None),
             })
@@ -1415,18 +1510,21 @@ mod windows_host {
                     directory_buffer: DirBuffer::new(),
                     staged: None,
                     is_directory: true,
+                    write_handle: false,
                     delete_pending: AtomicBool::new(false),
                     renamed_path: Mutex::new(None),
                 });
             }
 
             let staged = self.create_stage(&path, false)?;
+            let staged = self.begin_write_handle(&staged)?;
             *file_info.as_mut() = Self::staged_file_info(Path::new(&staged.record.local_path))?;
             Ok(RemoteHandle {
                 path,
                 directory_buffer: DirBuffer::new(),
                 staged: Some(staged),
                 is_directory: false,
+                write_handle: true,
                 delete_pending: AtomicBool::new(false),
                 renamed_path: Mutex::new(None),
             })
@@ -1439,6 +1537,11 @@ mod windows_host {
 
         fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, _flags: u32) {
             if context.delete_pending.swap(false, Ordering::AcqRel) {
+                if context.write_handle {
+                    if let Some(staged) = &context.staged {
+                        let _ = self.release_write_handle(&staged.record.stage_id);
+                    }
+                }
                 let mut delete_path = self.current_path(context);
                 let mut stage_id = None;
                 let mut stage_was_remote = false;
@@ -1470,17 +1573,26 @@ mod windows_host {
                 return;
             }
 
-            if let Some(staged) = &context.staged {
-                if let Ok(updated) = self.refresh_stage_record(staged) {
-                    let _ = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&updated.local_path)
-                        .and_then(|file| file.sync_all());
-                    // Upload only after all Windows handles are cleaned up. A
-                    // Flush may happen while Explorer is still writing.
-                    let _ = self.broker.stage(&updated);
-                }
+            let Some(staged) = &context.staged else {
+                return;
+            };
+            if !context.write_handle || !self.release_write_handle(&staged.record.stage_id) {
+                return;
+            }
+
+            // Only the final writer can publish the stage. A crash while any
+            // writer remains open leaves readyToUpload=false on disk, so startup
+            // recovery keeps the bytes local and never uploads a partial file.
+            let synced = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&staged.record.local_path)
+                .and_then(|file| file.sync_all());
+            if synced.is_err() {
+                return;
+            }
+            if let Ok(updated) = self.refresh_stage_record(staged, Some(true)) {
+                let _ = self.broker.stage(&updated);
             }
         }
 
@@ -1627,7 +1739,7 @@ mod windows_host {
                 *file_info = self.file_info(&self.current_path(context))?;
                 return Ok(());
             };
-            let updated = self.refresh_stage_record(staged)?;
+            let updated = self.refresh_stage_record(staged, None)?;
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -1838,6 +1950,7 @@ mod windows_host {
             TeleDriveFileSystem {
                 broker: Arc::clone(&broker),
                 staging_root,
+                active_writer_handles: Mutex::new(HashMap::new()),
             },
         )
         .map_err(|e| format!("Failed to create WinFsp host: {e}"))?;
@@ -2104,6 +2217,7 @@ mod tests {
             size: bytes.len() as u64,
             updated_at: 123,
             was_remote: true,
+            ready_to_upload: true,
         };
         std::fs::write(
             roots.old.join(format!("{stage_id}.json")),
@@ -2145,6 +2259,36 @@ mod tests {
         assert!(migrate_staging_files(&roots.old, &roots.new).is_err());
         let original_bytes = std::fs::read(roots.old.join(format!("{stage_id}.stage"))).unwrap();
         assert_eq!(original_bytes.as_slice(), original);
+    }
+
+    #[test]
+    fn legacy_stage_sidecars_default_to_uploadable() {
+        let record: WinFspStagedWrite = serde_json::from_value(serde_json::json!({
+            "stageId": "stage-legacy-1",
+            "relativePath": "Projects/TraceVeil/config.json",
+            "localPath": "C:/TeleDrive/stage-legacy-1.stage",
+            "size": 12,
+            "updatedAt": 123,
+            "wasRemote": true
+        })).unwrap();
+        assert!(record.ready_to_upload);
+    }
+
+    #[test]
+    fn unfinished_stage_sidecars_remain_not_uploadable_after_round_trip() {
+        let record = WinFspStagedWrite {
+            stage_id: "stage-open-1".to_string(),
+            relative_path: "Projects/TraceVeil/config.json".to_string(),
+            local_path: "C:/TeleDrive/stage-open-1.stage".to_string(),
+            size: 12,
+            updated_at: 123,
+            was_remote: true,
+            ready_to_upload: false,
+        };
+        let value = serde_json::to_value(&record).unwrap();
+        assert_eq!(value.get("readyToUpload").and_then(serde_json::Value::as_bool), Some(false));
+        let restored: WinFspStagedWrite = serde_json::from_value(value).unwrap();
+        assert!(!restored.ready_to_upload);
     }
 
     #[test]
