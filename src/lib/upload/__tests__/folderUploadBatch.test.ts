@@ -36,6 +36,7 @@ vi.mock("sonner", () => ({
 import {
   addFilesToUploadQueue,
   enqueueNativePathsForUpload,
+  recoverPendingWinFspWrites,
   retryAllFailedUploads,
 } from "../uploadManager";
 
@@ -119,6 +120,42 @@ describe("folder upload & native drop batch queue", () => {
 
     // Single 0-byte file showed error toast without blocking valid files
     expect(h.toastError).toHaveBeenCalledTimes(1);
+  });
+
+  it("coalesces concurrent T: recovery and places each durable stage in the shared upload queue once", async () => {
+    const stage = {
+      stageId: "stage-test-42",
+      relativePath: "Projects/TRACEVEIL-X/src/index.ts",
+      localPath: "C:\\TeleDrive\\winfsp-staging\\stage-test-42.stage",
+      size: 4096,
+      updatedAt: 1_797_086_000_000,
+    };
+    let listCalls = 0;
+    h.invoke.mockImplementation(async (command: string) => {
+      if (command === "list_winfsp_pending_writes") {
+        listCalls += 1;
+        return [stage];
+      }
+      return null;
+    });
+
+    const [first, second] = await Promise.all([
+      recoverPendingWinFspWrites(),
+      recoverPendingWinFspWrites(),
+    ]);
+
+    expect(first).toBe(1);
+    expect(second).toBe(1);
+    expect(listCalls).toBe(1);
+    expect(useFileStore.getState().uploadQueue).toHaveLength(1);
+    expect(useFileStore.getState().uploadQueue[0]).toMatchObject({
+      id: "winfsp-stage-test-42",
+      name: "index.ts",
+      folderPath: "/Projects/TRACEVEIL-X/src",
+      status: "pending",
+      priority: "foreground",
+      winfspStageId: "stage-test-42",
+    });
   });
 
   it("summarizes multiple 0-byte skipped files into a single toast and retries failed batch items", () => {
