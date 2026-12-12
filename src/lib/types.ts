@@ -85,6 +85,10 @@ export interface UploadItem {
   replaceExisting?: boolean;
   /** Durable WinFsp staging identifier; removed only after upload + index commit. */
   winfspStageId?: string;
+  /** Pending T: delete intent to apply after this active upload is committed. */
+  deleteAfterUpload?: boolean;
+  /** Durable T: delete operation journal to clear after the trashed index commit. */
+  winfspDeleteOperationId?: string;
   /** Retry bookkeeping for durable filesystem write-back jobs. */
   retryCount?: number;
   nextAttemptAt?: number;
