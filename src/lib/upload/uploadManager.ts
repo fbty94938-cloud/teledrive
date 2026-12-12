@@ -253,6 +253,81 @@ let floodBackoffUntilMs = 0;
  * Telegram rate-limit backoff: small-file batches (< 2 MiB) can overlap 4 RPC
  * pipelines, whereas large multi-part files stay capped at 2 to avoid FLOOD_WAIT.
  */
+function hasNewerWinFspStageRevision(item: UploadItem): boolean {
+  if (!item.winfspStageId) return false;
+  const latest = useFileStore.getState().uploadQueue.find((entry) => entry.id === item.id);
+  return Boolean(
+    latest &&
+    (latest.uploadAgainAfterCurrent === true ||
+      (latest.sourceUpdatedAt ?? 0) > (item.sourceUpdatedAt ?? 0))
+  );
+}
+
+/** Requeue the newest durable T: sidecar revision instead of finalizing an older upload. */
+function requeueLatestWinFspStageRevision(item: UploadItem): boolean {
+  if (!hasNewerWinFspStageRevision(item)) return false;
+  useFileStore.getState().updateQueueItem(item.id, {
+    status: "pending",
+    progress: 0,
+    uploadedBytes: 0,
+    speed: undefined,
+    eta: undefined,
+    error: undefined,
+    nextAttemptAt: undefined,
+    uploadAgainAfterCurrent: false,
+  });
+  void invoke("log_vault_state", {
+    state: `WINFSP_WRITEBACK_NEW_REVISION stage=${item.winfspStageId} old=${item.sourceUpdatedAt ?? 0} new=${useFileStore.getState().uploadQueue.find((entry) => entry.id === item.id)?.sourceUpdatedAt ?? 0}`,
+  }).catch(() => {});
+  scheduleQueueRetry(25);
+  return true;
+}
+
+/** Commit a delete requested while a T: upload was already running. */
+async function commitWinFspDeleteAfterUpload(
+  item: UploadItem,
+  channelId: string,
+): Promise<boolean> {
+  if (!item.winfspStageId) return false;
+  const latest = useFileStore.getState().uploadQueue.find((entry) => entry.id === item.id);
+  if (!latest?.deleteAfterUpload) return false;
+
+  const target = normalizeFolderFullPath(item.folderPath, item.name)
+    .normalize("NFC")
+    .toLocaleLowerCase("en-US");
+  const current = useFileStore.getState().files;
+  let found = false;
+  const next = current.map((file) => {
+    const fullPath = normalizeFolderFullPath(file.folderPath, file.name)
+      .normalize("NFC")
+      .toLocaleLowerCase("en-US");
+    if (fullPath !== target || file.trashed) return file;
+    found = true;
+    return { ...file, trashed: true };
+  });
+  if (!found) {
+    throw new Error(`T: delete-after-upload could not find committed catalog entry: ${item.name}`);
+  }
+
+  useFileStore.getState().setFiles(next);
+  await enqueueSave(channelId, next);
+  if (latest.winfspDeleteOperationId) {
+    await invoke("complete_winfsp_pending_operation", {
+      operationId: latest.winfspDeleteOperationId,
+    });
+  } else {
+    await invoke("complete_winfsp_staged_write", { stageId: item.winfspStageId });
+  }
+  useFileStore.getState().updateQueueItem(item.id, {
+    deleteAfterUpload: undefined,
+    winfspDeleteOperationId: undefined,
+  });
+  await invoke("log_vault_state", {
+    state: `WINFSP_DELETE_AFTER_UPLOAD_OK stage=${item.winfspStageId} name=${item.name}`,
+  }).catch(() => {});
+  return true;
+}
+
 export function resolveMaxConcurrentUploads(
   uploadingItems: Pick<UploadItem, "size">[],
   pendingItems: Pick<UploadItem, "size">[],
