@@ -658,6 +658,14 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
         if (request.wasRemote || preparation === "uploaded" || remoteEntryExists) {
           await trashCatalogPath(request.path);
         }
+        // A crash can leave a not-yet-uploadable local stage that therefore has
+        // no upload-queue item. A cancelled pending stage also has no remote
+        // message. Once any required remote Trash commit succeeds, remove the
+        // local stage as well as its operation journal to avoid orphaned cache
+        // files and stale T: overlays.
+        if (request.stageId) {
+          await invoke("complete_winfsp_staged_write", { stageId: request.stageId });
+        }
         await invoke("complete_winfsp_pending_operation", { operationId });
         pendingDeletePaths.delete(deletePathKey);
         pendingDirectoriesByPath.delete(deletePathKey);
