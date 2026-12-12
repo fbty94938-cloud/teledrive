@@ -1,6 +1,6 @@
 import { Api, utils } from "telegram";
 import { logger } from "@/lib/logger";
-import { getClient } from "./client";
+import { getReadyTelegramClient } from "./readyClient";
 import { getSecret, saveSecret, VAULT_KEY_CHANNEL_ID, channelIdKey } from "../secure/vault";
 import { canonicalChannelId } from "./peerId";
 import { withTelegramRequestPriority } from "./networkTuning";
@@ -49,7 +49,7 @@ async function scoreStorageChannelCandidate(
   entity: any,
   isCreator: boolean
 ): Promise<number> {
-  const client = getClient();
+  const client = await getReadyTelegramClient();
   let score = isCreator ? 1 : 0;
   const target = entity ?? id;
 
@@ -112,7 +112,7 @@ async function scoreStorageChannelCandidate(
  * If multiple matching channels exist, prefer the one holding a TeleDrive index.
  */
 async function searchStorageChannelInDialogs(): Promise<DialogSearchResult> {
-  const client = getClient();
+  const client = await getReadyTelegramClient();
   let complete = true;
   const matches: Array<{ id: string; entity: any; isCreator: boolean }> = [];
   const seenIds = new Set<string>();
@@ -161,7 +161,7 @@ async function searchStorageChannelInDialogs(): Promise<DialogSearchResult> {
 }
 
 export async function ensureStorageChannel(phone: string): Promise<string> {
-  const client = getClient();
+  const client = await getReadyTelegramClient();
   const phoneKey = channelIdKey(phone);
 
   // ── 1. Phone-specific vault key (fast path) ──────────────────────────────
@@ -313,7 +313,7 @@ export interface EligibleChannel {
  * Lists existing channels/groups in the user's account where they have permission to post.
  */
 export async function listEligibleStorageChannels(): Promise<EligibleChannel[]> {
-  const client = getClient();
+  const client = await getReadyTelegramClient();
   const eligible: EligibleChannel[] = [];
   const seenIds = new Set<string>();
 
@@ -356,7 +356,7 @@ export async function setCustomStorageChannel(
   phone: string,
   channelInput: string
 ): Promise<string> {
-  const client = getClient();
+  const client = await getReadyTelegramClient();
   const target = parseChannelInput(channelInput);
 
   const peer = await withTelegramRequestPriority("interactive", () => client.getEntity(target));
