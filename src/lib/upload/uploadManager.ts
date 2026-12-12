@@ -405,7 +405,7 @@ export async function processQueue(): Promise<void> {
     const allPendingItems = refreshedQueue.filter((item) => item.status === "pending");
     const pendingItems = prioritizePendingUploads(allPendingItems);
     const deferredRetryMs = nextDeferredUploadRetryMs(allPendingItems);
-    const uploadingItems = uploadQueue.filter((item) => item.status === "uploading");
+    const uploadingItems = refreshedQueue.filter((item) => item.status === "uploading");
 
     // Never start uploads onto an unknown index. Items stay `pending`; the
     // bootstrap retry loop calls processQueue() as soon as discovery is ready.
