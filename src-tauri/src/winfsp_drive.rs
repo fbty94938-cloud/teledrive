@@ -712,7 +712,7 @@ mod windows_host {
                     staged: None,
                     is_directory: true,
                     delete_pending: AtomicBool::new(false),
-                renamed_path: Mutex::new(None),
+                    renamed_path: Mutex::new(None),
                 });
             }
 
