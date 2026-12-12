@@ -428,9 +428,16 @@ export async function processQueue(): Promise<void> {
 
     // Recheck edit locks after the awaited diagnostic write. An Explorer open
     // may have reserved a T: stage while this queue pass was suspended.
-    const safeItemsToStart = itemsToStart.filter(
-      (item) => !item.winfspStageId || !winfspStagesBeingEdited.has(item.winfspStageId),
-    );
+    const latestQueue = useFileStore.getState().uploadQueue;
+    const safeItemsToStart = itemsToStart.flatMap((candidate) => {
+      const current = latestQueue.find((item) => item.id === candidate.id);
+      if (!current || current.status !== "pending") return [];
+      if (current.winfspStageId && winfspStagesBeingEdited.has(current.winfspStageId)) return [];
+      if (current.telegramChannelId && current.telegramChannelId !== activeChannelId) return [];
+      // Start with the latest item value, not a stale candidate captured before
+      // the awaited logger or an Explorer edit/replace operation.
+      return [current];
+    });
     if (safeItemsToStart.length === 0) {
       isProcessing = false;
       return;
