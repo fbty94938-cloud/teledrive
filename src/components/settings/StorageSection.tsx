@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open as openDirectoryDialog } from "@tauri-apps/plugin-dialog";
 import { logger } from "@/lib/logger";
 import { HardDrive, RefreshCw, Info, Loader2, Files, Folder, Trash2, ShieldCheck, RotateCcw, Radio, MessageSquare, ArrowLeftRight } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
@@ -38,6 +39,11 @@ interface WinFspDriveStatus {
   mountPoint: string | null;
   readOnly: boolean;
   phase: string;
+}
+
+interface WinFspStagingInfo {
+  path: string;
+  isDefault: boolean;
 }
 
 function formatBytes(bytes: number): string {
@@ -79,6 +85,7 @@ export default function StorageSection() {
   const openRecovery = useRecoveryStore((s) => s.openFor);
 
   const [winfspStatus, setWinfspStatus] = useState<WinFspDriveStatus | null>(null);
+  const [winfspStagingInfo, setWinfspStagingInfo] = useState<WinFspStagingInfo | null>(null);
   const [winfspBusy, setWinfspBusy] = useState(false);
   const [autoMountTDrive, setAutoMountTDrive] = useState(
     () => typeof localStorage === "undefined" || localStorage.getItem("teledrive.autoMountTDrive") !== "false",
@@ -92,6 +99,13 @@ export default function StorageSection() {
     } catch (error) {
       logger.debug("[StorageSection] WinFsp status unavailable:", error);
       setWinfspStatus(null);
+    }
+    try {
+      const staging = await invoke<WinFspStagingInfo>("get_winfsp_staging_directory");
+      setWinfspStagingInfo(staging);
+    } catch (error) {
+      logger.debug("[StorageSection] T: staging directory unavailable:", error);
+      setWinfspStagingInfo(null);
     }
   }, []);
 
@@ -142,6 +156,33 @@ export default function StorageSection() {
       setWinfspBusy(false);
     }
   }, [refreshWinFspStatus]);
+
+  const handleChooseWinFspStagingDirectory = useCallback(async () => {
+    if (isWebRuntime()) return;
+    if (winfspStatus?.mounted) {
+      toast.error("Unmount T: before changing its local write-back folder.");
+      return;
+    }
+    try {
+      const selected = await openDirectoryDialog({
+        directory: true,
+        multiple: false,
+        title: "Choose a local folder for TeleDrive T: write-back staging",
+      });
+      if (typeof selected !== "string" || !selected) return;
+
+      setWinfspBusy(true);
+      const staging = await invoke<WinFspStagingInfo>("set_winfsp_staging_directory", {
+        directory: selected,
+      });
+      setWinfspStagingInfo(staging);
+      toast.success("T: write-back folder changed. Existing pending stages were preserved.");
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Could not change the T: write-back folder."));
+    } finally {
+      setWinfspBusy(false);
+    }
+  }, [winfspStatus?.mounted]);
 
 
   useEffect(() => {
@@ -638,6 +679,31 @@ export default function StorageSection() {
               ? "T: reads remote files on demand and supports creating, editing, renaming and deleting files. Writes are first synced to durable local staging, then uploaded through the shared TeleDrive queue; the staging copy stays until the Telegram file and catalog commit succeed. Keep active WSL VHDX files local—T: is a file-level cloud drive, not a block device."
               : "Waiting for the active Telegram account and initial catalog sync before mounting."}
           </p>
+          <div className="rounded-xl bg-slate-50 dark:bg-white/[0.03] border border-slate-200/70 dark:border-white/[0.06] p-3 space-y-2">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-medium text-[#444746] dark:text-[#C4C7C5]">
+                  Local write-back folder
+                </p>
+                <p className="text-[11px] text-[#747775] dark:text-[#8E918F] break-all">
+                  {winfspStagingInfo?.path ?? "Loading local staging path…"}
+                  {winfspStagingInfo?.isDefault ? " · default AppData location" : ""}
+                </p>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={winfspBusy || winfspStatus.mounted}
+                onClick={() => void handleChooseWinFspStagingDirectory()}
+                className="rounded-full text-xs font-medium h-8 px-3 shrink-0"
+              >
+                Choose folder
+              </Button>
+            </div>
+            <p className="text-[11px] text-[#747775] dark:text-[#8E918F]">
+              Choose a local fixed/removable disk with enough free space (for example D:\TeleDrive-Staging). Network shares and T: itself are rejected. Pending write-back files and journals are copied before the location changes.
+            </p>
+          </div>
           <label className="flex items-center gap-2 text-xs text-[#444746] dark:text-[#C4C7C5]">
             <input
               type="checkbox"
