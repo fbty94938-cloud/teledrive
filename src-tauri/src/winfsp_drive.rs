@@ -32,6 +32,8 @@ pub struct WinFspRequest {
     pub local_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
     #[serde(default)]
     pub was_remote: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,6 +364,7 @@ mod windows_host {
                 operation_id: None,
                 local_path: staged.map(|value| value.local_path.clone()),
                 size: staged.map(|value| value.size),
+                updated_at: staged.map(|value| value.updated_at),
                 was_remote: staged.map(|value| value.was_remote).unwrap_or(false),
                 new_path: new_path.map(str::to_string),
                 replace_if_exists,
@@ -438,6 +441,7 @@ mod windows_host {
                 operation_id: Some(operation.operation_id.clone()),
                 local_path: None,
                 size: None,
+                updated_at: None,
                 was_remote: operation.stage_was_remote,
                 new_path: operation.new_path.clone(),
                 replace_if_exists: operation.replace_if_exists,
@@ -995,14 +999,10 @@ mod windows_host {
                             stage_was_remote = record.was_remote;
                         }
                     }
+                    // Always journal staged deletes, including files not yet
+                    // uploaded. The WebView can cancel pending jobs or defer a
+                    // delete until an in-flight upload has committed.
                     stage_id = Some(staged.record.stage_id.clone());
-                    if !stage_was_remote {
-                        // A newly created T: file that has never been committed
-                        // remotely can be discarded locally without a catalog RPC.
-                        let _ = fs::remove_file(&staged.record.local_path);
-                        let _ = fs::remove_file(self.stage_record_path(&staged.record.stage_id));
-                        return;
-                    }
                 }
                 // Write the delete intent durably before notifying the WebView.
                 // If the process/network disappears, the intent is replayed on
