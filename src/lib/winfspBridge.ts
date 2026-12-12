@@ -67,12 +67,21 @@ function stagedPathEntry(relativePath: string): WinFspStagedWriteInput | undefin
 }
 
 async function activeStorageChannelId(): Promise<string> {
+  // Resolve the channel from the authenticated account first. A cached file
+  // array may briefly belong to the previous account during account switching.
+  const phoneNumber = useAuthStore.getState().phoneNumber;
+  if (phoneNumber) {
+    const activeChannelId = await getStorageChannelId(phoneNumber);
+    if (!activeChannelId) {
+      throw new Error("The active account has no configured Telegram storage channel.");
+    }
+    return activeChannelId;
+  }
+
+  // Only use catalog metadata as a fallback when no authenticated phone exists.
   const existing = useFileStore.getState().files.find((file) => file.channelId)?.channelId;
   if (existing) return existing;
-  const phoneNumber = useAuthStore.getState().phoneNumber;
-  const channelId = await getStorageChannelId(phoneNumber);
-  if (!channelId) throw new Error("Telegram storage channel is not configured.");
-  return channelId;
+  throw new Error("Telegram storage channel is not configured.");
 }
 
 function splitVirtualPath(fullPath: string): { name: string; folderPath: string } {
