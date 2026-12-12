@@ -534,8 +534,7 @@ describe("backup runner", () => {
     expect(uploadMock.mock.calls[0][4]).toBe("/TeleDrive Backups/Old Name (macos)/root");
   });
 
-  it("pauses new file uploads until the Telegram catalog queue clears its flood-wait", async () => {
-    vi.useFakeTimers();
+  it("continues file uploads while only the Telegram catalog queue is rate-limited", async () => {
     h.catalogRateLimited = true;
     walkMock.mockResolvedValue(walk([
       { relPath: "first.txt" },
@@ -543,21 +542,11 @@ describe("backup runner", () => {
     ]));
     uploadMock.mockResolvedValue({ id: 9301 } as any);
 
-    const run = runBackup({ triggeredBy: "manual" });
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(uploadMock).not.toHaveBeenCalled();
-
-    h.catalogRateLimited = false;
-    await vi.advanceTimersByTimeAsync(1_000);
-    const result = await run;
+    const result = await runBackup({ triggeredBy: "manual" });
 
     expect(result.filesUploaded).toBe(2);
     expect(result.status).toBe("success");
     expect(uploadMock).toHaveBeenCalledTimes(2);
-    vi.useRealTimers();
   });
 
   it("pauses every remaining backup worker after one upload receives Telegram FLOOD_WAIT", async () => {
