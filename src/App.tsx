@@ -55,6 +55,26 @@ import {
 
 let startupWinFspMountInFlight = false;
 let startupWinFspMountedThisSession = false;
+let startupWinFspRecoveryPromise: Promise<void> | null = null;
+
+function recoverStartupWinFspWork(): Promise<void> {
+  if (startupWinFspRecoveryPromise) return startupWinFspRecoveryPromise;
+  startupWinFspRecoveryPromise = (async () => {
+    await listenForWinFspRequests();
+    // Recover interrupted local stages regardless of whether auto-mount is on.
+    await recoverWinFspInterruptedStages();
+    await recoverPendingWinFspWrites(true);
+    // Replay rename/delete/mkdir intents before dispatching queued write-backs.
+    await recoverPendingWinFspOperations();
+    await recoverPendingWinFspWrites(true);
+    await processQueue();
+  })().catch((error) => {
+    logger.warn("[WinFsp] Startup write-back recovery failed; durable local state is retained:", error);
+  }).finally(() => {
+    startupWinFspRecoveryPromise = null;
+  });
+  return startupWinFspRecoveryPromise;
+}
 
 // Full-screen spinner fallback
 function LoadingFallback() {
@@ -256,10 +276,18 @@ function App() {
     };
   }, []);
 
+  // Durable T: write-back recovery is independent of the mount preference.
+  // Pending stages and operation journals must sync to Telegram after login
+  // even when the user has explicitly chosen not to expose T: in Explorer.
+  useEffect(() => {
+    if (!isAuthenticated || isWebRuntime() || !bootstrapComplete) return;
+    void recoverStartupWinFspWork();
+  }, [isAuthenticated, bootstrapComplete]);
+
   // Automatically mount T: on Windows once a cached/complete catalog is
-  // available. Native stages and rename/delete/mkdir journals are recovered
-  // before the filesystem is exposed to Explorer. An explicit unmount is
-  // respected for the rest of this app session.
+  // available. The recovery sequence above runs independently; mounting only
+  // exposes the filesystem to Explorer. An explicit unmount is respected for
+  // the rest of this app session.
   const canAutoMountTDrive =
     bootstrapComplete && (indexLoadState === "ready" || cachedFileCount > 0);
 
@@ -300,17 +328,7 @@ function App() {
           return;
         }
 
-        await listenForWinFspRequests();
-        // No Windows writer handle survives a previous TeleDrive process.
-        // Sync and release any interrupted local stages before resuming their
-        // uploads; an unfinished write is never discarded on startup.
-        await recoverWinFspInterruptedStages();
-        await recoverPendingWinFspWrites(true);
-        // Replay the native rename/delete/mkdir journal before exposing T:.
-        // Failures remain journaled and the bridge retries them in the background.
-        await recoverPendingWinFspOperations();
-        await recoverPendingWinFspWrites(true);
-        await processQueue();
+        await recoverStartupWinFspWork();
 
         if (!active) return;
         await invoke("start_winfsp_remote_mount", { mountPoint: "T:" });
