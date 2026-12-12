@@ -207,7 +207,7 @@ export function isRetryableUploadError(error: unknown): boolean {
   if (/file not found|no valid file|invalid (?:file|path|media|peer)|unsupported (?:file|media)|exceeds (?:the )?(?:free|premium)|file too large|channel not configured|channel is private|forbidden|unauthorized|permission denied|access denied|auth_key_unregistered|user_deactivated/i.test(message)) {
     return false;
   }
-  return /FLOOD_WAIT|wait of \d+ seconds is required|network|timed? ?out|timeout|disconnect|connection|transport|not initialized|RPC_CALL_FAIL|temporar|socket|ECONN|ENET|EAI_AGAIN|429|502|503|504/i.test(message);
+  return /FLOOD_WAIT|wait of \d+ seconds is required|network|failed to fetch|timed? ?out|timeout|disconnect|connection|transport|not initialized|RPC_CALL_FAIL|temporar|socket|ECONN|ENET|EAI_AGAIN|429|502|503|504/i.test(message);
 }
 
 export function uploadRetryDelayMs(retryCount: number): number {
