@@ -2360,6 +2360,7 @@ pub fn run() {
             winfsp_drive::stop_winfsp_mount,
             winfsp_drive::respond_winfsp_request,
             winfsp_drive::list_winfsp_pending_writes,
+            winfsp_drive::bind_winfsp_staged_write_channel,
             winfsp_drive::complete_winfsp_staged_write,
         ])
         .setup(|app| {
