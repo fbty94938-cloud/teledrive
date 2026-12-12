@@ -41,6 +41,16 @@ import {
 } from "./lib/storage/localIndexCache";
 import { listSavedAccounts } from "./lib/telegram/accounts";
 import { getStorageChannelId } from "./lib/telegram/channelManager";
+import { isWebRuntime } from "./lib/runtime/bridge";
+import {
+  listenForWinFspRequests,
+  recoverPendingWinFspOperations,
+} from "./lib/winfspBridge";
+import {
+  initializePersistentUploadQueue,
+  processQueue,
+  recoverPendingWinFspWrites,
+} from "./lib/upload/uploadManager";
 
 // Full-screen spinner fallback
 function LoadingFallback() {
@@ -122,6 +132,9 @@ function App() {
   const [isRestoring, setIsRestoring] = useState(true);
   const [splashProgress, setSplashProgress] = useState(20);
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
+  const indexLoadState = useFileStore((state) => state.indexLoadState);
+  const bootstrapComplete = useFileStore((state) => state.bootstrapComplete);
+  const cachedFileCount = useFileStore((state) => state.files.length);
   const { t } = useTranslation("drive");
   const [status, setStatus] = useState(() => t("splash.connecting"));
 
@@ -151,6 +164,11 @@ function App() {
         }
 
         if (sessionString && active) {
+          // Restore native path-based upload jobs before Telegram bootstrap. They
+          // remain pending until index discovery is ready and reuse their saved
+          // per-file multipart checkpoints.
+          await initializePersistentUploadQueue();
+
           // Pre-authenticate the user immediately so route guards resolve and layouts mount
           useAuthStore.getState().setSession(sessionString, phoneNumber, {
             accountId: activeAccount?.id ?? (phoneNumber.trim() || null),
@@ -233,6 +251,72 @@ function App() {
       active = false;
     };
   }, []);
+
+  // Automatically mount T: on Windows once a cached/complete catalog is
+  // available. Native stages and rename/delete/mkdir journals are recovered
+  // before the filesystem is exposed to Explorer.
+  useEffect(() => {
+    if (
+      !isAuthenticated ||
+      isWebRuntime() ||
+      !bootstrapComplete ||
+      (indexLoadState !== "ready" && cachedFileCount === 0) ||
+      localStorage.getItem("teledrive.autoMountTDrive") === "false"
+    ) {
+      return;
+    }
+
+    let active = true;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let completed = false;
+
+    const attemptMount = async () => {
+      try {
+        const status = await invoke<{
+          platformSupported: boolean;
+          driverInstalled: boolean;
+          runtimeInitialized: boolean;
+          mounted: boolean;
+        }>("get_winfsp_drive_status");
+        if (!active || !status.platformSupported || !status.driverInstalled || !status.runtimeInitialized) {
+          completed = true;
+          return;
+        }
+        if (status.mounted) {
+          completed = true;
+          return;
+        }
+
+        await listenForWinFspRequests();
+        await recoverPendingWinFspWrites(true);
+        // Failed operations remain on the native journal and are retried by
+        // the WinFsp bridge while the drive is mounted.
+        await recoverPendingWinFspOperations();
+        await recoverPendingWinFspWrites(true);
+        await processQueue();
+
+        if (!active) return;
+        await invoke("start_winfsp_remote_mount", { mountPoint: "T:" });
+        completed = true;
+        logger.info("[WinFsp] T: automatically mounted with pending writes recovered.");
+      } catch (error) {
+        logger.info("[WinFsp] Automatic T: mount did not complete; retrying safely:", error);
+      }
+
+      if (active && !completed && !retryTimer) {
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          void attemptMount();
+        }, 30_000);
+      }
+    };
+
+    void attemptMount();
+    return () => {
+      active = false;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
+  }, [isAuthenticated, indexLoadState, bootstrapComplete, cachedFileCount]);
 
   if (isRestoring) {
     return <SplashLoader status={status} progress={splashProgress} />;
