@@ -2026,7 +2026,95 @@ pub fn normalize_catalog_path(input: &str) -> Result<String, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_catalog_path, valid_stage_id};
+    use super::{
+        migrate_staging_files, normalize_catalog_path, valid_stage_id, WinFspStagedWrite,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestStagingRoots {
+        old: std::path::PathBuf,
+        new: std::path::PathBuf,
+    }
+
+    impl TestStagingRoots {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let base = std::env::temp_dir().join(format!(
+                "teledrive-winfsp-migration-{}-{nonce}",
+                std::process::id()
+            ));
+            let old = base.join("old");
+            let new = base.join("new");
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::create_dir_all(&new).unwrap();
+            Self { old, new }
+        }
+    }
+
+    impl Drop for TestStagingRoots {
+        fn drop(&mut self) {
+            if let Some(parent) = self.old.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
+
+    #[test]
+    fn migrates_staged_bytes_and_rewrites_sidecar_to_new_location() {
+        let roots = TestStagingRoots::new();
+        let stage_id = "stage-migration-123";
+        let bytes = b"durable pending write-back bytes";
+        std::fs::write(roots.old.join(format!("{stage_id}.stage")), bytes).unwrap();
+        let record = WinFspStagedWrite {
+            stage_id: stage_id.to_string(),
+            relative_path: "Projects/TraceVeil/config.json".to_string(),
+            local_path: roots.old.join(format!("{stage_id}.stage")).to_string_lossy().into_owned(),
+            size: bytes.len() as u64,
+            updated_at: 123,
+            was_remote: true,
+        };
+        std::fs::write(
+            roots.old.join(format!("{stage_id}.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        migrate_staging_files(&roots.old, &roots.new).unwrap();
+
+        let migrated_bytes = std::fs::read(roots.new.join(format!("{stage_id}.stage"))).unwrap();
+        assert_eq!(migrated_bytes, bytes);
+        let migrated: WinFspStagedWrite = serde_json::from_slice(
+            &std::fs::read(roots.new.join(format!("{stage_id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            migrated.local_path,
+            roots.new.join(format!("{stage_id}.stage")).to_string_lossy()
+        );
+        // The old folder remains intact until the new location is activated.
+        assert_eq!(
+            std::fs::read(roots.old.join(format!("{stage_id}.stage"))).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn refuses_conflicting_stage_data_without_touching_the_previous_copy() {
+        let roots = TestStagingRoots::new();
+        let stage_id = "stage-collision-456";
+        let original = b"original staged bytes";
+        std::fs::write(roots.old.join(format!("{stage_id}.stage")), original).unwrap();
+        std::fs::write(roots.new.join(format!("{stage_id}.stage")), b"different bytes").unwrap();
+
+        assert!(migrate_staging_files(&roots.old, &roots.new).is_err());
+        assert_eq!(
+            std::fs::read(roots.old.join(format!("{stage_id}.stage"))).unwrap(),
+            original
+        );
+    }
 
     #[test]
     fn normalizes_separators_and_dot_components() {
