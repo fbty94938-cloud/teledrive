@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { stableTelegramRandomId, withTelegramChannelRequest } from "../channelRequest";
+import { stableTelegramRandomId, withTelegramChannelRequest, withTelegramChannelTransfer } from "../channelRequest";
 import {
   getTelegramFloodWaitUntil,
   recordTelegramFloodWait,
@@ -20,6 +20,10 @@ vi.mock("../networkTuning", () => ({
     await state.onAcquire?.();
     return operation();
   },
+  withTelegramTransferSlot: async (
+    _direction: string,
+    operation: () => Promise<unknown>,
+  ) => operation(),
 }));
 
 class MemoryStorage {
@@ -82,6 +86,39 @@ describe("per-channel Telegram request permit", () => {
     await vi.advanceTimersByTimeAsync(2_750);
     await expect(request).resolves.toBe("done");
     expect(state.acquired).toBeGreaterThanOrEqual(2);
+    expect(operation).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not let a catalog-only FloodWait block the transfer lane", async () => {
+    recordTelegramFloodWait(
+      CHANNEL,
+      3,
+      new Error("A wait of 3 seconds is required (caused by messages.SendMessage)"),
+    );
+    const operation = vi.fn(async () => "uploaded");
+    await expect(
+      withTelegramChannelTransfer(CHANNEL, "upload", operation),
+    ).resolves.toBe("uploaded");
+    expect(operation).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits on catalog FloodWaits when the catalog lane is selected", async () => {
+    recordTelegramFloodWait(
+      CHANNEL,
+      2,
+      new Error("A wait of 2 seconds is required (caused by messages.EditMessage)"),
+    );
+    const operation = vi.fn(async () => "saved");
+    const request = withTelegramChannelRequest(
+      CHANNEL,
+      "background",
+      operation,
+      undefined,
+      "catalog",
+    );
+    expect(operation).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_750);
+    await expect(request).resolves.toBe("saved");
     expect(operation).toHaveBeenCalledTimes(1);
   });
 
