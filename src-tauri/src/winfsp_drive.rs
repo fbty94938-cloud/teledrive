@@ -42,7 +42,7 @@ pub struct WinFspRequest {
     pub replace_if_exists: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WinFspStagedWrite {
     pub stage_id: String,
