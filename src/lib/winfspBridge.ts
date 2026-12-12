@@ -490,6 +490,16 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
       return { created: true };
     case "rename":
       if (!request.newPath) throw new Error("T: rename destination is missing.");
+      if (request.stageId) {
+        const channelId = await activeStorageChannelId();
+        // Bind the durable stage before the remote rename is committed. If the
+        // process exits after the catalog change, startup recovery can safely
+        // finish the local journal in this same account.
+        await invoke("bind_winfsp_staged_write_channel", {
+          stageId: request.stageId,
+          channelId,
+        });
+      }
       await renameCatalogPath(request.path, request.newPath, request.replaceIfExists === true);
       return { renamed: true };
     case "delete": {
