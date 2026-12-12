@@ -10,7 +10,10 @@ const { clientMock } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("../client", () => ({ getClient: () => clientMock }));
+vi.mock("../client", () => ({
+  getClient: () => clientMock,
+  getReadyClient: async () => clientMock,
+}));
 
 vi.mock("../../secure/vault", () => ({
   getSecret: vi.fn(),
