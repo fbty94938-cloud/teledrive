@@ -63,9 +63,16 @@ pub struct WinFspStagedWrite {
     /// Existing files are not uploadable until their initial remote copy finishes.
     #[serde(default = "default_stage_ready")]
     pub ready_for_upload: bool,
+    /// True once an existing remote file has been fully materialized locally.
+    #[serde(default = "default_stage_materialized")]
+    pub materialization_complete: bool,
+    /// PID that owns an active writable handle for this stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_pid: Option<u32>,
 }
 
 fn default_stage_ready() -> bool { true }
+fn default_stage_materialized() -> bool { true }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,6 +142,38 @@ pub fn list_winfsp_pending_writes(
         if !canonical_stage.starts_with(&canonical_root) {
             continue;
         }
+        #[cfg(target_os = "windows")]
+        {
+            let current_pid = std::process::id();
+            if record.writer_pid == Some(current_pid) {
+                // The current process still owns a write handle. Never enqueue
+                // bytes while Explorer may still be modifying the local stage.
+                continue;
+            }
+            if !record.materialization_complete {
+                // The previous process stopped during the initial copy of a
+                // remote file. Drop only this partial cache; the cloud original
+                // remains untouched and can be materialized again on next open.
+                let _ = std::fs::remove_file(&staged_path);
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            if !record.ready_for_upload || record.writer_pid.is_some() {
+                record.ready_for_upload = true;
+                record.writer_pid = None;
+                record.updated_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                windows_host::persist_stage_record_file(&root, &record)
+                    .map_err(|_| "Could not recover durable T: write-back journal".to_string())?;
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        if !record.ready_for_upload || !record.materialization_complete {
+            continue;
+        }
+
         record.local_path = canonical_stage.to_string_lossy().into_owned();
         record.size = std::fs::metadata(&canonical_stage)
             .map(|metadata| metadata.len())
@@ -298,7 +337,7 @@ mod windows_host {
         }
     }
 
-    fn persist_stage_record_file(
+    pub(super) fn persist_stage_record_file(
         staging_root: &Path,
         record: &WinFspStagedWrite,
     ) -> winfsp::Result<()> {
