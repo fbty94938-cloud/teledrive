@@ -117,7 +117,7 @@ pub fn list_winfsp_pending_writes(
             Ok(bytes) => bytes,
             Err(_) => continue,
         };
-        let mut record: WinFspStagedWrite = match serde_json::from_slice(&bytes) {
+        let mut record: WinFspStagedWrite = match serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
             Ok(record) => record,
             Err(_) => continue,
         };
@@ -705,7 +705,7 @@ mod windows_host {
                     Ok(bytes) => bytes,
                     Err(_) => continue,
                 };
-                let record: WinFspStagedWrite = match serde_json::from_slice(&bytes) {
+                let record: WinFspStagedWrite = match serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
                     Ok(record) if valid_stage_id(&record.stage_id) => record,
                     _ => continue,
                 };
@@ -1093,7 +1093,7 @@ mod windows_host {
                         // Flush may happen while Explorer is still writing. On
                         // transport failure the durable stage is retained and
                         // startup recovery will queue it again.
-                        if let Err(error) = self.broker.stage(&updated) {
+                        if let Err(error) = self.broker.stage(&updated.record) {
                             self.broker.report_writeback_error(
                                 &updated,
                                 format!("Could not enqueue staged write-back: {error:?}"),
