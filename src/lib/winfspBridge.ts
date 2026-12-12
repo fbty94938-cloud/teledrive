@@ -14,7 +14,12 @@ import {
   StreamDecryptor,
 } from "@/lib/secure/e2ee";
 import { isWebRuntime } from "@/lib/runtime/bridge";
-import { enqueueWinFspStagedWrite, createWinFspDirectory, type WinFspStagedWriteInput } from "@/lib/upload/uploadManager";
+import {
+  enqueueWinFspStagedWrite,
+  createWinFspDirectory,
+  prepareWinFspStagedDelete,
+  type WinFspStagedWriteInput,
+} from "@/lib/upload/uploadManager";
 import { enqueueSave } from "@/lib/storage/indexQueue";
 import { useAuthStore } from "@/stores/authStore";
 import { getStorageChannelId } from "@/lib/telegram/channelManager";
@@ -26,10 +31,22 @@ interface WinFspRequest {
   offset?: number;
   length?: number;
   stageId?: string;
+  operationId?: string;
   localPath?: string;
   size?: number;
+  wasRemote?: boolean;
   newPath?: string;
   replaceIfExists?: boolean;
+}
+
+interface WinFspPendingOperation {
+  operationId: string;
+  operation: "rename" | "delete";
+  relativePath: string;
+  newPath?: string;
+  replaceIfExists: boolean;
+  stageId?: string;
+  stageWasRemote: boolean;
 }
 
 interface WinFspEntry {
@@ -85,11 +102,19 @@ function splitVirtualPath(fullPath: string): { name: string; folderPath: string 
   };
 }
 
-function scheduleCatalogSnapshot(files: TeleFile[], channelId: string): void {
+async function scheduleCatalogSnapshot(files: TeleFile[], channelId: string): Promise<void> {
+  const previous = useFileStore.getState().files;
   useFileStore.getState().setFiles(files);
-  void enqueueSave(channelId, files).catch((error) => {
-    logger.warn("[WinFsp] Catalog mutation queued for retry:", error);
-  });
+  try {
+    // enqueueSave resolves only after the index transaction is durably committed.
+    // The native operation journal remains on disk until this promise succeeds.
+    await enqueueSave(channelId, files);
+  } catch (error) {
+    useFileStore.getState().setFiles(previous);
+    indexedFiles = null;
+    catalogIndex = null;
+    throw error;
+  }
 }
 
 async function renameCatalogPath(
@@ -148,7 +173,7 @@ async function renameCatalogPath(
           : normalizeFolderPath(parts.length ? `/${parts.join("/")}` : "/"),
       };
     });
-  scheduleCatalogSnapshot(next, channelId);
+  await scheduleCatalogSnapshot(next, channelId);
 }
 
 async function trashCatalogPath(relativePath: string): Promise<void> {
@@ -171,7 +196,7 @@ async function trashCatalogPath(relativePath: string): Promise<void> {
       : file;
   });
   const channelId = await activeStorageChannelId();
-  scheduleCatalogSnapshot(next, channelId);
+  await scheduleCatalogSnapshot(next, channelId);
 }
 
 function getCatalogIndex(): CatalogIndex {
@@ -412,6 +437,8 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
         relativePath: request.path,
         localPath: request.localPath,
         size: Math.max(0, Number(request.size)),
+        updatedAt: Date.now(),
+        wasRemote: request.wasRemote === true,
       };
       for (const [oldKey, pending] of pendingStagesByPath) {
         if (pending.stageId === stage.stageId) pendingStagesByPath.delete(oldKey);
@@ -426,13 +453,79 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
     case "rename":
       if (!request.newPath) throw new Error("T: rename destination is missing.");
       await renameCatalogPath(request.path, request.newPath, request.replaceIfExists === true);
+      if (request.stageId) {
+        for (const [key, staged] of pendingStagesByPath) {
+          if (staged.stageId !== request.stageId) continue;
+          pendingStagesByPath.delete(key);
+          pendingStagesByPath.set(pathKey(catalogPath(request.newPath)), {
+            ...staged,
+            relativePath: request.newPath,
+            updatedAt: Date.now(),
+          });
+        }
+      }
+      if (request.operationId) {
+        await invoke("complete_winfsp_pending_operation", {
+          operationId: request.operationId,
+        });
+      }
       return { renamed: true };
-    case "delete":
+    case "delete": {
+      const operationId = request.operationId;
+      if (request.stageId && operationId) {
+        const preparation = prepareWinFspStagedDelete(request.stageId, operationId);
+        pendingStagesByPath.delete(pathKey(catalogPath(request.path)));
+
+        if (preparation === "deferred") {
+          // Keep both the sidecar and operation journal until the in-flight
+          // upload commits. Its final index entry will be written directly to Trash.
+          if (request.wasRemote || findEntry(request.path)) {
+            await trashCatalogPath(request.path);
+          }
+          return { deleted: true, pendingUpload: true };
+        }
+
+        const remoteEntryExists = Boolean(findEntry(request.path));
+        if (request.wasRemote || preparation === "uploaded" || remoteEntryExists) {
+          await trashCatalogPath(request.path);
+        }
+        await invoke("complete_winfsp_pending_operation", { operationId });
+        return { deleted: true };
+      }
+
       await trashCatalogPath(request.path);
+      if (operationId) {
+        await invoke("complete_winfsp_pending_operation", { operationId });
+      }
       return { deleted: true };
+    }
     default:
       throw new Error(`Unsupported WinFsp operation: ${request.operation}`);
   }
+}
+
+/**
+ * Replay T: rename/delete intents left by a process or network interruption.
+ * The native side removes each journal entry only after this function commits
+ * the matching catalog operation.
+ */
+export async function recoverPendingWinFspOperations(): Promise<number> {
+  const operations = await invoke<WinFspPendingOperation[]>("list_winfsp_pending_operations");
+  let recovered = 0;
+  for (const operation of operations) {
+    await handleRequest({
+      requestId: 0,
+      operation: operation.operation,
+      path: operation.relativePath,
+      operationId: operation.operationId,
+      stageId: operation.stageId,
+      wasRemote: operation.stageWasRemote,
+      newPath: operation.newPath,
+      replaceIfExists: operation.replaceIfExists,
+    });
+    recovered++;
+  }
+  return recovered;
 }
 
 let requestListenerPromise: Promise<() => void> | null = null;
