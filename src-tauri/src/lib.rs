@@ -2436,6 +2436,8 @@ pub fn run() {
             winfsp_drive::complete_winfsp_staged_write,
             winfsp_drive::list_winfsp_pending_operations,
             winfsp_drive::complete_winfsp_pending_operation,
+            winfsp_drive::get_winfsp_staging_directory,
+            winfsp_drive::set_winfsp_staging_directory,
         ])
         .setup(|app| {
             #[cfg(not(mobile))]
