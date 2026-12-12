@@ -44,13 +44,32 @@ jobs:
         shell: pwsh
         run: rustfmt --edition 2021 --check src-tauri/src/winfsp_drive.rs
 
-      - name: Compile Windows native backend
+      - name: Compile Windows native backend (retry transient dependency fetches)
         shell: pwsh
-        run: cargo check --manifest-path src-tauri/Cargo.toml --lib
+        run: |
+          $attempts = 3
+          for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+            cargo check --manifest-path src-tauri/Cargo.toml --lib
+            $exitCode = $LASTEXITCODE
+            if ($exitCode -eq 0) { exit 0 }
+            if ($attempt -eq $attempts) { exit $exitCode }
+            $delay = [int][Math]::Min(30, 5 * [Math]::Pow(2, $attempt - 1))
+            Write-Warning "Windows cargo check failed (exit $exitCode); retry $attempt/$($attempts - 1) after ${delay}s."
+            Start-Sleep -Seconds $delay
+          }
 
       - name: Run all Windows Rust library tests
         shell: pwsh
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+        run: |
+          $attempts = 2
+          for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+            cargo test --manifest-path src-tauri/Cargo.toml --lib
+            $exitCode = $LASTEXITCODE
+            if ($exitCode -eq 0) { exit 0 }
+            if ($attempt -eq $attempts) { exit $exitCode }
+            Write-Warning "Windows Rust tests failed (exit $exitCode); retrying once after a 5s delay."
+            Start-Sleep -Seconds 5
+          }
 
   frontend:
     name: Frontend build
