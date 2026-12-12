@@ -36,6 +36,7 @@ interface WinFspRequest {
   size?: number;
   updatedAt?: number;
   wasRemote?: boolean;
+  readyToUpload?: boolean;
   newPath?: string;
   replaceIfExists?: boolean;
 }
@@ -533,6 +534,7 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
         size: Math.max(0, Number(request.size)),
         updatedAt: Math.max(0, Number(request.updatedAt) || Date.now()),
         wasRemote: request.wasRemote === true,
+        readyToUpload: request.readyToUpload !== false,
       };
       for (const [oldKey, pending] of pendingStagesByPath) {
         if (pending.stageId === stage.stageId) pendingStagesByPath.delete(oldKey);
@@ -733,7 +735,22 @@ export function listenForWinFspRequests(): Promise<() => void> {
   if (isWebRuntime()) return Promise.resolve(() => undefined);
   if (requestListenerPromise) return requestListenerPromise;
 
-  requestListenerPromise = Promise.all([
+  requestListenerPromise = (async () => {
+    // Rehydrate every durable stage for T: stat/list/read overlays. Only the
+    // native list_winfsp_pending_writes command returns ready stages to the
+    // uploader; unfinished open-writer stages stay visible but are not queued.
+    const stagedWrites = await invoke<WinFspStagedWriteInput[]>(
+      "list_winfsp_staged_writes",
+    ).catch((error) => {
+      logger.warn("[WinFsp] Could not rehydrate local staged-write overlay:", error);
+      return [];
+    });
+    pendingStagesByPath.clear();
+    for (const staged of stagedWrites) {
+      pendingStagesByPath.set(pathKey(catalogPath(staged.relativePath)), staged);
+    }
+
+    const [requestUnlisten, completeUnlisten, operationUnlisten] = await Promise.all([
     listen<WinFspRequest>("winfsp-request", (event) => {
       const request = event.payload;
       void (async () => {
@@ -776,12 +793,14 @@ export function listenForWinFspRequests(): Promise<() => void> {
       if (event.payload.operation === "delete") pendingDeletePaths.delete(key);
       if (event.payload.operation === "mkdir") pendingDirectoriesByPath.delete(key);
     }),
-  ]).then(([requestUnlisten, completeUnlisten, operationUnlisten]) => () => {
-    requestUnlisten();
-    completeUnlisten();
-    operationUnlisten();
-    requestListenerPromise = null;
-  }).catch((error) => {
+    ]);
+    return () => {
+      requestUnlisten();
+      completeUnlisten();
+      operationUnlisten();
+      requestListenerPromise = null;
+    };
+  })().catch((error) => {
     requestListenerPromise = null;
     throw error;
   });
