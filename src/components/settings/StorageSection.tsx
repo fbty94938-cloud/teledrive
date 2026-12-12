@@ -44,6 +44,8 @@ interface WinFspDriveStatus {
 interface WinFspStagingInfo {
   path: string;
   isDefault: boolean;
+  freeBytes: number;
+  totalBytes: number;
 }
 
 function formatBytes(bytes: number): string {
@@ -689,6 +691,17 @@ export default function StorageSection() {
                   {winfspStagingInfo?.path ?? "Loading local staging path…"}
                   {winfspStagingInfo?.isDefault ? " · default AppData location" : ""}
                 </p>
+                {winfspStagingInfo && (
+                  <p className="mt-1 text-[11px] text-[#747775] dark:text-[#8E918F]">
+                    {formatBytes(winfspStagingInfo.freeBytes)} free of {formatBytes(winfspStagingInfo.totalBytes)}
+                  </p>
+                )}
+                {winfspStagingInfo && winfspStagingInfo.freeBytes > 0 &&
+                  winfspStagingInfo.freeBytes < 2 * 1024 * 1024 * 1024 && (
+                    <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">
+                      Low local staging space. T: writes are stored here before Telegram upload. Choose another local disk with enough free space before writing large files.
+                    </p>
+                  )}
               </div>
               <Button
                 variant="outline"
