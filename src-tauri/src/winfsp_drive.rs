@@ -186,10 +186,11 @@ pub fn list_winfsp_pending_operations(
             Ok(bytes) => bytes,
             Err(_) => continue,
         };
-        let operation: WinFspPendingOperation = match serde_json::from_slice::<WinFspPendingOperation>(&bytes) {
-            Ok(operation) if valid_stage_id(&operation.operation_id) => operation,
-            _ => continue,
-        };
+        let operation: WinFspPendingOperation =
+            match serde_json::from_slice::<WinFspPendingOperation>(&bytes) {
+                Ok(operation) if valid_stage_id(&operation.operation_id) => operation,
+                _ => continue,
+            };
         if !matches!(operation.operation.as_str(), "rename" | "delete" | "mkdir") {
             continue;
         }
