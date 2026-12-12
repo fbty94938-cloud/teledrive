@@ -297,9 +297,11 @@ mod windows_host {
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
     use tauri::{AppHandle, Emitter};
+    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         STATUS_ACCESS_DENIED, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND,
     };
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use winfsp::filesystem::{
         DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
         VolumeInfo, WideNameInfo,
@@ -1286,10 +1288,36 @@ mod windows_host {
         }
 
         fn get_volume_info(&self, volume_info: &mut VolumeInfo) -> winfsp::Result<()> {
-            // The reported capacity is virtual; staged dirty data consumes local
-            // disk space and Telegram's own limits still apply.
-            volume_info.total_size = 1u64 << 50;
-            volume_info.free_size = volume_info.total_size;
+            // T: is a file-level write-back volume. Every dirty byte first lands
+            // in this local staging directory, so report the capacity that the
+            // current Windows user can actually allocate rather than inventing
+            // a 1 TiB local free-space figure from Telegram's cloud quota.
+            use std::os::windows::ffi::OsStrExt;
+            let wide_path: Vec<u16> = self
+                .staging_root
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut available_to_caller = 0u64;
+            let mut total_bytes = 0u64;
+            let space = unsafe {
+                GetDiskFreeSpaceExW(
+                    PCWSTR(wide_path.as_ptr()),
+                    Some(&mut available_to_caller as *mut u64),
+                    Some(&mut total_bytes as *mut u64),
+                    None,
+                )
+            };
+            if space.is_ok() {
+                volume_info.total_size = total_bytes;
+                volume_info.free_size = available_to_caller;
+            } else {
+                // Conservative fallback: never advertise writable free space if
+                // the OS could not verify the backing staging volume.
+                volume_info.total_size = 0;
+                volume_info.free_size = 0;
+            }
             volume_info.set_volume_label(OsStr::new("TeleDrive"));
             Ok(())
         }
