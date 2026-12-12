@@ -2434,6 +2434,7 @@ pub fn run() {
             winfsp_drive::respond_winfsp_request,
             winfsp_drive::list_winfsp_pending_writes,
             winfsp_drive::list_winfsp_staged_writes,
+            winfsp_drive::recover_winfsp_interrupted_stages,
             winfsp_drive::complete_winfsp_staged_write,
             winfsp_drive::list_winfsp_pending_operations,
             winfsp_drive::complete_winfsp_pending_operation,
