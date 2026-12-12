@@ -965,6 +965,12 @@ async function runIndexRetry(): Promise<void> {
       void import("../upload/uploadManager")
         .then((mod) => mod.processQueue())
         .catch((err) => logger.warn("[bootstrap] processQueue after retry failed:", err));
+      // The device-backup runner is independent of the regular upload queue.
+      // Resume it only when its durable manifest marker proves that a previous
+      // run was interrupted by index/flush unavailability.
+      void import("../backup/scheduler")
+        .then((mod) => mod.resumeInterruptedBackupAfterIndexReady(channelId))
+        .catch((err) => logger.warn("[bootstrap] interrupted device backup resume failed:", err));
       return;
     }
 
