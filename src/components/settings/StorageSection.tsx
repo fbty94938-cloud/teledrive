@@ -20,8 +20,14 @@ import { Button } from "@/components/ui/button";
 import { getErrorMessage } from "@/lib/utils";
 import { toast } from "sonner";
 import { isWebRuntime } from "@/lib/runtime/bridge";
-import { listenForWinFspRequests } from "@/lib/winfspBridge";
-import { recoverPendingWinFspWrites } from "@/lib/upload/uploadManager";
+import {
+  listenForWinFspRequests,
+  recoverPendingWinFspOperations,
+} from "@/lib/winfspBridge";
+import {
+  processQueue,
+  recoverPendingWinFspWrites,
+} from "@/lib/upload/uploadManager";
 
 
 interface WinFspDriveStatus {
@@ -94,15 +100,21 @@ export default function StorageSection() {
     setWinfspBusy(true);
     try {
       await listenForWinFspRequests();
-      const recoveredWrites = await recoverPendingWinFspWrites();
+      // Restore staged uploads without starting workers yet. Replay rename/delete
+      // journals next, then re-read the stage sidecars so renamed paths are used
+      // and deleted stages are not queued.
+      await recoverPendingWinFspWrites(true);
+      const recoveredOperations = await recoverPendingWinFspOperations();
+      const recoveredWrites = await recoverPendingWinFspWrites(true);
+      await processQueue();
       const status = await invoke<WinFspDriveStatus>(
         "start_winfsp_remote_mount",
         { mountPoint: "T:" },
       );
       setWinfspStatus(status);
       toast.success(
-        recoveredWrites > 0
-          ? `TeleDrive read/write T: mounted. Resuming ${recoveredWrites} locally staged write(s).`
+        recoveredWrites > 0 || recoveredOperations > 0
+          ? `TeleDrive read/write T: mounted. Resumed ${recoveredWrites} staged write(s) and recovered ${recoveredOperations} filesystem operation(s).`
           : "TeleDrive read/write T: mounted.",
       );
     } catch (error) {
