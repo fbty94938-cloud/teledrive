@@ -573,6 +573,22 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
         ? [...pendingStagesByPath.values()].find((entry) => entry.stageId === request.stageId)
         : undefined;
 
+      // Move a dirty local stage immediately. Its durable native sidecar has
+      // already been renamed, so Explorer and the shared foreground queue
+      // must show the new path even if the cloud catalog is offline.
+      if (request.stageId && staged) {
+        for (const [key, pending] of pendingStagesByPath) {
+          if (pending.stageId === request.stageId) pendingStagesByPath.delete(key);
+        }
+        const movedStage = {
+          ...staged,
+          relativePath: request.newPath,
+          updatedAt: Date.now(),
+        };
+        pendingStagesByPath.set(pathKey(catalogPath(request.newPath)), movedStage);
+        enqueueWinFspStagedWrite(movedStage);
+      }
+
       if (remoteBacked) {
         const oldPath = catalogPath(request.path);
         pendingRenamesBySource.set(pathKey(oldPath), {
@@ -584,6 +600,8 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
         try {
           await renameCatalogPath(request.path, request.newPath, request.replaceIfExists === true);
         } catch (error) {
+          // Keep the pending rename and relocated stage visible while its
+          // durable journal retries against the cloud catalog.
           schedulePendingOperationRetry();
           throw error;
         }
@@ -599,21 +617,6 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
         });
       }
 
-      if (request.stageId && staged) {
-        for (const [key, pending] of pendingStagesByPath) {
-          if (pending.stageId === request.stageId) pendingStagesByPath.delete(key);
-        }
-        const movedStage = {
-          ...staged,
-          relativePath: request.newPath,
-          updatedAt: Date.now(),
-        };
-        pendingStagesByPath.set(pathKey(catalogPath(request.newPath)), movedStage);
-        // Update the shared foreground upload job. If it is already uploading,
-        // the queue records this path/revision and schedules it after the
-        // current transaction, never dropping the new destination.
-        enqueueWinFspStagedWrite(movedStage);
-      }
       if (remoteBacked && request.operationId) {
         await invoke("complete_winfsp_pending_operation", {
           operationId: request.operationId,
