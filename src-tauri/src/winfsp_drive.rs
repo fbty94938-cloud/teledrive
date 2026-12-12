@@ -2050,9 +2050,7 @@ pub fn normalize_catalog_path(input: &str) -> Result<String, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        migrate_staging_files, normalize_catalog_path, valid_stage_id, WinFspStagedWrite,
-    };
+    use super::{migrate_staging_files, normalize_catalog_path, valid_stage_id, WinFspStagedWrite};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TestStagingRoots {
@@ -2095,7 +2093,11 @@ mod tests {
         let record = WinFspStagedWrite {
             stage_id: stage_id.to_string(),
             relative_path: "Projects/TraceVeil/config.json".to_string(),
-            local_path: roots.old.join(format!("{stage_id}.stage")).to_string_lossy().into_owned(),
+            local_path: roots
+                .old
+                .join(format!("{stage_id}.stage"))
+                .to_string_lossy()
+                .into_owned(),
             size: bytes.len() as u64,
             updated_at: 123,
             was_remote: true,
@@ -2131,7 +2133,11 @@ mod tests {
         let stage_id = "stage-collision-456";
         let original = b"original staged bytes";
         std::fs::write(roots.old.join(format!("{stage_id}.stage")), original).unwrap();
-        std::fs::write(roots.new.join(format!("{stage_id}.stage")), b"different bytes").unwrap();
+        std::fs::write(
+            roots.new.join(format!("{stage_id}.stage")),
+            b"different bytes",
+        )
+        .unwrap();
 
         assert!(migrate_staging_files(&roots.old, &roots.new).is_err());
         assert_eq!(
