@@ -1100,25 +1100,47 @@ export function recoverPendingWinFspWrites(): Promise<number> {
       }).catch(() => {});
     }
     let recovered = 0;
+    let preserved = 0;
     for (const write of eligible) {
-      if (write.readyForUpload === false) continue;
+      if (write.readyForUpload === false) {
+        preserved += 1;
+        continue;
+      }
       if (write.remotePath && write.remotePath !== write.relativePath) {
         if (!winfspStageRenameReconciler) {
           logger.warn(
             `[uploadManager] T: stage ${write.stageId} has a pending catalog rename; preserving its local copy until the catalog reconciler is registered.`,
           );
+          preserved += 1;
           continue;
         }
-        await winfspStageRenameReconciler(write);
-        await invoke("complete_winfsp_staged_rename", {
-          stageId: write.stageId,
-          expectedRemotePath: write.remotePath,
-        });
-        write.remotePath = write.relativePath;
-        write.renameReplaceIfExists = false;
+        try {
+          await winfspStageRenameReconciler(write);
+          await invoke("complete_winfsp_staged_rename", {
+            stageId: write.stageId,
+            expectedRemotePath: write.remotePath,
+          });
+          write.remotePath = write.relativePath;
+          write.renameReplaceIfExists = false;
+        } catch (error) {
+          preserved += 1;
+          logger.warn(
+            `[uploadManager] Kept T: stage ${write.stageId} locally; its remote rename is still pending.`,
+            error,
+          );
+          void invoke("log_vault_state", {
+            state: `WINFSP_RENAME_RECOVERY_PENDING stage=${write.stageId} from=${write.remotePath} to=${write.relativePath} error=${error instanceof Error ? error.message : String(error)}`,
+          }).catch(() => {});
+          continue;
+        }
       }
       enqueueWinFspStagedWrite(write);
       recovered += 1;
+    }
+    if (preserved > 0) {
+      void invoke("log_vault_state", {
+        state: `WINFSP_RECOVERY_PRESERVED stages=${preserved} recovered=${recovered}`,
+      }).catch(() => {});
     }
     return recovered;
   })();
