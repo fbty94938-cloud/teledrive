@@ -72,12 +72,11 @@ async function flushDeletionTombstones(channelId: string): Promise<void> {
  * that are NOT in the metadata index (e.g. because a previous index-save failed)
  * and re-indexes them under their correct folders so they become visible.
  *
- * Ordering matters here. The orphan scan MUST complete before we flip
- * `bootstrapComplete=true`. Otherwise, a user action (upload, drag, etc.)
- * could race the recovery and write an incomplete state to Telegram,
- * silently overwriting the previous full index with the partial set —
- * causing data loss on the next cold start. The scan is awaited here
- * (with a 12s cap so the splash doesn't linger forever on flaky networks).
+ * The visible index is loaded before `bootstrapComplete` is released. Orphan
+ * scanning then continues in the background: it merges against the latest
+ * store state and sends the latest merged snapshot through the single-writer
+ * index queue. A 14s soft watchdog releases bootstrap status, but does not
+ * cancel a scan waiting behind Telegram's server-mandated FloodWait.
  */
 export async function bootstrapTeleDrive(
   onStatusChange?: (status: string) => void,
@@ -280,26 +279,17 @@ async function bootstrapTeleDriveInner(
     logger.warn("[bootstrap] manifest merge failed (continuing):", manifestErr);
   }
 
-  // ── Orphan recovery (SYNCHRONOUS — must finish before bootstrap completes) ──
-  // The previous "background" version was the root cause of a data-loss bug:
-  // the user could upload/move a file BEFORE recovery finished, the queue
-  // would write the partial state (new file only) to Telegram, and the next
-  // cold start would lose every file the orphan scan hadn't recovered yet.
-  // We now await the scan (12s cap on the getMessages call itself, plus a
-  // hard 14s safety net on the entire recovery block) and write recovered
-  // files BEFORE we mark bootstrap complete. User actions that arrive
-  // during the scan are rejected with a retryable toast by the
-  // useFileActions bootstrap gate.
+  // ── Orphan recovery (background, single-writer safe) ──
+  // The local index has already been placed in the store and the bootstrap
+  // gate released. Recovery merges against the latest store snapshot, then
+  // persists that latest snapshot through IndexQueue. This allows normal
+  // file actions to continue while Telegram is rate-limited or reconnecting.
   //
-  // Why the safety net? The Tauri IPC `invoke` channel and GramJS's
-  // request queue can wedge on bad network state (FLOOD_WAIT cascades
-  // from the IndexQueue's pinning attempts have been observed). The
-  // 12s `withTimeout` only covers the getMessages RPC itself; a hung
-  // Tauri invoke, a wedged `useFileStore` setter, or a synchronous loop
-  // that blocks for too long would still leave `bootstrapComplete=false`
-  // and break every user action. We wrap the whole block in a race
-  // against a hard timer so bootstrap ALWAYS finishes — orphan recovery
-  // is best-effort; gate release is mandatory.
+  // The 14s watchdog is deliberately SOFT: it releases bootstrap status and
+  // reports a delayed scan, but does not cancel the recovery task. A request
+  // waiting behind FLOOD_WAIT must remain queued and finish after Telegram's
+  // deadline; otherwise older orphaned uploads could remain undiscovered
+  // until the next application launch. The timer is cleared if the scan wins.
   onStatusChange?.(i18n.t("messages:bootstrap.status.recoveryScan"));
 
   // Wrap the ENTIRE recovery block (including its own log line) in an IIFE
@@ -577,13 +567,10 @@ async function bootstrapTeleDriveInner(
   }
   })();
 
-  // Fire the orphan-recovery block in the background — we no longer await
-  // it because the gate was already released above. Awaiting would block
-  // bootstrap's return value and keep App.tsx's `setIsRestoring(false)`
-  // pending. The IIFE + 14s race still bounds the recovery so a hung
-  // GramJS request doesn't leak forever; any recovered files are merged
-  // into state.files via setFiles() inside the IIFE and will be picked
-  // up by the next user action's saveIndex.
+  // Fire the orphan-recovery block in the background — bootstrap must
+  // return without waiting for Telegram history or a server FloodWait. The
+  // 14s race only controls the bootstrap status path; the scan itself remains
+  // alive and merges its result into the latest store when Telegram responds.
   let orphanScanWatchdog: ReturnType<typeof setTimeout> | null = null;
   const orphanScanWatchdogPromise = new Promise<void>((resolve) => {
     orphanScanWatchdog = setTimeout(() => {
