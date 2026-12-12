@@ -307,12 +307,12 @@ async function bootstrapTeleDriveInner(
       recentMessages = await withTelegramChannelRequest(
         channelId,
         "background",
-        () => withTimeout(
-          getReadyTelegramClient().then((activeClient) =>
-            activeClient.getMessages(channelId, { limit: 400 })
-          ),
-          12000,
-          "client.getMessages(orphan scan)",
+        () => getReadyTelegramClient().then((activeClient) =>
+          withTimeout(
+            activeClient.getMessages(channelId, { limit: 400 }),
+            12000,
+            "client.getMessages(orphan scan)",
+          )
         ),
       );
     } catch (fetchErr: any) {
@@ -321,12 +321,12 @@ async function bootstrapTeleDriveInner(
         recentMessages = await withTelegramChannelRequest(
           channelId,
           "background",
-          () => withTimeout(
-            getReadyTelegramClient().then((activeClient) =>
-              activeClient.getMessages(channelId, { limit: 150 })
-            ),
-            5000,
-            "client.getMessages(orphan fallback)",
+          () => getReadyTelegramClient().then((activeClient) =>
+            withTimeout(
+              activeClient.getMessages(channelId, { limit: 150 }),
+              5000,
+              "client.getMessages(orphan fallback)",
+            )
           ),
         );
       } catch {
