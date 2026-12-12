@@ -167,7 +167,7 @@ async function trashCatalogPath(relativePath: string): Promise<void> {
       : file;
   });
   const channelId = await activeStorageChannelId();
-  scheduleCatalogSnapshot(next, channelId);
+  await scheduleCatalogSnapshot(next, channelId);
 }
 
 function getCatalogIndex(): CatalogIndex {
