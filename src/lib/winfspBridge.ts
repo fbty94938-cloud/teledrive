@@ -27,7 +27,7 @@ import { getStorageChannelId } from "@/lib/telegram/channelManager";
 
 interface WinFspRequest {
   requestId: number;
-  operation: "stat" | "list" | "read" | "stage" | "mkdir" | "rename" | "delete";
+  operation: "stat" | "list" | "read" | "bind_stage" | "stage" | "mkdir" | "rename" | "delete";
   path: string;
   offset?: number;
   length?: number;
@@ -453,6 +453,25 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
       const length = Math.max(0, Math.min(READ_CHUNK_BYTES, Number(request.length) || READ_CHUNK_BYTES));
       const bytes = await readFileRange(entry, offset, length);
       return { dataBase64: bytesToBase64(bytes), bytesRead: bytes.length };
+    }
+    case "bind_stage": {
+      if (!request.stageId) throw new Error("T: write-back stage identifier is missing.");
+      const queueId = `winfsp-${request.stageId}`;
+      const queued = useFileStore.getState().uploadQueue.find((item) => item.id === queueId);
+      if (queued?.status === "uploading") {
+        throw new Error("This T: file is already uploading. Wait for write-back to finish before editing it.");
+      }
+      if (queued && queued.status !== "done") {
+        // Withdraw a merely pending retry while Explorer has the file open.
+        // cleanup() will enqueue the final, closed-file contents again.
+        useFileStore.getState().removeFromQueue(queueId);
+      }
+      const channelId = await activeStorageChannelId();
+      await invoke("bind_winfsp_staged_write_channel", {
+        stageId: request.stageId,
+        channelId,
+      });
+      return { bound: true, channelId };
     }
     case "stage": {
       if (!request.stageId || !request.localPath || !Number.isFinite(request.size)) {
