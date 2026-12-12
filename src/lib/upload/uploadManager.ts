@@ -18,6 +18,7 @@ import {
 } from "../storage/metadataStore";
 import { normalizeFolderFullPath, normalizeFolderPath } from "../utils";
 import { getClient } from "../telegram/client";
+import { parseFloodWaitSeconds } from "../telegram/rateLimit";
 import {
   isHashedUploadResult,
   uploadFileToTelegram,
@@ -121,10 +122,15 @@ function scheduleDurableQueueSave(): void {
   }, NATIVE_UPLOAD_QUEUE_PERSIST_DEBOUNCE_MS);
 }
 
-// Persist queue transitions, not every 120ms byte-progress update. Telegram
-// part acknowledgements are stored separately by uploadCheckpoints.
+// Persist only durable job-state transitions, not byte-progress updates.
+// The durable projection deliberately omits progress/speed/uploadedBytes, so a
+// continuously transferring large file cannot keep postponing its own queue
+// journal write forever. Telegram part acknowledgements live separately in
+// uploadCheckpoints.
 useFileStore.subscribe((state, previous) => {
-  if (state.uploadQueue !== previous.uploadQueue) scheduleDurableQueueSave();
+  const nextSignature = JSON.stringify(serializeDurablePathQueue(state.uploadQueue));
+  const previousSignature = JSON.stringify(serializeDurablePathQueue(previous.uploadQueue));
+  if (nextSignature !== previousSignature) scheduleDurableQueueSave();
 });
 
 export async function initializePersistentUploadQueue(): Promise<number> {
@@ -1063,7 +1069,13 @@ export async function processQueue(): Promise<void> {
           const message = uploadErrorMessage(err);
           if (item.winfspStageId || isRetryableUploadError(err)) {
             const retryCount = (item.retryCount ?? 0) + 1;
-            const delayMs = uploadRetryDelayMs(retryCount);
+            const floodSeconds = parseFloodWaitSeconds(err);
+            // Do not reclaim a worker slot for the full server cooldown. Keep
+            // the job pending and schedule its next claim only after Telegram's
+            // requested wait (plus a small clock/transport safety margin).
+            const delayMs = floodSeconds !== null
+              ? Math.max(uploadRetryDelayMs(retryCount), Math.ceil(floodSeconds * 1000) + 1_200)
+              : uploadRetryDelayMs(retryCount);
             updateQueueItem(item.id, {
               status: "pending",
               retryCount,
