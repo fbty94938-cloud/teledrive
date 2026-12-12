@@ -190,7 +190,7 @@ pub fn list_winfsp_pending_operations(
             Ok(operation) if valid_stage_id(&operation.operation_id) => operation,
             _ => continue,
         };
-        if !matches!(operation.operation.as_str(), "rename" | "delete") {
+        if !matches!(operation.operation.as_str(), "rename" | "delete" | "mkdir") {
             continue;
         }
         if normalize_catalog_path(&operation.relative_path).is_err() {
@@ -270,7 +270,7 @@ pub fn complete_winfsp_pending_operation(
             }
             let _ = app.emit("winfsp-writeback-complete", stage_id);
         }
-    } else {
+    } else if operation.operation != "mkdir" {
         return Err("Unsupported T: operation type".to_string());
     }
 
@@ -690,7 +690,7 @@ mod windows_host {
             stage_id: Option<String>,
             stage_was_remote: bool,
         ) -> winfsp::Result<WinFspPendingOperation> {
-            if !matches!(operation, "rename" | "delete") {
+            if !matches!(operation, "rename" | "delete" | "mkdir") {
                 return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED_I32));
             }
             super::normalize_catalog_path(relative_path)
@@ -998,8 +998,22 @@ mod windows_host {
             let path = Self::relative_path(file_name)?;
             let is_directory = file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
             if is_directory {
-                self.request("mkdir", &path)?;
-                *file_info.as_mut() = self.file_info(&path)?;
+                // Persist the directory operation locally before acknowledging
+                // the Windows create. The WebView commits it to the Telegram
+                // catalog when online and replays the journal after restart.
+                let operation = self.persist_pending_operation(
+                    "mkdir",
+                    &path,
+                    None,
+                    false,
+                    None,
+                    false,
+                )?;
+                self.broker.notify_pending_operation(&operation);
+                *file_info.as_mut() = FileInfo {
+                    file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+                    ..Default::default()
+                };
                 return Ok(RemoteHandle {
                     path,
                     directory_buffer: DirBuffer::new(),
