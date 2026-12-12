@@ -138,7 +138,12 @@ fn validate_staging_override(input: &str) -> Result<std::path::PathBuf, String> 
     }
 
     use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, DRIVE_FIXED, DRIVE_REMOVABLE};
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    // Win32 GetDriveTypeW return values are stable API constants but are not
+    // exported by the windows-rs version pinned in this project.
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
     let drive_root = format!("{}\\", &normalized[..2]);
     let wide: Vec<u16> = drive_root
         .encode_utf16()
@@ -985,8 +990,6 @@ mod windows_host {
                 .trim_matches('/')
                 .to_ascii_lowercase();
             let mut children = Vec::new();
-            let entries = fs::read_dir(&self.staging_root)
-                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
             let mut pending_delete_paths = HashSet::new();
             for entry in fs::read_dir(&self.staging_root)
                 .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?
@@ -1120,7 +1123,7 @@ mod windows_host {
                 replace_if_exists,
                 stage_id,
                 stage_was_remote,
-                updated_at: epoch,
+                updated_at: epoch as u64,
             };
             let target = self.operation_record_path(&operation_id);
             let temp = self
