@@ -286,7 +286,7 @@ mod windows_host {
     };
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
     use serde_json::Value;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::OsStr;
     use std::fs::{self, File, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -579,6 +579,29 @@ mod windows_host {
             let mut children = Vec::new();
             let entries = fs::read_dir(&self.staging_root)
                 .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            let mut pending_delete_paths = HashSet::new();
+            for entry in fs::read_dir(&self.staging_root)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?
+            {
+                let entry = entry.map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+                let path = entry.path();
+                if path.file_name().and_then(|value| value.to_str()).map(|name| name.starts_with("op-")) != Some(true) {
+                    continue;
+                }
+                let bytes = match fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                };
+                if let Ok(operation) = serde_json::from_slice::<WinFspPendingOperation>(&bytes) {
+                    if operation.operation == "delete" {
+                        pending_delete_paths.insert(
+                            operation.relative_path.replace('\\', "/").trim_matches('/').to_ascii_lowercase()
+                        );
+                    }
+                }
+            }
+            let entries = fs::read_dir(&self.staging_root)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
             for entry in entries {
                 let entry = entry.map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
                 let metadata_path = entry.path();
@@ -595,6 +618,12 @@ mod windows_host {
                         _ => continue,
                     };
                 let relative = record.relative_path.replace('\\', "/");
+                let relative_key = relative.trim_matches('/').to_ascii_lowercase();
+                if pending_delete_paths.iter().any(|deleted| {
+                    relative_key == *deleted || relative_key.starts_with(&format!("{deleted}/"))
+                }) {
+                    continue;
+                }
                 let (candidate_parent, name) = match relative.rsplit_once('/') {
                     Some((candidate_parent, name)) => (candidate_parent, name),
                     None => ("", relative.as_str()),
