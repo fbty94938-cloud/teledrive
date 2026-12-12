@@ -381,7 +381,7 @@ class ChannelQueue {
 
   constructor(channelId: string) {
     this.channelId = channelId;
-    this.serverRetryAt = getTelegramFloodWaitUntil(channelId);
+    this.serverRetryAt = getTelegramFloodWaitUntil(channelId, "catalog");
     // The shared helper also migrates the former catalog-only and backup keys.
   }
 
@@ -390,7 +390,7 @@ class ChannelQueue {
   }
 
   private currentServerRetryAt(): number {
-    const sharedDeadline = getTelegramFloodWaitUntil(this.channelId);
+    const sharedDeadline = getTelegramFloodWaitUntil(this.channelId, "catalog");
     this.serverRetryAt = Math.max(
       sharedDeadline,
       this.serverRetryAt > Date.now() ? this.serverRetryAt : 0,
@@ -450,7 +450,7 @@ class ChannelQueue {
     // optimistic catalog snapshot. The marker is removed only when bootstrap
     // proves the remote epoch already contains it or a queue commit succeeds.
     return this.currentServerRetryAt() > Date.now() ||
-      isTelegramFloodWaitActive(this.channelId) ||
+      isTelegramFloodWaitActive(this.channelId, "catalog") ||
       this.retryTimer != null ||
       this.stuckTimer != null ||
       this.retryPending ||
@@ -933,7 +933,7 @@ class ChannelQueue {
 
     let delayMs = computeIndexRetryDelay(this.retryAttempt, err);
     if (floodSeconds !== null) {
-      this.serverRetryAt = recordTelegramFloodWait(this.channelId, floodSeconds);
+      this.serverRetryAt = recordTelegramFloodWait(this.channelId, floodSeconds, err);
       delayMs = Math.max(0, this.serverRetryAt - Date.now());
       try {
         localStorage.setItem(this.retryStorageKey(), String(this.serverRetryAt));
@@ -962,7 +962,7 @@ class ChannelQueue {
 
     const scheduleNext = () => {
       const remaining = deadline - Date.now();
-      const sharedDeadline = getTelegramFloodWaitUntil(this.channelId);
+      const sharedDeadline = getTelegramFloodWaitUntil(this.channelId, "catalog");
       if (sharedDeadline > Date.now()) {
         this.serverRetryAt = Math.max(this.serverRetryAt, sharedDeadline);
         this.retryTimer = setTimeout(
@@ -1490,7 +1490,7 @@ class ChannelQueue {
       .then(() => this.log(`INDEX_DELETE_OLD_OK count=${toDelete.length}`))
       .catch((err: any) => {
         const seconds = parseFloodWaitSeconds(err);
-        if (seconds !== null) recordTelegramFloodWait(this.channelId, seconds);
+        if (seconds !== null) recordTelegramFloodWait(this.channelId, seconds, err);
         return this.log(`INDEX_DELETE_OLD_FAIL reason=${errMsg(err)}`);
       });
   }
@@ -1507,7 +1507,7 @@ class ChannelQueue {
       )
     ).catch((err: any) => {
       const seconds = parseFloodWaitSeconds(err);
-      if (seconds !== null) recordTelegramFloodWait(this.channelId, seconds);
+      if (seconds !== null) recordTelegramFloodWait(this.channelId, seconds, err);
       return this.log(`INDEX_PIN_FAIL reason=${errMsg(err)}`);
     });
   }
@@ -1526,7 +1526,7 @@ class ChannelQueue {
     priority: "interactive" | "background",
     operation: () => Promise<T>,
   ): Promise<T> {
-    return withTelegramChannelRequest(this.channelId, priority, operation);
+    return withTelegramChannelRequest(this.channelId, priority, operation, undefined, "catalog");
   }
 
   private async rpc<T>(fn: () => Promise<T>, label: string): Promise<T> {
@@ -1655,7 +1655,7 @@ async function resolvePeerWithTimeout(client: any, channelId: string): Promise<a
     const controller = new AbortController();
     const abortTimer = setTimeout(() => controller.abort(), 5000);
     return withTimeout(
-      withTelegramChannelRequest(channelId, "interactive", operation, controller.signal),
+      withTelegramChannelRequest(channelId, "interactive", operation, controller.signal, "catalog"),
       5000,
       label,
     ).finally(() => clearTimeout(abortTimer));
