@@ -298,7 +298,7 @@ async function bootstrapTeleDriveInner(
   // block on, defeating the safety-net below. Any pre-scan logging must
   // happen inside the IIFE so a hung Tauri IPC can't strand bootstrap.
   const orphanScanBlock = (async () => {
-  await invoke("log_vault_state", {
+  void invoke("log_vault_state", {
     state: `BOOTSTRAP: Starting orphan scan for channelId=${channelId}`,
   }).catch(() => {});
   try {
@@ -446,7 +446,7 @@ async function bootstrapTeleDriveInner(
         );
         const removedCount = beforeCount - cleaned.length;
         if (removedCount > 0) {
-          await invoke("log_vault_state", {
+          void invoke("log_vault_state", {
             state: `BOOTSTRAP_DEDUP_REMOVED count=${removedCount} before=${beforeCount} after=${cleaned.length}`,
           }).catch(() => {});
           logger.log(`[bootstrap] One-shot dedup removed ${removedCount} duplicate entries`);
@@ -494,7 +494,7 @@ async function bootstrapTeleDriveInner(
         // delete. The in-memory store is already correct; the next user
         // action will trigger another enqueueSave with the same merged
         // state, so no data is lost.
-        await invoke("log_vault_state", {
+        void invoke("log_vault_state", {
           state: `BOOTSTRAP_ORPHAN_RECOVER count=${newOrphans.length} total=${cleaned.length}`,
         }).catch(() => {});
         // User actions may land while the vault log is being written.
@@ -529,7 +529,7 @@ async function bootstrapTeleDriveInner(
     } catch (reconcileErr) {
       logger.warn("[bootstrap] backup reconciliation failed:", reconcileErr);
     }
-    await invoke("log_vault_state", {
+    void invoke("log_vault_state", {
       state: `BOOTSTRAP_ORPHAN_SCAN_DONE files=${useFileStore.getState().files.length}`,
     }).catch(() => {});
 
@@ -549,7 +549,7 @@ async function bootstrapTeleDriveInner(
       if (observedIds.length > 0) {
         const maxId = observedIds.reduce((a: number, b: number) => Math.max(a, b), 0);
         useFileStore.getState().setLastIndexMsgId(maxId);
-        await invoke("log_vault_state", {
+        void invoke("log_vault_state", {
           state: `BOOTSTRAP_LAST_INDEX_MSG_ID set=${maxId}`,
         }).catch(() => {});
       }
@@ -558,7 +558,7 @@ async function bootstrapTeleDriveInner(
       logger.warn("[bootstrap] Failed to record lastIndexMsgId:", cursorErr);
     }
   } catch (scanErr: any) {
-    await invoke("log_vault_state", {
+    void invoke("log_vault_state", {
       state: `BOOTSTRAP_ORPHAN_SCAN_ERR: ${scanErr?.message || JSON.stringify(scanErr)}`,
     }).catch(() => {});
     logger.warn("[bootstrap] Orphan scan failed (continuing):", scanErr);
