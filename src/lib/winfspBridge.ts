@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { logger } from "@/lib/logger";
+import { toast } from "sonner";
 import { useFileStore } from "@/stores/fileStore";
 import type { TeleFile } from "@/lib/types";
 import { normalizeFolderFullPath, normalizeFolderPath } from "@/lib/utils";
@@ -513,6 +514,9 @@ export function listenForWinFspRequests(): Promise<() => void> {
         "[WinFsp] Durable write-back retained for retry:",
         event.payload.path,
         event.payload.error,
+      );
+      toast.error(
+        `T: kept ${event.payload.path} locally; write-back will retry. ${event.payload.error}`,
       );
       void invoke("log_vault_state", {
         state: `WINFSP_WRITEBACK_RETAINED stage=${event.payload.stageId} path=${event.payload.path} error=${event.payload.error}`,
