@@ -297,20 +297,27 @@ async function commitWinFspDeleteAfterUpload(
     .toLocaleLowerCase("en-US");
   const current = useFileStore.getState().files;
   let found = false;
+  let alreadyTrashed = false;
   const next = current.map((file) => {
     const fullPath = normalizeFolderFullPath(file.folderPath, file.name)
       .normalize("NFC")
       .toLocaleLowerCase("en-US");
-    if (fullPath !== target || file.trashed) return file;
+    if (fullPath !== target) return file;
+    if (file.trashed) {
+      alreadyTrashed = true;
+      return file;
+    }
     found = true;
     return { ...file, trashed: true };
   });
-  if (!found) {
+  if (!found && !alreadyTrashed) {
     throw new Error(`T: delete-after-upload could not find committed catalog entry: ${item.name}`);
   }
 
-  useFileStore.getState().setFiles(next);
-  await enqueueSave(channelId, next);
+  if (found) {
+    useFileStore.getState().setFiles(next);
+    await enqueueSave(channelId, next);
+  }
   if (latest.winfspDeleteOperationId) {
     await invoke("complete_winfsp_pending_operation", {
       operationId: latest.winfspDeleteOperationId,
