@@ -44,6 +44,25 @@ pub struct WinFspStagedWrite {
     pub local_path: String,
     pub size: u64,
     pub updated_at: u64,
+    #[serde(default)]
+    pub was_remote: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WinFspPendingOperation {
+    pub operation_id: String,
+    pub operation: String,
+    pub relative_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<String>,
+    #[serde(default)]
+    pub replace_if_exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
+    #[serde(default)]
+    pub stage_was_remote: bool,
+    pub updated_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,9 +162,124 @@ pub fn complete_winfsp_staged_write(app: tauri::AppHandle, stage_id: String) -> 
     Ok(())
 }
 
+#[tauri::command]
+pub fn list_winfsp_pending_operations(
+    app: tauri::AppHandle,
+) -> Result<Vec<WinFspPendingOperation>, String> {
+    let root = application_staging_root(&app)?;
+    let mut pending = Vec::new();
+    for entry in std::fs::read_dir(&root)
+        .map_err(|error| format!("Could not inspect T: operation journal: {error}"))?
+    {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        let operation: WinFspPendingOperation = match serde_json::from_slice(&bytes) {
+            Ok(operation) if valid_stage_id(&operation.operation_id) => operation,
+            _ => continue,
+        };
+        if !matches!(operation.operation.as_str(), "rename" | "delete") {
+            continue;
+        }
+        if normalize_catalog_path(&operation.relative_path).is_err() {
+            continue;
+        }
+        if let Some(new_path) = operation.new_path.as_deref() {
+            if normalize_catalog_path(new_path).is_err() {
+                continue;
+            }
+        }
+        pending.push(operation);
+    }
+    pending.sort_by(|left, right| left.updated_at.cmp(&right.updated_at));
+    Ok(pending)
+}
+
+#[tauri::command]
+pub fn complete_winfsp_pending_operation(
+    app: tauri::AppHandle,
+    operation_id: String,
+) -> Result<(), String> {
+    if !valid_stage_id(&operation_id) {
+        return Err("Invalid T: operation identifier".to_string());
+    }
+    let root = application_staging_root(&app)?;
+    let operation_path = root.join(format!("op-{operation_id}.json"));
+    let operation: WinFspPendingOperation = match std::fs::read(&operation_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| format!("Could not read T: pending operation: {error}"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("Could not read T: pending operation: {error}")),
+    };
+
+    if operation.operation == "rename" {
+        if let (Some(stage_id), Some(new_path)) =
+            (operation.stage_id.as_deref(), operation.new_path.as_deref())
+        {
+            if !valid_stage_id(stage_id) {
+                return Err("Invalid T: staged-write identifier in rename operation".to_string());
+            }
+            normalize_catalog_path(new_path)
+                .map_err(|error| format!("Invalid T: rename destination: {error}"))?;
+            let stage_record_path = root.join(format!("{stage_id}.json"));
+            if let Ok(bytes) = std::fs::read(&stage_record_path) {
+                let mut record: WinFspStagedWrite = serde_json::from_slice(&bytes)
+                    .map_err(|error| format!("Could not read renamed T: stage: {error}"))?;
+                record.relative_path = new_path.to_string();
+                record.updated_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let temp = root.join(format!("{stage_id}.json.tmp"));
+                let encoded = serde_json::to_vec(&record)
+                    .map_err(|error| format!("Could not encode renamed T: stage: {error}"))?;
+                std::fs::write(&temp, encoded)
+                    .map_err(|error| format!("Could not persist renamed T: stage: {error}"))?;
+                std::fs::rename(&temp, &stage_record_path)
+                    .map_err(|error| format!("Could not finalize renamed T: stage: {error}"))?;
+            }
+        }
+    } else if operation.operation == "delete" {
+        if let Some(stage_id) = operation.stage_id.as_deref() {
+            if !valid_stage_id(stage_id) {
+                return Err("Invalid T: staged-write identifier in delete operation".to_string());
+            }
+            for staged_path in [
+                root.join(format!("{stage_id}.stage")),
+                root.join(format!("{stage_id}.json")),
+            ] {
+                match std::fs::remove_file(&staged_path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(format!("Could not finalize deleted T: stage: {error}"))
+                    }
+                }
+            }
+            let _ = app.emit("winfsp-writeback-complete", stage_id);
+        }
+    } else {
+        return Err("Unsupported T: operation type".to_string());
+    }
+
+    match std::fs::remove_file(&operation_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not clear T: operation journal: {error}")),
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows_host {
-    use super::{valid_stage_id, WinFspRequest, WinFspStagedWrite, REQUEST_TIMEOUT};
+    use super::{
+        valid_stage_id, WinFspPendingOperation, WinFspRequest, WinFspStagedWrite, REQUEST_TIMEOUT,
+    };
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
     use serde_json::Value;
     use std::collections::HashMap;
@@ -283,18 +417,18 @@ mod windows_host {
             )
         }
 
-        pub fn notify(&self, operation: &str, path: &str) {
+        pub fn notify_pending_operation(&self, operation: &WinFspPendingOperation) {
             let request = WinFspRequest {
                 request_id: 0,
-                operation: operation.to_string(),
-                path: path.to_string(),
+                operation: operation.operation.clone(),
+                path: operation.relative_path.clone(),
                 offset: None,
                 length: None,
-                stage_id: None,
+                stage_id: Some(operation.operation_id.clone()),
                 local_path: None,
                 size: None,
-                new_path: None,
-                replace_if_exists: false,
+                new_path: operation.new_path.clone(),
+                replace_if_exists: operation.replace_if_exists,
             };
             let _ = self.app.emit("winfsp-request", &request);
         }
@@ -489,6 +623,60 @@ mod windows_host {
             self.staging_root.join(format!("{stage_id}.stage"))
         }
 
+        fn operation_record_path(&self, operation_id: &str) -> PathBuf {
+            self.staging_root.join(format!("op-{operation_id}.json"))
+        }
+
+        fn persist_pending_operation(
+            &self,
+            operation: &str,
+            relative_path: &str,
+            new_path: Option<&str>,
+            replace_if_exists: bool,
+            stage_id: Option<String>,
+            stage_was_remote: bool,
+        ) -> winfsp::Result<WinFspPendingOperation> {
+            if !matches!(operation, "rename" | "delete") {
+                return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED_I32));
+            }
+            super::normalize_catalog_path(relative_path)
+                .map_err(|_| FspError::NTSTATUS(STATUS_ACCESS_DENIED_I32))?;
+            if let Some(new_path) = new_path {
+                super::normalize_catalog_path(new_path)
+                    .map_err(|_| FspError::NTSTATUS(STATUS_ACCESS_DENIED_I32))?;
+            }
+            if let Some(stage_id) = stage_id.as_deref() {
+                if !valid_stage_id(stage_id) {
+                    return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED_I32));
+                }
+            }
+            let epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let operation_id = format!(
+                "op-{epoch}-{}",
+                NEXT_STAGE_ID.fetch_add(1, Ordering::Relaxed)
+            );
+            let record = WinFspPendingOperation {
+                operation_id: operation_id.clone(),
+                operation: operation.to_string(),
+                relative_path: relative_path.to_string(),
+                new_path: new_path.map(str::to_string),
+                replace_if_exists,
+                stage_id,
+                stage_was_remote,
+                updated_at: epoch,
+            };
+            let target = self.operation_record_path(&operation_id);
+            let temp = self.staging_root.join(format!("op-{operation_id}.json.tmp"));
+            let bytes = serde_json::to_vec(&record)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            fs::write(&temp, bytes).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            fs::rename(&temp, &target).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            Ok(record)
+        }
+
         fn persist_stage_record(&self, record: &WinFspStagedWrite) -> winfsp::Result<()> {
             let target = self.stage_record_path(&record.stage_id);
             let temp = self
@@ -501,7 +689,7 @@ mod windows_host {
             Ok(())
         }
 
-        fn create_stage(&self, relative_path: &str) -> winfsp::Result<StagedFile> {
+        fn create_stage(&self, relative_path: &str, was_remote: bool) -> winfsp::Result<StagedFile> {
             let stage_id = Self::make_stage_id();
             let staged_path = self.stage_data_path(&stage_id);
             OpenOptions::new()
@@ -519,6 +707,7 @@ mod windows_host {
                 local_path: staged_path.to_string_lossy().into_owned(),
                 size: 0,
                 updated_at: now,
+                was_remote,
             };
             self.persist_stage_record(&record)?;
             Ok(StagedFile { record })
@@ -565,7 +754,7 @@ mod windows_host {
         }
 
         fn stage_existing(&self, relative_path: &str, size: u64) -> winfsp::Result<StagedFile> {
-            let staged = self.create_stage(relative_path)?;
+            let staged = self.create_stage(relative_path, true)?;
             let path = Path::new(&staged.record.local_path);
             let mut output = OpenOptions::new()
                 .write(true)
@@ -721,7 +910,7 @@ mod windows_host {
                 });
             }
 
-            let staged = self.create_stage(&path)?;
+            let staged = self.create_stage(&path, false)?;
             *file_info.as_mut() = Self::staged_file_info(Path::new(&staged.record.local_path))?;
             Ok(RemoteHandle {
                 path,
@@ -741,18 +930,37 @@ mod windows_host {
         fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, _flags: u32) {
             if context.delete_pending.swap(false, Ordering::AcqRel) {
                 let mut delete_path = self.current_path(context);
+                let mut stage_id = None;
+                let mut stage_was_remote = false;
                 if let Some(staged) = &context.staged {
                     if let Ok(bytes) = fs::read(self.stage_record_path(&staged.record.stage_id)) {
                         if let Ok(record) = serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
                             delete_path = record.relative_path;
+                            stage_was_remote = record.was_remote;
                         }
                     }
-                    let _ = fs::remove_file(&staged.record.local_path);
-                    let _ = fs::remove_file(self.stage_record_path(&staged.record.stage_id));
+                    stage_id = Some(staged.record.stage_id.clone());
+                    if !stage_was_remote {
+                        // A newly created T: file that has never been committed
+                        // remotely can be discarded locally without a catalog RPC.
+                        let _ = fs::remove_file(&staged.record.local_path);
+                        let _ = fs::remove_file(self.stage_record_path(&staged.record.stage_id));
+                        return;
+                    }
                 }
-                // Deletion is asynchronous: do not make Explorer wait for a
-                // Telegram index commit, but preserve the current renamed path.
-                self.broker.notify("delete", &delete_path);
+                // Write the delete intent durably before notifying the WebView.
+                // If the process/network disappears, the intent is replayed on
+                // the next T: mount; staged bytes are retained until Trash commits.
+                if let Ok(operation) = self.persist_pending_operation(
+                    "delete",
+                    &delete_path,
+                    None,
+                    false,
+                    stage_id,
+                    stage_was_remote,
+                ) {
+                    self.broker.notify_pending_operation(&operation);
+                }
                 return;
             }
 
@@ -937,13 +1145,23 @@ mod windows_host {
         ) -> winfsp::Result<()> {
             let old_path = self.current_path(context);
             let new_path = Self::relative_path(new_file_name)?;
-            if let Some(staged) = &context.staged {
-                let updated = self.update_staged_path(staged, &new_path)?;
-                self.broker.stage(&updated.record)?;
-            } else {
-                self.broker
-                    .request_rename(&old_path, &new_path, replace_if_exists)?;
+            let staged = context.staged.as_ref();
+            let stage_id = staged.map(|value| value.record.stage_id.clone());
+            let stage_was_remote = staged.is_some_and(|value| value.record.was_remote);
+            let operation = self.persist_pending_operation(
+                "rename",
+                &old_path,
+                Some(&new_path),
+                replace_if_exists,
+                stage_id,
+                stage_was_remote,
+            )?;
+            if let Some(staged) = staged {
+                // Move the durable stage immediately so T: enumeration sees
+                // the new path even while the cloud catalog operation retries.
+                let _ = self.update_staged_path(staged, &new_path)?;
             }
+            self.broker.notify_pending_operation(&operation);
             if let Ok(mut renamed) = context.renamed_path.lock() {
                 *renamed = Some(new_path);
             }
