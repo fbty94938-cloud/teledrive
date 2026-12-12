@@ -834,10 +834,18 @@ pub fn complete_winfsp_pending_operation(
     Ok(())
 }
 
+fn is_remote_catalog_entry(
+    staged_remote: Option<bool>,
+    pending_local_overlay: bool,
+) -> bool {
+    staged_remote.unwrap_or(!pending_local_overlay)
+}
+
 #[cfg(target_os = "windows")]
 mod windows_host {
     use super::{
-        valid_stage_id, WinFspPendingOperation, WinFspRequest, WinFspStagedWrite, REQUEST_TIMEOUT,
+        is_remote_catalog_entry, valid_stage_id, WinFspPendingOperation, WinFspRequest,
+        WinFspStagedWrite, REQUEST_TIMEOUT,
     };
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
     use serde_json::Value;
@@ -1055,13 +1063,6 @@ mod windows_host {
         write_handle: bool,
         delete_pending: AtomicBool,
         renamed_path: Mutex<Option<String>>,
-    }
-
-    fn is_remote_catalog_entry(
-        staged_remote: Option<bool>,
-        pending_local_overlay: bool,
-    ) -> bool {
-        staged_remote.unwrap_or(!pending_local_overlay)
     }
 
     pub struct TeleDriveFileSystem {
