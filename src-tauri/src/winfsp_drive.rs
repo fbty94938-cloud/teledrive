@@ -274,6 +274,9 @@ mod windows_host {
                 size: 10,
                 updated_at: 1,
                 channel_id: Some("-100123456".to_string()),
+                remote_path: Some("Projects/TRACEVEIL-X/a.txt".to_string()),
+                rename_replace_if_exists: false,
+                ready_for_upload: true,
             };
             persist_stage_record_file(&root, &first).unwrap();
 
@@ -793,8 +796,8 @@ mod windows_host {
                     Err(_) => continue,
                 };
                 if !record.ready_for_upload {
-                    let _ = fs::remove_file(self.stage_data_path(&record.stage_id));
-                    let _ = fs::remove_file(self.stage_record_path(&record.stage_id));
+                    // A different open handle may still be materializing this file.
+                    // Leave its durable record and bytes untouched.
                     continue;
                 }
                 if record.relative_path.eq_ignore_ascii_case(relative_path)
