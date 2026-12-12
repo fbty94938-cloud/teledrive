@@ -106,6 +106,7 @@ const MAX_FOLDERS = 10;
 const MAX_EXCLUDES = 64;
 
 const WSL_HOME_SOURCE = "\\\\wsl.localhost\\Ubuntu\\home\\user";
+const WSL_PROJECTS_SOURCE = "\\\\wsl.localhost\\Ubuntu\\home\\user\\Projects";
 const WSL_HOME_SAFE_EXCLUDES = [
   // Prune sensitive directory trees at their root.
   "**/.ssh",
@@ -350,6 +351,22 @@ export default function BackupSection() {
     toast.info("A single source scan is capped at 250,000 entries. Your WSL home is larger, so split it into smaller top-level sources if the first run reports truncation. Nothing is deleted.");
   }
 
+  function handleAddWslProjectsPreset() {
+    const isWindows = typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent);
+    if (isWebRuntime() || !isWindows) {
+      toast.error("The Ubuntu Projects preset is available in the Windows desktop app only.");
+      return;
+    }
+    if (!paths.includes(WSL_PROJECTS_SOURCE) && paths.length >= MAX_FOLDERS) {
+      toast.warning(t("backup.toasts.maxFolders", { count: MAX_FOLDERS }));
+      return;
+    }
+
+    applyPreset(WSL_PROJECTS_SOURCE, WSL_HOME_SAFE_EXCLUDES);
+    setAutoDelete(false);
+    toast.success("Ubuntu Projects added. All nested project folders will be discovered recursively; automatic source deletion is off.");
+  }
+
   function handleAddExclude() {
     if (excludes.length >= MAX_EXCLUDES) {
       toast.warning(t("backup.toasts.maxExcludes", { count: MAX_EXCLUDES }));
@@ -583,6 +600,19 @@ export default function BackupSection() {
                 {t("backup.folders.add")}
               </Button>
 
+              {typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent) && !isWebRuntime() && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleAddWslProjectsPreset}
+                  disabled={paths.includes(WSL_PROJECTS_SOURCE) || paths.length >= MAX_FOLDERS || isSaving}
+                  className="rounded-full text-xs font-medium border-slate-300 dark:border-white/[0.08] hover:bg-slate-100 dark:hover:bg-white/[0.06] text-slate-700 dark:text-slate-200 cursor-pointer h-9 px-4"
+                >
+                  <FolderPlus className="h-3.5 w-3.5 mr-1.5 text-[#0B57D0] dark:text-[#8ab4f8]" />
+                  {paths.includes(WSL_PROJECTS_SOURCE) ? "Ubuntu Projects added" : "Add Ubuntu Projects"}
+                </Button>
+              )}
               {typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent) && !isWebRuntime() && (
                 <Button
                   type="button"
