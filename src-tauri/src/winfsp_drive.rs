@@ -1047,10 +1047,21 @@ mod windows_host {
         path: String,
         directory_buffer: DirBuffer,
         staged: Option<StagedFile>,
+        // Preserve whether an unstaged handle refers to an existing remote
+        // catalog item. WinFsp often opens rename/delete handles without write
+        // access, so such handles have no local stage sidecar.
+        was_remote: bool,
         is_directory: bool,
         write_handle: bool,
         delete_pending: AtomicBool,
         renamed_path: Mutex<Option<String>>,
+    }
+
+    fn is_remote_catalog_entry(
+        staged_remote: Option<bool>,
+        pending_local_overlay: bool,
+    ) -> bool {
+        staged_remote.unwrap_or(!pending_local_overlay)
     }
 
     pub struct TeleDriveFileSystem {
@@ -1563,9 +1574,21 @@ mod windows_host {
         ) -> winfsp::Result<Self::FileContext> {
             let path = Self::relative_path(file_name)?;
             let existing_stage = self.find_staged_for_path(&path)?;
-            let remote_info = match &existing_stage {
-                Some(stage) => Self::staged_file_info(Path::new(&stage.record.local_path))?,
-                None => self.file_info(&path)?,
+            let (remote_info, was_remote) = match &existing_stage {
+                Some(stage) => (
+                    Self::staged_file_info(Path::new(&stage.record.local_path))?,
+                    is_remote_catalog_entry(Some(stage.record.was_remote), false),
+                ),
+                None => {
+                    let stat = self.request("stat", &path)?;
+                    let pending_local_overlay =
+                        stat.get("pending").and_then(Value::as_bool) == Some(true)
+                            || stat.get("staged").and_then(Value::as_bool) == Some(true);
+                    (
+                        Self::file_info_from_value(&stat)?,
+                        is_remote_catalog_entry(None, pending_local_overlay),
+                    )
+                }
             };
             let is_directory = remote_info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
             let writable = granted_access & WRITE_ACCESS_MASK != 0;
@@ -1586,6 +1609,7 @@ mod windows_host {
                 path,
                 directory_buffer: DirBuffer::new(),
                 staged,
+                was_remote,
                 is_directory,
                 write_handle: !is_directory && writable,
                 delete_pending: AtomicBool::new(false),
@@ -1622,6 +1646,7 @@ mod windows_host {
                     path,
                     directory_buffer: DirBuffer::new(),
                     staged: None,
+                    was_remote: false,
                     is_directory: true,
                     write_handle: false,
                     delete_pending: AtomicBool::new(false),
@@ -1636,6 +1661,7 @@ mod windows_host {
                 path,
                 directory_buffer: DirBuffer::new(),
                 staged: Some(staged),
+                was_remote: false,
                 is_directory: false,
                 write_handle: true,
                 delete_pending: AtomicBool::new(false),
@@ -1657,7 +1683,7 @@ mod windows_host {
                 }
                 let mut delete_path = self.current_path(context);
                 let mut stage_id = None;
-                let mut stage_was_remote = false;
+                let mut stage_was_remote = context.was_remote;
                 if let Some(staged) = &context.staged {
                     if let Ok(bytes) = fs::read(self.stage_record_path(&staged.record.stage_id)) {
                         if let Ok(record) = serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
@@ -1878,7 +1904,9 @@ mod windows_host {
             let new_path = Self::relative_path(new_file_name)?;
             let staged = context.staged.as_ref();
             let stage_id = staged.map(|value| value.record.stage_id.clone());
-            let stage_was_remote = staged.is_some_and(|value| value.record.was_remote);
+            let stage_was_remote = staged
+                .map(|value| value.record.was_remote)
+                .unwrap_or(context.was_remote);
             let operation = self.persist_pending_operation(
                 "rename",
                 &old_path,
@@ -2281,7 +2309,7 @@ pub fn normalize_catalog_path(input: &str) -> Result<String, &'static str> {
 mod tests {
     use super::{
         migrate_staging_files, normalize_catalog_path, recover_interrupted_stage_at_root,
-        valid_stage_id, WinFspStagedWrite,
+        is_remote_catalog_entry, valid_stage_id, WinFspStagedWrite,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2468,6 +2496,18 @@ mod tests {
             normalize_catalog_path(r"Projects\./P101\src").unwrap(),
             "Projects/P101/src"
         );
+    }
+
+    #[test]
+    fn remote_origin_survives_open_without_a_write_stage() {
+        assert!(is_remote_catalog_entry(None, false));
+        assert!(!is_remote_catalog_entry(None, true));
+    }
+
+    #[test]
+    fn stage_origin_overrides_the_unstaged_catalog_default() {
+        assert!(is_remote_catalog_entry(Some(true), false));
+        assert!(!is_remote_catalog_entry(Some(false), false));
     }
 
     #[test]
