@@ -17,6 +17,14 @@ import {
 } from "../indexQueue";
 import { discoverIndex } from "../metadataStore";
 
+class MemoryStorage {
+  private values = new Map<string, string>();
+  getItem(key: string) { return this.values.get(key) ?? null; }
+  setItem(key: string, value: string) { this.values.set(key, String(value)); }
+  removeItem(key: string) { this.values.delete(key); }
+  clear() { this.values.clear(); }
+}
+
 const h = vi.hoisted(() => ({
   client: null as any,
   discovery: null as any,
@@ -197,6 +205,8 @@ function edits() {
 }
 
 beforeEach(() => {
+  vi.stubGlobal("localStorage", new MemoryStorage());
+  localStorage.clear();
   resetQueuesForTests();
   resetIndexCommitJournalForTests(CHANNEL);
   fake = new FakeClient();
@@ -219,6 +229,7 @@ afterEach(() => {
   vi.clearAllTimers();
   resetQueuesForTests();
   resetIndexCommitJournalForTests(CHANNEL);
+  vi.unstubAllGlobals();
 });
 
 describe("atomic index writer", () => {
