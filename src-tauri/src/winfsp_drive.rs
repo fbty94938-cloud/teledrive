@@ -566,18 +566,14 @@ fn list_winfsp_staged_writes_from_app(
 /// All local stages, including unfinished writes that must remain visible on T:
 /// but must never enter the remote upload queue until the final writer closes.
 #[tauri::command]
-pub fn list_winfsp_staged_writes(
-    app: tauri::AppHandle,
-) -> Result<Vec<WinFspStagedWrite>, String> {
+pub fn list_winfsp_staged_writes(app: tauri::AppHandle) -> Result<Vec<WinFspStagedWrite>, String> {
     list_winfsp_staged_writes_from_app(&app)
 }
 
 /// Only stages whose final writer closed and whose bytes were synced are
 /// eligible for upload/recovery.
 #[tauri::command]
-pub fn list_winfsp_pending_writes(
-    app: tauri::AppHandle,
-) -> Result<Vec<WinFspStagedWrite>, String> {
+pub fn list_winfsp_pending_writes(app: tauri::AppHandle) -> Result<Vec<WinFspStagedWrite>, String> {
     Ok(list_winfsp_staged_writes_from_app(&app)?
         .into_iter()
         .filter(|record| record.ready_to_upload)
@@ -1188,8 +1184,7 @@ mod windows_host {
                 .and_then(|_| file.sync_all())
                 .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
             drop(file);
-            fs::rename(temporary, target)
-                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            fs::rename(temporary, target).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
             Ok(())
         }
 
@@ -2270,7 +2265,8 @@ mod tests {
             "size": 12,
             "updatedAt": 123,
             "wasRemote": true
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(record.ready_to_upload);
     }
 
@@ -2286,7 +2282,12 @@ mod tests {
             ready_to_upload: false,
         };
         let value = serde_json::to_value(&record).unwrap();
-        assert_eq!(value.get("readyToUpload").and_then(serde_json::Value::as_bool), Some(false));
+        assert_eq!(
+            value
+                .get("readyToUpload")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
         let restored: WinFspStagedWrite = serde_json::from_value(value).unwrap();
         assert!(!restored.ready_to_upload);
     }
