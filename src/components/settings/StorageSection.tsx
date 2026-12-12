@@ -21,6 +21,7 @@ import { getErrorMessage } from "@/lib/utils";
 import { toast } from "sonner";
 import { isWebRuntime } from "@/lib/runtime/bridge";
 import { listenForWinFspRequests } from "@/lib/winfspBridge";
+import { recoverPendingWinFspWrites } from "@/lib/upload/uploadManager";
 
 
 interface WinFspDriveStatus {
@@ -93,12 +94,17 @@ export default function StorageSection() {
     setWinfspBusy(true);
     try {
       await listenForWinFspRequests();
+      const recoveredWrites = await recoverPendingWinFspWrites();
       const status = await invoke<WinFspDriveStatus>(
         "start_winfsp_remote_mount",
         { mountPoint: "T:" },
       );
       setWinfspStatus(status);
-      toast.success("TeleDrive read-only cloud drive mounted at T:.");
+      toast.success(
+        recoveredWrites > 0
+          ? `TeleDrive read/write T: mounted. Resuming ${recoveredWrites} locally staged write(s).`
+          : "TeleDrive read/write T: mounted.",
+      );
     } catch (error) {
       toast.error(getErrorMessage(error, "Could not mount the TeleDrive drive."));
     } finally {
@@ -574,7 +580,7 @@ export default function StorageSection() {
       </div>
 
 
-      {/* WinFsp read-only preview backed by the active Telegram catalog. */}
+      {/* WinFsp bidirectional file-level drive backed by the active Telegram catalog. */}
       {winfspStatus?.platformSupported && (
         <div className="p-5 border border-slate-200/90 dark:border-white/[0.06] rounded-2xl bg-white dark:bg-[#0c0d0f] shadow-xs space-y-3.5">
           <div className="flex items-center gap-3">
@@ -587,7 +593,7 @@ export default function StorageSection() {
               </h3>
               <p className="text-xs text-[#747775] dark:text-[#8E918F]">
                 {winfspStatus.mounted
-                  ? `Mounted at ${winfspStatus.mountPoint ?? "T:"} · read-only remote catalog`
+                  ? `Mounted at ${winfspStatus.mountPoint ?? "T:"} · read/write with local write-back`
                   : winfspStatus.driverInstalled
                     ? "WinFsp detected · ready to mount your Telegram file catalog"
                     : "WinFsp driver not detected"}
@@ -610,7 +616,9 @@ export default function StorageSection() {
             </Button>
           </div>
           <p className="text-xs text-[#747775] dark:text-[#8E918F] leading-relaxed">
-            {indexLoadState === "ready" && bootstrapComplete ? "This is a read-only cloud file drive backed by your existing TeleDrive catalog. Files are read on demand through your authenticated Telegram session. Upload and write support is not enabled yet." : "Waiting for the active Telegram account and initial catalog sync before mounting."} It is not a bootable Ubuntu disk.
+            {indexLoadState === "ready" && bootstrapComplete
+              ? "T: reads remote files on demand and supports creating, editing, renaming and deleting files. Writes are first synced to durable local staging, then uploaded through the shared TeleDrive queue; the staging copy stays until the Telegram file and catalog commit succeed. Keep active WSL VHDX files local—T: is a file-level cloud drive, not a block device."
+              : "Waiting for the active Telegram account and initial catalog sync before mounting."}
           </p>
         </div>
       )}
