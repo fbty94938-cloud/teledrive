@@ -125,6 +125,7 @@ function App() {
   const [isRestoring, setIsRestoring] = useState(true);
   const [splashProgress, setSplashProgress] = useState(20);
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
+  const phoneNumber = useAuthStore((state) => state.phoneNumber);
   const indexLoadState = useFileStore((state) => state.indexLoadState);
   const bootstrapComplete = useFileStore((state) => state.bootstrapComplete);
   const { t } = useTranslation("drive");
@@ -273,7 +274,7 @@ function App() {
     return () => {
       active = false;
     };
-  }, [isAuthenticated, indexLoadState, bootstrapComplete]);
+  }, [isAuthenticated, phoneNumber, indexLoadState, bootstrapComplete]);
 
   if (isRestoring) {
     return <SplashLoader status={status} progress={splashProgress} />;
