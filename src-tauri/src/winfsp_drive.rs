@@ -933,44 +933,56 @@ mod windows_host {
 
         fn stage_existing(&self, relative_path: &str, size: u64) -> winfsp::Result<StagedFile> {
             let staged = self.create_stage(relative_path, Some(relative_path), false)?;
-            let path = Path::new(&staged.record.local_path);
-            let mut output = OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(path)
-                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            let mut offset = 0u64;
-            while offset < size {
-                let length = (size - offset).min(READ_CHUNK_BYTES as u64) as u32;
-                let response = self.broker.request("read", relative_path, Some(offset), Some(length))?;
-                let encoded = response
-                    .get("dataBase64")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-                let bytes = BASE64
-                    .decode(encoded)
-                    .map_err(|_| FspError::NTSTATUS(0xC000003Eu32 as i32))?;
-                if bytes.is_empty() {
-                    return Err(FspError::NTSTATUS(0xC00000E5u32 as i32));
-                }
-                output
-                    .write_all(&bytes)
+            let staged_id = staged.record.stage_id.clone();
+            let staged_path = PathBuf::from(&staged.record.local_path);
+            let result = (|| {
+                let mut output = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&staged_path)
                     .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-                offset += bytes.len() as u64;
+                let mut offset = 0u64;
+                while offset < size {
+                    let length = (size - offset).min(READ_CHUNK_BYTES as u64) as u32;
+                    let response = self.broker.request("read", relative_path, Some(offset), Some(length))?;
+                    let encoded = response
+                        .get("dataBase64")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+                    let bytes = BASE64
+                        .decode(encoded)
+                        .map_err(|_| FspError::NTSTATUS(0xC000003Eu32 as i32))?;
+                    if bytes.is_empty() {
+                        return Err(FspError::NTSTATUS(0xC00000E5u32 as i32));
+                    }
+                    output.write_all(&bytes)
+                        .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+                    offset += bytes.len() as u64;
+                }
+                output.set_len(size)
+                    .and_then(|_| output.sync_all())
+                    .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+
+                let mut record = staged.record.clone();
+                record.materialization_complete = true;
+                record.ready_for_upload = true;
+                record.writer_pid = Some(std::process::id());
+                record.updated_at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                self.persist_stage_record(&record)?;
+                Ok(StagedFile { record })
+            })();
+
+            if result.is_err() {
+                // A failed network read must not leave a poisoned incomplete
+                // stage that blocks a same-session retry. The remote source is
+                // still authoritative, so this partial local cache is disposable.
+                let _ = fs::remove_file(&staged_path);
+                let _ = fs::remove_file(self.stage_record_path(&staged_id));
             }
-            output
-                .set_len(size)
-                .and_then(|_| output.sync_all())
-                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            let mut record = staged.record.clone();
-            record.materialization_complete = true;
-            record.ready_for_upload = true;
-            record.updated_at = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            self.persist_stage_record(&record)?;
-            Ok(StagedFile { record })
+            result
         }
 
         fn refresh_stage_record(&self, staged: &StagedFile) -> winfsp::Result<WinFspStagedWrite> {
