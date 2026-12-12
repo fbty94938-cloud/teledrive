@@ -286,6 +286,14 @@ function scheduleQueueRetry(delayMs = 5000): void {
   }, Math.max(0, targetAt - Date.now()));
 }
 
+// T: stages are bound to the channel that created them. Re-evaluate parked
+// items when the user switches accounts instead of routing them to the new one.
+useAuthStore.subscribe((state, previous) => {
+  if (state.isAuthenticated && state.phoneNumber !== previous.phoneNumber) {
+    scheduleQueueRetry(0);
+  }
+});
+
 /**
  * Triggers the upload queue processor.
  * Starts up to 3 concurrent uploads from 'pending' status.
