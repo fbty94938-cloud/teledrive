@@ -48,28 +48,23 @@ jobs:
         shell: pwsh
         run: |
           $attempts = 3
+          $log = Join-Path $env:RUNNER_TEMP "teledrive-windows-cargo-check.log"
           for ($attempt = 1; $attempt -le $attempts; $attempt++) {
-            cargo check --manifest-path src-tauri/Cargo.toml --lib
+            if (Test-Path $log) { Remove-Item -LiteralPath $log -Force }
+            cargo check --manifest-path src-tauri/Cargo.toml --lib 2>&1 | Tee-Object -FilePath $log
             $exitCode = $LASTEXITCODE
             if ($exitCode -eq 0) { exit 0 }
-            if ($attempt -eq $attempts) { exit $exitCode }
+            $details = if (Test-Path $log) { Get-Content -LiteralPath $log -Raw } else { "" }
+            $transient = $details -match "Peer disconnected|UnexpectedEof|failed to download|connection reset|network error|timed out"
+            if (!$transient -or $attempt -eq $attempts) { exit $exitCode }
             $delay = [int][Math]::Min(30, 5 * [Math]::Pow(2, $attempt - 1))
-            Write-Warning "Windows cargo check failed (exit $exitCode); retry $attempt/$($attempts - 1) after ${delay}s."
+            Write-Warning "Windows cargo dependency download was interrupted; retry $attempt/$($attempts - 1) after ${delay}s."
             Start-Sleep -Seconds $delay
           }
 
       - name: Run all Windows Rust library tests
         shell: pwsh
-        run: |
-          $attempts = 2
-          for ($attempt = 1; $attempt -le $attempts; $attempt++) {
-            cargo test --manifest-path src-tauri/Cargo.toml --lib
-            $exitCode = $LASTEXITCODE
-            if ($exitCode -eq 0) { exit 0 }
-            if ($attempt -eq $attempts) { exit $exitCode }
-            Write-Warning "Windows Rust tests failed (exit $exitCode); retrying once after a 5s delay."
-            Start-Sleep -Seconds 5
-          }
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
   frontend:
     name: Frontend build
@@ -124,9 +119,23 @@ jobs:
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build Windows NSIS installer
+      - name: Build Windows NSIS installer (retry transient dependency fetches)
         shell: pwsh
-        run: npm run tauri -- build --bundles nsis
+        run: |
+          $attempts = 3
+          $log = Join-Path $env:RUNNER_TEMP "teledrive-windows-installer.log"
+          for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+            if (Test-Path $log) { Remove-Item -LiteralPath $log -Force }
+            npm run tauri -- build --bundles nsis 2>&1 | Tee-Object -FilePath $log
+            $exitCode = $LASTEXITCODE
+            if ($exitCode -eq 0) { exit 0 }
+            $details = if (Test-Path $log) { Get-Content -LiteralPath $log -Raw } else { "" }
+            $transient = $details -match "Peer disconnected|UnexpectedEof|failed to download|connection reset|network error|timed out"
+            if (!$transient -or $attempt -eq $attempts) { exit $exitCode }
+            $delay = [int][Math]::Min(30, 5 * [Math]::Pow(2, $attempt - 1))
+            Write-Warning "Windows installer dependency download was interrupted; retry $attempt/$($attempts - 1) after ${delay}s."
+            Start-Sleep -Seconds $delay
+          }
 
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v7
