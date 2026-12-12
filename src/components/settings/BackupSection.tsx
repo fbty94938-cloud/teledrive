@@ -351,7 +351,7 @@ export default function BackupSection() {
     toast.info("A single source scan is capped at 250,000 entries. Your WSL home is larger, so split it into smaller top-level sources if the first run reports truncation. Nothing is deleted.");
   }
 
-  function handleAddWslProjectsPreset() {
+  async function handleAddWslProjectsPreset() {
     const isWindows = typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent);
     if (isWebRuntime() || !isWindows) {
       toast.error("The Ubuntu Projects preset is available in the Windows desktop app only.");
@@ -364,7 +364,22 @@ export default function BackupSection() {
 
     applyPreset(WSL_PROJECTS_SOURCE, WSL_HOME_SAFE_EXCLUDES);
     setAutoDelete(false);
-    toast.success("Ubuntu Projects added. All nested project folders will be discovered recursively; automatic source deletion is off.");
+
+    // Adding the Projects source is an explicit opt-in to automatic project
+    // sync. Preserve an existing cadence or on-change setting; only turn on
+    // the conservative hourly incremental schedule when backup was Off.
+    if (intervalMinutes === null) {
+      try {
+        await setIntervalMinutes(60);
+        toast.success("Ubuntu Projects added. Automatic hourly incremental sync is enabled; unchanged files are skipped and source deletion stays off.");
+      } catch (error) {
+        logger.warn("[BackupSection] Could not enable the automatic Projects schedule:", error);
+        toast.warning("Ubuntu Projects was added, but automatic scheduling could not be enabled. Choose a backup interval in Settings.");
+      }
+      return;
+    }
+
+    toast.success("Ubuntu Projects added. All nested project folders will be discovered recursively; your existing backup schedule is unchanged and source deletion is off.");
   }
 
   function handleAddExclude() {
