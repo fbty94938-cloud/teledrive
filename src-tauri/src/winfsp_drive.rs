@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Mutex;
 use std::time::Duration;
+use tauri::Emitter;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -29,6 +30,8 @@ pub struct WinFspRequest {
     pub local_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +141,7 @@ pub fn complete_winfsp_staged_write(
             Err(error) => return Err(format!("Could not finalize T: staged write: {error}")),
         }
     }
+    let _ = app.emit("winfsp-writeback-complete", &stage_id);
     Ok(())
 }
 
@@ -151,7 +155,7 @@ mod windows_host {
     use std::fs::{self, File, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
     use tauri::{AppHandle, Emitter};
@@ -197,6 +201,7 @@ mod windows_host {
             path: &str,
             offset: Option<u64>,
             length: Option<u32>,
+            new_path: Option<&str>,
             staged: Option<&WinFspStagedWrite>,
         ) -> winfsp::Result<Value> {
             let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -215,6 +220,7 @@ mod windows_host {
                 stage_id: staged.map(|value| value.stage_id.clone()),
                 local_path: staged.map(|value| value.local_path.clone()),
                 size: staged.map(|value| value.size),
+                new_path: new_path.map(str::to_string),
             };
 
             if self.app.emit("winfsp-request", &request).is_err() {
@@ -257,11 +263,34 @@ mod windows_host {
             offset: Option<u64>,
             length: Option<u32>,
         ) -> winfsp::Result<Value> {
-            self.request_payload(operation, path, offset, length, None)
+            self.request_payload(operation, path, offset, length, None, None)
+        }
+
+        pub fn request_rename(
+            &self,
+            old_path: &str,
+            new_path: &str,
+        ) -> winfsp::Result<Value> {
+            self.request_payload("rename", old_path, None, None, Some(new_path), None)
+        }
+
+        pub fn notify(&self, operation: &str, path: &str) {
+            let request = WinFspRequest {
+                request_id: 0,
+                operation: operation.to_string(),
+                path: path.to_string(),
+                offset: None,
+                length: None,
+                stage_id: None,
+                local_path: None,
+                size: None,
+                new_path: None,
+            };
+            let _ = self.app.emit("winfsp-request", &request);
         }
 
         pub fn stage(&self, staged: &WinFspStagedWrite) -> winfsp::Result<Value> {
-            self.request_payload("stage", &staged.relative_path, None, None, Some(staged))
+            self.request_payload("stage", &staged.relative_path, None, None, None, Some(staged))
         }
 
         pub fn respond(
@@ -298,6 +327,7 @@ mod windows_host {
         directory_buffer: DirBuffer,
         staged: Option<StagedFile>,
         is_directory: bool,
+        delete_pending: AtomicBool,
     }
 
     pub struct TeleDriveFileSystem {
