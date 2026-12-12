@@ -5,7 +5,7 @@ import { useFileStore } from "@/stores/fileStore";
 import type { TeleFile } from "@/lib/types";
 import { normalizeFolderFullPath, normalizeFolderPath } from "@/lib/utils";
 import { resolveDownloadSegments } from "@/lib/telegram/downloader";
-import { getClient } from "@/lib/telegram/client";
+import { getReadyTelegramClient } from "@/lib/telegram/readyClient";
 import { iteratePipelinedDownloadParts } from "@/lib/telegram/pipelinedDownload";
 import {
   computeE2eeSeekPlan,
@@ -343,13 +343,14 @@ function bytesToBase64(bytes: Uint8Array): string {
 }
 
 async function readWireRange(
+  channelId: string,
   peer: unknown,
   segments: Array<{ messageId: number; media: unknown; size: number }>,
   rangeStart: number,
   rangeEnd: number,
 ): Promise<Uint8Array> {
   if (rangeEnd < rangeStart) return new Uint8Array(0);
-  const client = getClient();
+  const client = await getReadyTelegramClient();
   const chunks: Uint8Array[] = [];
   const expectedLength = rangeEnd - rangeStart + 1;
   let segmentBase = 0;
@@ -362,6 +363,7 @@ async function readWireRange(
     if (overlapStart <= overlapEnd) {
       const iterator = iteratePipelinedDownloadParts({
         client,
+        channelId,
         media: segment.media,
         peer,
         messageId: segment.messageId,
@@ -397,16 +399,17 @@ async function readFileRange(file: TeleFile, offset: number, requestedLength: nu
   });
 
   if (!file.enc) {
-    return readWireRange(peer, segments, offset, offset + length - 1);
+    return readWireRange(file.channelId, peer, segments, offset, offset + length - 1);
   }
 
   // TDE1 uses independently authenticated 512 KiB plaintext blocks. Fetch the
   // small stream header, calculate the exact encrypted byte range, then decrypt
   // only the blocks that overlap the requested Windows read.
-  const header = await readWireRange(peer, segments, 0, E2EE_HEADER_BYTES - 1);
+  const header = await readWireRange(file.channelId, peer, segments, 0, E2EE_HEADER_BYTES - 1);
   const seek = computeE2eeSeekPlan(header, plainSize, offset, offset + length - 1);
   const encryptionKey = await requireEncryptionKey(file.enc.s);
   const encryptedRange = await readWireRange(
+    file.channelId,
     peer,
     segments,
     seek.wireStartOffset,
