@@ -85,6 +85,8 @@ export interface UploadItem {
   replaceExisting?: boolean;
   /** Durable WinFsp staging identifier; removed only after upload + index commit. */
   winfspStageId?: string;
+  /** Telegram channel this durable write-back belongs to; never replay into another account. */
+  telegramChannelId?: string;
   /** Retry bookkeeping for durable filesystem write-back jobs. */
   retryCount?: number;
   nextAttemptAt?: number;
