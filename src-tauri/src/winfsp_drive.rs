@@ -772,7 +772,8 @@ mod windows_host {
             if let Err(error) = self.persist_stage_record(&record) {
                 let _ = fs::remove_file(&staged_path);
                 let _ = fs::remove_file(
-                    self.staging_root.join(format!("{}.json.tmp", record.stage_id)),
+                    self.staging_root
+                        .join(format!("{}.json.tmp", record.stage_id)),
                 );
                 return Err(error);
             }
@@ -837,9 +838,9 @@ mod windows_host {
                 let mut offset = 0u64;
                 while offset < size {
                     let length = (size - offset).min(READ_CHUNK_BYTES as u64) as u32;
-                    let response = self
-                        .broker
-                        .request("read", relative_path, Some(offset), Some(length))?;
+                    let response =
+                        self.broker
+                            .request("read", relative_path, Some(offset), Some(length))?;
                     let encoded = response
                         .get("dataBase64")
                         .and_then(Value::as_str)
@@ -882,9 +883,7 @@ mod windows_host {
                 // Delete its incomplete bytes; the remote original is untouched.
                 let _ = fs::remove_file(&staged_path);
                 let _ = fs::remove_file(self.stage_record_path(&stage_id));
-                let _ = fs::remove_file(
-                    self.staging_root.join(format!("{stage_id}.json.tmp")),
-                );
+                let _ = fs::remove_file(self.staging_root.join(format!("{stage_id}.json.tmp")));
             }
             result
         }
@@ -1001,14 +1000,8 @@ mod windows_host {
                 // Persist the directory operation locally before acknowledging
                 // the Windows create. The WebView commits it to the Telegram
                 // catalog when online and replays the journal after restart.
-                let operation = self.persist_pending_operation(
-                    "mkdir",
-                    &path,
-                    None,
-                    false,
-                    None,
-                    false,
-                )?;
+                let operation =
+                    self.persist_pending_operation("mkdir", &path, None, false, None, false)?;
                 self.broker.notify_pending_operation(&operation);
                 *file_info.as_mut() = FileInfo {
                     file_attributes: FILE_ATTRIBUTE_DIRECTORY,
