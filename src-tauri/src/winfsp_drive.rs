@@ -153,29 +153,69 @@ fn configured_application_staging_root(
     app: &tauri::AppHandle,
 ) -> Result<std::path::PathBuf, String> {
     let (primary, backup) = staging_location_config_paths(app)?;
-    let mut found_config = false;
-    for config in [primary, backup] {
-        if !config.is_file() {
-            continue;
+
+    // The primary config is authoritative when valid. If its target disk is
+    // temporarily missing, fail closed rather than silently falling back to an
+    // older folder and hiding newer staged writes. The backup is used only when
+    // the primary pointer is absent or malformed (for example, a crash between
+    // replacing the pointer file).
+    if primary.is_file() {
+        let primary_result = (|| {
+            let bytes = std::fs::read(&primary)
+                .map_err(|error| format!("Could not read T: staging location: {error}"))?;
+            let raw: String = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("T: staging location is invalid: {error}"))?;
+            let root = validate_staging_override(&raw)?;
+            if !root.is_dir() {
+                return Err(format!(
+                    "Configured T: staging disk is unavailable: {}. Reconnect that local disk; pending write-back data remains there.",
+                    root.display()
+                ));
+            }
+            Ok(root)
+        })();
+        match primary_result {
+            Ok(root) => return Ok(root),
+            Err(error) if error.starts_with("Configured T: staging disk is unavailable:") => {
+                return Err(error);
+            }
+            Err(primary_error) => {
+                if backup.is_file() {
+                    let bytes = std::fs::read(&backup).map_err(|error| {
+                        format!("Primary T: staging setting is invalid ({primary_error}); backup could not be read: {error}")
+                    })?;
+                    let raw: String = serde_json::from_slice(&bytes).map_err(|error| {
+                        format!("Primary and backup T: staging settings are invalid: {error}")
+                    })?;
+                    let root = validate_staging_override(&raw)?;
+                    if !root.is_dir() {
+                        return Err(format!(
+                            "Previous T: staging disk is unavailable: {}. Reconnect it before recovering pending writes.",
+                            root.display()
+                        ));
+                    }
+                    return Ok(root);
+                }
+                return Err(primary_error);
+            }
         }
-        found_config = true;
-        let bytes = std::fs::read(&config)
-            .map_err(|error| format!("Could not read T: staging location: {error}"))?;
+    }
+
+    if backup.is_file() {
+        let bytes = std::fs::read(&backup)
+            .map_err(|error| format!("Could not read backup T: staging location: {error}"))?;
         let raw: String = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("T: staging location is invalid; restore the previous local folder: {error}"))?;
+            .map_err(|error| format!("Backup T: staging location is invalid: {error}"))?;
         let root = validate_staging_override(&raw)?;
         if !root.is_dir() {
             return Err(format!(
-                "Configured T: staging disk is unavailable: {}. Reconnect that local disk or restore the previous staging path.",
+                "Previous T: staging disk is unavailable: {}. Reconnect it before recovering pending writes.",
                 root.display()
             ));
         }
         return Ok(root);
     }
 
-    if found_config {
-        return Err("No valid T: staging location is available; pending write-back data has been preserved.".to_string());
-    }
     default_application_staging_root(app)
 }
 
