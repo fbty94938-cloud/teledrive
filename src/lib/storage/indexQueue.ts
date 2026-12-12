@@ -210,6 +210,136 @@ interface KnownIndex {
   hasManifest: boolean;
 }
 
+/**
+ * Durable description of one structural catalog transaction.
+ *
+ * The queue's pending-index cache already persists the full file snapshot.
+ * This small journal pins the epoch timestamp and acknowledged Telegram IDs,
+ * so retries and cold-start replays resume the SAME copy-on-write operation.
+ */
+interface IndexCommitJournal {
+  channelId: string;
+  transactionId: string;
+  snapshotFingerprint: string;
+  baseIds: number[];
+  baseEpoch: number;
+  totalChunks: number;
+  savedAt: number;
+  manifestOmitted: boolean;
+  chunkIds: Record<string, number>;
+}
+
+const INDEX_COMMIT_JOURNAL_PREFIX = "teledrive_index_commit:";
+const indexCommitJournalMemory = new Map<string, IndexCommitJournal>();
+
+function indexCommitJournalKey(channelId: string): string {
+  return INDEX_COMMIT_JOURNAL_PREFIX + canonicalChannelId(channelId);
+}
+
+function readIndexCommitJournal(channelId: string): IndexCommitJournal | null {
+  const key = indexCommitJournalKey(channelId);
+  let raw: string | null = null;
+  try {
+    if (typeof localStorage !== "undefined") raw = localStorage.getItem(key);
+  } catch {
+    // Fall back to this process' copy when browser storage is unavailable.
+  }
+  if (!raw) return indexCommitJournalMemory.get(key) ?? null;
+
+  try {
+    const value = JSON.parse(raw) as Partial<IndexCommitJournal>;
+    if (
+      value.channelId !== canonicalChannelId(channelId) ||
+      typeof value.transactionId !== "string" ||
+      value.transactionId.length < 8 ||
+      typeof value.snapshotFingerprint !== "string" ||
+      !/^\\d+:[0-9a-f]{16}$/.test(value.snapshotFingerprint) ||
+      !Array.isArray(value.baseIds) ||
+      !value.baseIds.every((id) => Number.isSafeInteger(id) && id > 0) ||
+      !Number.isSafeInteger(value.baseEpoch) ||
+      (value.baseEpoch ?? -1) < 0 ||
+      !Number.isSafeInteger(value.totalChunks) ||
+      (value.totalChunks ?? 0) < 1 ||
+      !Number.isSafeInteger(value.savedAt) ||
+      (value.savedAt ?? 0) <= (value.baseEpoch ?? 0) ||
+      typeof value.manifestOmitted !== "boolean" ||
+      !value.chunkIds ||
+      typeof value.chunkIds !== "object" ||
+      Array.isArray(value.chunkIds)
+    ) {
+      return null;
+    }
+
+    const chunkIds: Record<string, number> = {};
+    for (const [index, id] of Object.entries(value.chunkIds)) {
+      if (
+        !/^\\d+$/.test(index) ||
+        Number(index) >= value.totalChunks! ||
+        !Number.isSafeInteger(id) ||
+        id <= 0
+      ) {
+        return null;
+      }
+      chunkIds[index] = id;
+    }
+    const journal: IndexCommitJournal = {
+      channelId: canonicalChannelId(channelId),
+      transactionId: value.transactionId,
+      snapshotFingerprint: value.snapshotFingerprint,
+      baseIds: [...value.baseIds],
+      baseEpoch: value.baseEpoch!,
+      totalChunks: value.totalChunks!,
+      savedAt: value.savedAt!,
+      manifestOmitted: value.manifestOmitted,
+      chunkIds,
+    };
+    indexCommitJournalMemory.set(key, journal);
+    return journal;
+  } catch {
+    return null;
+  }
+}
+
+function writeIndexCommitJournal(journal: IndexCommitJournal): void {
+  const key = indexCommitJournalKey(journal.channelId);
+  indexCommitJournalMemory.set(key, journal);
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(key, JSON.stringify(journal));
+    }
+  } catch {
+    // The in-memory journal still prevents duplicate generations in this run.
+  }
+}
+
+function clearIndexCommitJournal(channelId: string, transactionId?: string): void {
+  const key = indexCommitJournalKey(channelId);
+  const current = readIndexCommitJournal(channelId);
+  if (transactionId && current?.transactionId !== transactionId) return;
+  indexCommitJournalMemory.delete(key);
+  try {
+    if (typeof localStorage !== "undefined") localStorage.removeItem(key);
+  } catch {
+    // Best effort; an old journal is harmless once its snapshot is committed.
+  }
+}
+
+/** Test seam: clear the durable transaction journal without touching user data. */
+export function resetIndexCommitJournalForTests(channelId?: string): void {
+  if (channelId) {
+    clearIndexCommitJournal(channelId);
+    return;
+  }
+  for (const key of indexCommitJournalMemory.keys()) {
+    try {
+      if (typeof localStorage !== "undefined") localStorage.removeItem(key);
+    } catch {
+      // Best effort in tests.
+    }
+  }
+  indexCommitJournalMemory.clear();
+}
+
 class ChannelQueue {
   private pending: QueueEntry | null = null;
   private retryingEntry: QueueEntry | null = null;
