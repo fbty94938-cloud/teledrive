@@ -834,10 +834,7 @@ pub fn complete_winfsp_pending_operation(
     Ok(())
 }
 
-fn is_remote_catalog_entry(
-    staged_remote: Option<bool>,
-    pending_local_overlay: bool,
-) -> bool {
+fn is_remote_catalog_entry(staged_remote: Option<bool>, pending_local_overlay: bool) -> bool {
     staged_remote.unwrap_or(!pending_local_overlay)
 }
 
@@ -1582,9 +1579,9 @@ mod windows_host {
                 ),
                 None => {
                     let stat = self.request("stat", &path)?;
-                    let pending_local_overlay =
-                        stat.get("pending").and_then(Value::as_bool) == Some(true)
-                            || stat.get("staged").and_then(Value::as_bool) == Some(true);
+                    let pending_local_overlay = stat.get("pending").and_then(Value::as_bool)
+                        == Some(true)
+                        || stat.get("staged").and_then(Value::as_bool) == Some(true);
                     (
                         Self::file_info_from_value(&stat)?,
                         is_remote_catalog_entry(None, pending_local_overlay),
@@ -2309,8 +2306,8 @@ pub fn normalize_catalog_path(input: &str) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        migrate_staging_files, normalize_catalog_path, recover_interrupted_stage_at_root,
-        is_remote_catalog_entry, valid_stage_id, WinFspStagedWrite,
+        is_remote_catalog_entry, migrate_staging_files, normalize_catalog_path,
+        recover_interrupted_stage_at_root, valid_stage_id, WinFspStagedWrite,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
 
