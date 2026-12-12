@@ -316,6 +316,8 @@ mod windows_host {
                 remote_path: Some("Projects/TRACEVEIL-X/a.txt".to_string()),
                 rename_replace_if_exists: false,
                 ready_for_upload: true,
+                materialization_complete: true,
+                writer_pid: None,
             };
             persist_stage_record_file(&root, &first).unwrap();
 
@@ -830,6 +832,8 @@ mod windows_host {
                 remote_path: remote_path.map(str::to_string),
                 rename_replace_if_exists: false,
                 ready_for_upload,
+                materialization_complete: ready_for_upload || remote_path.is_none(),
+                writer_pid: Some(std::process::id()),
             };
             if let Err(error) = self.persist_stage_record(&record) {
                 let _ = fs::remove_file(&staged_path);
@@ -938,6 +942,7 @@ mod windows_host {
                 .and_then(|_| output.sync_all())
                 .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
             let mut record = staged.record.clone();
+            record.materialization_complete = true;
             record.ready_for_upload = true;
             record.updated_at = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
