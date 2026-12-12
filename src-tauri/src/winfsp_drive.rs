@@ -38,6 +38,8 @@ pub struct WinFspRequest {
     pub remote_path: Option<String>,
     #[serde(default)]
     pub rename_replace_if_exists: bool,
+    #[serde(default = "default_stage_ready")]
+    pub ready_for_upload: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -443,6 +445,7 @@ mod windows_host {
                 replace_if_exists,
                 remote_path: staged.and_then(|value| value.remote_path.clone()),
                 rename_replace_if_exists: staged.map(|value| value.rename_replace_if_exists).unwrap_or(false),
+                ready_for_upload: staged.map(|value| value.ready_for_upload).unwrap_or(true),
             };
 
             if self.app.emit("winfsp-request", &request).is_err() {
@@ -538,6 +541,7 @@ mod windows_host {
                 replace_if_exists: false,
                 remote_path: None,
                 rename_replace_if_exists: false,
+                ready_for_upload: true,
             };
             let _ = self.app.emit("winfsp-request", &request);
         }
@@ -1053,6 +1057,13 @@ mod windows_host {
                             self.broker.report_writeback_error(
                                 &updated,
                                 format!("Could not flush staged bytes: {error}"),
+                            );
+                            return;
+                        }
+                        if !updated.record.ready_for_upload {
+                            self.broker.report_writeback_error(
+                                &updated.record,
+                                "Existing remote file is not fully materialized; local stage retained.".to_string(),
                             );
                             return;
                         }
