@@ -20,7 +20,7 @@
  */
 import { Api } from "telegram";
 import { logger } from "@/lib/logger";
-import { getClient } from "../telegram/client";
+import { getReadyTelegramClient } from "../telegram/readyClient";
 import { resolveChannelInputPeer, withTimeout } from "../storage/metadataStore";
 import { withTelegramRetry } from "../telegram/rateLimit";
 import { withTelegramChannelRequest } from "../telegram/channelRequest";
@@ -102,7 +102,7 @@ export async function loadSnapshotHistory(
 ): Promise<SnapshotHistoryEntry[]> {
   return withTelegramRetry(
     async () => {
-      const client = getClient();
+      const client = await getReadyTelegramClient();
       const peer = await resolveChannelInputPeer(channelId);
 
       let allMsgs: any[] = [];
