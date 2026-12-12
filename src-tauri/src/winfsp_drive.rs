@@ -110,7 +110,11 @@ fn staging_location_config_paths(
 #[cfg(target_os = "windows")]
 fn validate_staging_override(input: &str) -> Result<std::path::PathBuf, String> {
     let trimmed = input.trim();
-    if trimmed.is_empty() || trimmed.contains(['\\0', '\r', '\n']) {
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+    {
         return Err("Choose a valid local folder for T: write-back staging.".to_string());
     }
 
@@ -266,7 +270,7 @@ pub fn set_winfsp_staging_directory(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (app, state, directory);
-        return Err("T: write-back staging location can only be configured on Windows.".to_string());
+        Err("T: write-back staging location can only be configured on Windows.".to_string())
     }
 
     #[cfg(target_os = "windows")]
@@ -280,6 +284,11 @@ pub fn set_winfsp_staging_directory(
             .map_err(|error| format!("Could not create selected T: staging folder: {error}"))?;
         let selected = std::fs::canonicalize(&selected)
             .map_err(|error| format!("Could not resolve selected T: staging folder: {error}"))?;
+        // Windows canonicalize can return an extended-length local path. Store
+        // the ordinary drive path so it can be validated again on the next run.
+        let selected_text = selected.to_string_lossy();
+        let selected_text = selected_text.strip_prefix(r"\\?\").unwrap_or(&selected_text);
+        let selected = validate_staging_override(selected_text)?;
 
         // Prove that this folder is writable before copying or changing config.
         let probe = selected.join(format!(".teledrive-write-test-{}.tmp", std::process::id()));
