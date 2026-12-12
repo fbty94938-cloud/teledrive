@@ -35,7 +35,10 @@ vi.mock("sonner", () => ({
 
 import {
   addFilesToUploadQueue,
+  beginWinFspStageEdit,
+  enqueueWinFspStagedWrite,
   enqueueNativePathsForUpload,
+  endWinFspStageEdit,
   recoverPendingWinFspWrites,
   registerWinFspStageRenameReconciler,
   retryAllFailedUploads,
@@ -367,6 +370,53 @@ describe("folder upload & native drop batch queue", () => {
 
     expect(recovered).toBe(0);
     expect(useFileStore.getState().uploadQueue).toHaveLength(0);
+  });
+
+  it("withdraws a pending T: upload while Explorer edits, then requeues on close", () => {
+    const stage = {
+      stageId: "stage-edit-lock",
+      relativePath: "Projects/TRACEVEIL-X/active.ts",
+      localPath: "C:\\TeleDrive\\winfsp-staging\\stage-edit-lock.stage",
+      size: 1024,
+      channelId: "-100123456",
+      readyForUpload: true,
+    };
+
+    enqueueWinFspStagedWrite(stage);
+    expect(useFileStore.getState().uploadQueue).toHaveLength(1);
+
+    beginWinFspStageEdit(stage.stageId);
+    expect(useFileStore.getState().uploadQueue).toHaveLength(0);
+
+    // WinFsp cleanup publishes the final, closed-file version.
+    enqueueWinFspStagedWrite({ ...stage, size: 2048 });
+    expect(useFileStore.getState().uploadQueue).toHaveLength(1);
+    expect(useFileStore.getState().uploadQueue[0]).toMatchObject({
+      id: "winfsp-stage-edit-lock",
+      size: 2048,
+      status: "pending",
+      telegramChannelId: "-100123456",
+    });
+    endWinFspStageEdit(stage.stageId);
+  });
+
+  it("refuses to open a T: stage whose upload has already started", () => {
+    const stage = {
+      stageId: "stage-uploading-lock",
+      relativePath: "Projects/MULTIVERSE/active.json",
+      localPath: "C:\\TeleDrive\\winfsp-staging\\stage-uploading-lock.stage",
+      size: 1024,
+      channelId: "-100123456",
+      readyForUpload: true,
+    };
+
+    enqueueWinFspStagedWrite(stage);
+    useFileStore.getState().updateQueueItem("winfsp-stage-uploading-lock", {
+      status: "uploading",
+    });
+
+    expect(() => beginWinFspStageEdit(stage.stageId)).toThrow(/already uploading/i);
+    expect(useFileStore.getState().uploadQueue[0].status).toBe("uploading");
   });
 
   it("summarizes multiple 0-byte skipped files into a single toast and retries failed batch items", () => {
