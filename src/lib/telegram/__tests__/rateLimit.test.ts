@@ -139,7 +139,7 @@ describe("Telegram nested RPC error classification", () => {
     const operation = vi.fn().mockRejectedValue(transport);
     vi.mocked(reconnectAfterTransportError).mockClear();
 
-    await expect(withTelegramRetry(operation, "restore cooldown", 2)).rejects.toBe(transport);
+    await expect(withTelegramRetry(operation, "restore cooldown", 2)).rejects.toThrow(/Failed after 2 attempts/);
     expect(reconnectAfterTransportError).not.toHaveBeenCalled();
     expect(operation).toHaveBeenCalledTimes(2);
   });

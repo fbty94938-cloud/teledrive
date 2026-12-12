@@ -79,7 +79,10 @@ describe("getReadyTelegramClient recovery", () => {
   });
 
   it("shares one restore across concurrent callers", async () => {
-    state.getReadyClient.mockRejectedValue(unavailable());
+    state.getReadyClient
+      .mockRejectedValueOnce(unavailable())
+      .mockRejectedValueOnce(unavailable())
+      .mockResolvedValue(connectedClient);
     let resolveRestore!: (value: boolean) => void;
     state.restoreSession.mockImplementation(
       () => new Promise<boolean>((resolve) => { resolveRestore = resolve; }),
