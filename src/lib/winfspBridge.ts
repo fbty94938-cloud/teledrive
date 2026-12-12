@@ -84,11 +84,12 @@ function splitVirtualPath(fullPath: string): { name: string; folderPath: string 
   };
 }
 
-function scheduleCatalogSnapshot(files: TeleFile[], channelId: string): void {
+async function scheduleCatalogSnapshot(files: TeleFile[], channelId: string): Promise<void> {
   useFileStore.getState().setFiles(files);
-  void enqueueSave(channelId, files).catch((error) => {
-    logger.warn("[WinFsp] Catalog mutation queued for retry:", error);
-  });
+  // A filesystem rename/delete is acknowledged only after the shared durable
+  // IndexQueue has committed the new snapshot. The store remains optimistic
+  // while the request is pending, but WinFsp receives an error if commit fails.
+  await enqueueSave(channelId, files);
 }
 
 async function renameCatalogPath(oldRelativePath: string, newRelativePath: string): Promise<void> {
@@ -143,7 +144,7 @@ async function renameCatalogPath(oldRelativePath: string, newRelativePath: strin
           : normalizeFolderPath(parts.length ? `/${parts.join("/")}` : "/"),
       };
     });
-  scheduleCatalogSnapshot(next, channelId);
+  await scheduleCatalogSnapshot(next, channelId);
 }
 
 async function trashCatalogPath(relativePath: string): Promise<void> {
@@ -408,6 +409,12 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
         localPath: request.localPath,
         size: Math.max(0, Number(request.size)),
       };
+      // A stage can be renamed while its Windows handle is open. Remove any
+      // previous in-memory key for this stable stage ID before installing its
+      // latest path, then queue only the newest closed-stage snapshot.
+      for (const [key, existing] of pendingStagesByPath) {
+        if (existing.stageId === stage.stageId) pendingStagesByPath.delete(key);
+      }
       pendingStagesByPath.set(pathKey(catalogPath(stage.relativePath)), stage);
       enqueueWinFspStagedWrite(stage);
       return { queued: true, stageId: stage.stageId };
