@@ -629,9 +629,18 @@ pub fn recover_winfsp_interrupted_stages(
             .read(true)
             .write(true)
             .open(&staged_path)
-            .map_err(|error| format!("Could not open interrupted T: stage {}: {error}", record.stage_id))?;
-        file.sync_all()
-            .map_err(|error| format!("Could not sync interrupted T: stage {}: {error}", record.stage_id))?;
+            .map_err(|error| {
+                format!(
+                    "Could not open interrupted T: stage {}: {error}",
+                    record.stage_id
+                )
+            })?;
+        file.sync_all().map_err(|error| {
+            format!(
+                "Could not sync interrupted T: stage {}: {error}",
+                record.stage_id
+            )
+        })?;
         drop(file);
 
         record.ready_to_upload = true;
@@ -649,7 +658,8 @@ pub fn recover_winfsp_interrupted_stages(
             .write(true)
             .open(&temporary)
             .map_err(|error| format!("Could not persist T: recovery marker: {error}"))?;
-        output.write_all(&bytes)
+        output
+            .write_all(&bytes)
             .and_then(|_| output.sync_all())
             .map_err(|error| format!("Could not sync T: recovery marker: {error}"))?;
         drop(output);
