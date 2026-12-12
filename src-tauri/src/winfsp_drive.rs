@@ -392,6 +392,61 @@ mod windows_host {
             Self::file_info_from_value(&value)
         }
 
+        fn update_staged_path(
+            &self,
+            staged: &StagedFile,
+            new_relative_path: &str,
+        ) -> winfsp::Result<StagedFile> {
+            let mut record = staged.record.clone();
+            record.relative_path = new_relative_path.to_string();
+            record.updated_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            self.persist_stage_record(&record)?;
+            Ok(StagedFile { record })
+        }
+
+        fn staged_children(&self, parent_relative_path: &str) -> winfsp::Result<Vec<(String, u64)>> {
+            let parent = parent_relative_path
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_ascii_lowercase();
+            let mut children = Vec::new();
+            let entries = fs::read_dir(&self.staging_root)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            for entry in entries {
+                let entry = entry.map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+                let metadata_path = entry.path();
+                if metadata_path.extension().and_then(|value| value.to_str()) != Some("json") {
+                    continue;
+                }
+                let bytes = match fs::read(&metadata_path) {
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                };
+                let record: WinFspStagedWrite = match serde_json::from_slice(&bytes) {
+                    Ok(record) if valid_stage_id(&record.stage_id) => record,
+                    _ => continue,
+                };
+                let relative = record.relative_path.replace('\\', "/");
+                let (candidate_parent, name) = match relative.rsplit_once('/') {
+                    Some((candidate_parent, name)) => (candidate_parent, name),
+                    None => ("", relative.as_str()),
+                };
+                if candidate_parent.to_ascii_lowercase() != parent
+                    || !self.stage_data_path(&record.stage_id).is_file()
+                {
+                    continue;
+                }
+                let size = fs::metadata(self.stage_data_path(&record.stage_id))
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(record.size);
+                children.push((name.to_string(), size));
+            }
+            Ok(children)
+        }
+
         fn make_stage_id() -> String {
             let epoch = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -570,13 +625,20 @@ mod windows_host {
             file_info: &mut OpenFileInfo,
         ) -> winfsp::Result<Self::FileContext> {
             let path = Self::relative_path(file_name)?;
-            let remote_info = self.file_info(&path)?;
+            let existing_stage = self.find_staged_for_path(&path)?;
+            let remote_info = match &existing_stage {
+                Some(stage) => Self::staged_file_info(Path::new(&stage.record.local_path))?,
+                None => self.file_info(&path)?,
+            };
             let is_directory = remote_info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
             let writable = granted_access & WRITE_ACCESS_MASK != 0;
             let staged = if !is_directory && writable {
-                Some(self.stage_existing(&path, remote_info.file_size)?)
+                match existing_stage {
+                    Some(stage) => Some(stage),
+                    None => Some(self.stage_existing(&path, remote_info.file_size)?),
+                }
             } else {
-                self.find_staged_for_path(&path)?
+                existing_stage
             };
             *file_info.as_mut() = match &staged {
                 Some(stage) => Self::staged_file_info(Path::new(&stage.record.local_path))?,
@@ -587,6 +649,7 @@ mod windows_host {
                 directory_buffer: DirBuffer::new(),
                 staged,
                 is_directory,
+                delete_pending: AtomicBool::new(false),
             })
         }
 
@@ -612,6 +675,7 @@ mod windows_host {
                     directory_buffer: DirBuffer::new(),
                     staged: None,
                     is_directory: true,
+                    delete_pending: AtomicBool::new(false),
                 });
             }
 
@@ -622,6 +686,7 @@ mod windows_host {
                 directory_buffer: DirBuffer::new(),
                 staged: Some(staged),
                 is_directory: false,
+                delete_pending: AtomicBool::new(false),
             })
         }
 
