@@ -260,7 +260,7 @@ export function isRetryableUploadError(error: unknown): boolean {
 
 export function uploadRetryDelayMs(retryCount: number): number {
   const attempt = Math.max(1, Math.floor(Number(retryCount) || 1));
-  return Math.min(NATIVE_UPLOAD_QUEUE_MAX_RETRY_MS, 1_000 * (2 ** Math.min(attempt - 1, 8)));
+  return Math.min(NATIVE_UPLOAD_QUEUE_MAX_RETRY_MS, 1_000 * (2 ** Math.min(attempt - 1, 16)));
 }
 
 // ---------------------------------------------------------------------------
