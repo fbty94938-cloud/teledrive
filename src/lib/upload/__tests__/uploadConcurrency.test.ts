@@ -41,7 +41,8 @@ describe("resilient upload retry classification", () => {
     expect(uploadRetryDelayMs(3)).toBe(4_000);
     expect(uploadRetryDelayMs(8)).toBe(128_000);
     expect(uploadRetryDelayMs(9)).toBe(256_000);
-    expect(uploadRetryDelayMs(10)).toBe(300_000);
+    expect(uploadRetryDelayMs(10)).toBe(256_000);
+    expect(uploadRetryDelayMs(11)).toBe(300_000);
     expect(uploadRetryDelayMs(100)).toBe(300_000);
   });
 });
