@@ -32,12 +32,16 @@ Device Backup is scheduled as background-priority transfer work. Manual uploads 
 ## Write-back and recovery
 
 - T: writes are staged under the application's local-data directory in `winfsp-staging`.
-- Each stage has a data file and a JSON journal record containing its stable stage ID, relative path, size, and update time.
-- Stage data is flushed to disk before write-back is queued.
-- Journal replacement writes and flushes a temporary record before an atomic Windows file replacement.
+- Each stage has a data file and a JSON journal record containing its stable stage ID, relative path, size, update time, Telegram channel binding, materialization state, and owning process ID.
+- A writable T: open reserves its stage against the upload queue and binds it to the active Telegram storage channel before the file handle is returned. Opening a stage that is already uploading is rejected; a pending retry is withdrawn until the file is closed again.
+- New files and fully materialized existing files keep a process-owner marker while writable handles are open. Startup recovery never queues a stage still owned by the current process.
+- Existing remote files are marked materialization-incomplete while their original bytes are being copied into local staging. If the app dies during that copy, recovery discards only the incomplete local cache; the original Telegram object remains untouched and can be fetched again.
+- On process restart, fully materialized stages owned by the previous process are finalized and requeued. This also recovers files whose handle was open when the app exited.
+- Stage data is flushed to disk before write-back is queued. Journal replacement writes and flushes a temporary record before an atomic Windows file replacement.
 - The stage remains in local storage until the uploaded Telegram file is represented in the committed Drive catalog.
-- If the app exits or the transport fails, the staging files remain available to the next startup recovery pass.
-- Repeated recovery calls are single-flight and use stable queue IDs, so they do not intentionally create duplicate jobs for the same stage.
+- A pending rename is journaled as old remote path + new destination + Explorer replace policy. Startup reconciles the catalog rename idempotently before requeueing the staged bytes.
+- A failed local flush, metadata mutation, Telegram upload, or catalog commit retains the stage and reports that it is being kept locally for retry.
+- Repeated recovery calls are single-flight and use stable queue IDs. Device Backup, manual uploads, and T: write-back share the authenticated Telegram client, adaptive request scheduler, multipart uploader, and serialized IndexQueue; foreground T: / manual uploads are prioritized over background Device Backup without bypassing Telegram FloodWaits.
 
 Keep enough local disk space for staged edits. Opening an existing remote file for write currently materializes that file into local staging before edits are applied. Very large files can therefore take time and local space before the first write is completed.
 
