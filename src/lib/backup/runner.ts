@@ -1248,9 +1248,13 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
     flush.ok && !indexPaused && (status === "success" || status === "partial")
       ? finishedAt
       : manifest.lastSuccessAt;
+  // Preserve the durable resume intent when the run stopped because
+  // the index was unavailable or its final catalog flush did not commit.
+  // User cancellation clears it, so an intentional stop is never replayed.
+  const preserveResumeIntent = !cancelled && (indexPaused || !flush.ok);
   manifest = {
     ...manifest,
-    activeRunId: null,
+    activeRunId: preserveResumeIntent ? activeRunId : null,
     lastAttemptAt: finishedAt,
     lastSuccessAt,
     lastResult: {
