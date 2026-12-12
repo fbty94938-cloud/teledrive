@@ -364,9 +364,16 @@ export async function processQueue(): Promise<void> {
 
     const activeChannelId: string = channelId;
 
+    // Durable T: write-back jobs are pinned to the Telegram channel selected
+    // when their stage was created. Do not replay them into a different account
+    // after an account switch; leave them pending until their channel is active.
+    const channelPendingItems = pendingItems.filter(
+      (item) => !item.telegramChannelId || item.telegramChannelId === activeChannelId,
+    );
+
     // Determine how many parallel uploads we can start (max 2 concurrent)
     const openSlots = maxConcurrentUploads - uploadingItems.length;
-    const rawCandidates = pendingItems.slice(0, openSlots);
+    const rawCandidates = channelPendingItems.slice(0, openSlots);
     const itemsToStart: typeof pendingItems = [];
     for (const candidate of rawCandidates) {
       if (
@@ -379,8 +386,13 @@ export async function processQueue(): Promise<void> {
     }
 
     await invoke("log_vault_state", {
-      state: `PROCESS_QUEUE: Starting ${itemsToStart.length} uploads`
+      state: `PROCESS_QUEUE: Starting ${itemsToStart.length} uploads (channel eligible ${channelPendingItems.length})`
     }).catch(() => {});
+
+    if (itemsToStart.length === 0) {
+      isProcessing = false;
+      return;
+    }
 
     // Immediately set status to uploading to prevent double processing in concurrent processQueue calls
     for (const item of itemsToStart) {
@@ -934,6 +946,7 @@ export interface WinFspStagedWriteInput {
   localPath: string;
   size: number;
   updatedAt?: number;
+  channelId?: string;
 }
 
 function validateWinFspRelativePath(relativePath: string): string {
@@ -961,6 +974,9 @@ export function enqueueWinFspStagedWrite(write: WinFspStagedWriteInput): void {
   const relativePath = validateWinFspRelativePath(write.relativePath);
   if (!write.localPath || !Number.isFinite(write.size) || write.size < 0) {
     throw new Error("T: write-back staging metadata is invalid.");
+  }
+  if (!write.channelId) {
+    throw new Error("T: staged write is not bound to a Telegram storage channel.");
   }
 
   const parts = relativePath.split("/");
@@ -993,6 +1009,7 @@ export function enqueueWinFspStagedWrite(write: WinFspStagedWriteInput): void {
       priority: "foreground",
       replaceExisting: true,
       winfspStageId: write.stageId,
+      telegramChannelId: write.channelId,
     });
   } else {
     addManyToQueue([{
@@ -1006,6 +1023,7 @@ export function enqueueWinFspStagedWrite(write: WinFspStagedWriteInput): void {
       priority: "foreground",
       replaceExisting: true,
       winfspStageId: write.stageId,
+      telegramChannelId: write.channelId,
     }]);
   }
 
@@ -1026,9 +1044,32 @@ export function recoverPendingWinFspWrites(): Promise<number> {
   if (winfspRecoveryPromise) return winfspRecoveryPromise;
 
   const recovery = (async () => {
+    const { phoneNumber } = useAuthStore.getState();
+    let activeChannelId: string | null = null;
+    if (phoneNumber) {
+      activeChannelId = await getSecret(channelIdKey(phoneNumber)).catch(() => null);
+    }
+    if (!activeChannelId) {
+      activeChannelId = await getSecret(VAULT_KEY_CHANNEL_ID).catch(() => null);
+    }
+    if (!activeChannelId) {
+      logger.warn("[uploadManager] T: write-back recovery skipped: no active Telegram storage channel.");
+      return 0;
+    }
+
     const writes = await invoke<WinFspStagedWriteInput[]>("list_winfsp_pending_writes");
-    for (const write of writes) enqueueWinFspStagedWrite(write);
-    return writes.length;
+    const eligible = writes.filter((write) => write.channelId === activeChannelId);
+    const skipped = writes.length - eligible.length;
+    if (skipped > 0) {
+      logger.warn(
+        `[uploadManager] Preserved ${skipped} unbound or other-account T: stage(s); only the active Telegram channel is resumed.`,
+      );
+      void invoke("log_vault_state", {
+        state: `WINFSP_RECOVERY_CHANNEL_FILTER active=${activeChannelId} resumed=${eligible.length} preserved=${skipped}`,
+      }).catch(() => {});
+    }
+    for (const write of eligible) enqueueWinFspStagedWrite(write);
+    return eligible.length;
   })();
 
   winfspRecoveryPromise = recovery;
