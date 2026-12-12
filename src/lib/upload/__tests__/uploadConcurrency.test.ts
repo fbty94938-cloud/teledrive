@@ -2,9 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   MAX_CONCURRENT_LARGE_UPLOADS,
   MAX_CONCURRENT_SMALL_UPLOADS,
+  nextDeferredUploadRetryMs,
+  prioritizePendingUploads,
   resolveMaxConcurrentUploads,
   SMALL_UPLOAD_BATCH_MAX_BYTES,
 } from "../uploadManager";
+import type { UploadItem } from "../../types";
 
 describe("resolveMaxConcurrentUploads", () => {
   it("allows 4 parallel slots for batches of small files (< 2 MiB)", () => {
@@ -44,5 +47,58 @@ describe("resolveMaxConcurrentUploads", () => {
 
     expect(resolveMaxConcurrentUploads(smallActive, smallPending, 50_000, 30_000)).toBe(2);
     expect(resolveMaxConcurrentUploads(smallActive, smallPending, 50_000, 50_000)).toBe(4);
+  });
+});
+
+
+describe("persistent upload queue scheduling", () => {
+  const item = (
+    id: string,
+    priority: UploadItem["priority"],
+    nextAttemptAt?: number,
+    status: UploadItem["status"] = "pending",
+  ): UploadItem => ({
+    id,
+    name: id,
+    size: 100,
+    progress: 0,
+    status,
+    priority,
+    nextAttemptAt,
+  });
+
+  it("prioritizes T: write-back jobs but preserves order within each priority", () => {
+    const ordered = prioritizePendingUploads([
+      item("backup-1", "normal"),
+      item("tdrive-1", "foreground"),
+      item("drive-1", "foreground"),
+      item("backup-2", "normal"),
+    ]);
+    expect(ordered.map((entry) => entry.id)).toEqual([
+      "tdrive-1",
+      "drive-1",
+      "backup-1",
+      "backup-2",
+    ]);
+  });
+
+  it("does not release a deferred retry before its backoff deadline", () => {
+    const queued = [
+      item("ready", "normal"),
+      item("deferred", "foreground", 20_000),
+    ];
+    expect(prioritizePendingUploads(queued, 19_999).map((entry) => entry.id)).toEqual(["ready"]);
+    expect(prioritizePendingUploads(queued, 20_000).map((entry) => entry.id)).toEqual([
+      "deferred",
+      "ready",
+    ]);
+    expect(nextDeferredUploadRetryMs(queued, 19_000)).toBe(1_000);
+  });
+
+  it("ignores delayed retries once they are due or no longer pending", () => {
+    expect(nextDeferredUploadRetryMs([
+      item("due", "normal", 10_000),
+      item("failed", "foreground", 20_000, "error"),
+    ], 10_000)).toBeNull();
   });
 });
