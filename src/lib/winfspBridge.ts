@@ -465,7 +465,7 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
       return { created: true };
     case "rename": {
       if (!request.newPath) throw new Error("T: rename destination is missing.");
-      const existingRemote = findEntry(request.path);
+      const existingRemote = request.wasRemote === true ? findEntry(request.path) : undefined;
       const remoteBacked = request.wasRemote === true || Boolean(existingRemote);
       const staged = request.stageId
         ? [...pendingStagesByPath.values()].find((entry) => entry.stageId === request.stageId)
