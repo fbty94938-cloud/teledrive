@@ -340,6 +340,11 @@ export function resetIndexCommitJournalForTests(channelId?: string): void {
   indexCommitJournalMemory.clear();
 }
 
+/** Simulates a cold process while retaining the persisted localStorage journal. */
+export function dropIndexCommitJournalMemoryForTests(): void {
+  indexCommitJournalMemory.clear();
+}
+
 class ChannelQueue {
   private pending: QueueEntry | null = null;
   private retryingEntry: QueueEntry | null = null;
