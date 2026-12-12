@@ -23,6 +23,7 @@ import {
   uploadFileToTelegram,
 } from "../telegram/uploader";
 import { TeleFile, UploadItem } from "../types";
+import { isWebRuntime } from "../runtime/bridge";
 import {
   joinVirtualFolderPath,
   resolveRelativeUploadFolder,
@@ -39,6 +40,180 @@ import {
   hasUploadDuplicateSizeCandidate,
   MANUAL_UPLOAD_HASH_CAP_BYTES,
 } from "./dedupeCheck";
+
+const NATIVE_UPLOAD_QUEUE_PERSIST_DEBOUNCE_MS = 750;
+const NATIVE_UPLOAD_QUEUE_MAX_RETRY_MS = 5 * 60_000;
+
+type DurablePathUpload = {
+  id: string;
+  name: string;
+  size: number;
+  progress: number;
+  status: "pending" | "uploading" | "error";
+  file: { name: string; size: number; path: string; type: string };
+  folderPath?: string;
+  error?: string;
+  priority?: "foreground" | "normal";
+  replaceExisting?: boolean;
+  retryCount?: number;
+  nextAttemptAt?: number;
+};
+
+let durableQueueSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let durableQueueRestorePromise: Promise<number> | null = null;
+let lastDurableQueueSignature = "";
+
+function serializeDurablePathQueue(items: UploadItem[]): DurablePathUpload[] {
+  return items.flatMap((item) => {
+    // T: stages already have native sidecar journals. Browser File objects do
+    // not survive a WebView restart; persist only stable native source paths.
+    if (item.winfspStageId || !item.file || typeof item.file !== "object" || !("path" in item.file)) {
+      return [];
+    }
+    const source = item.file as { name?: string; size?: number; path?: string; type?: string };
+    if (!source.path || typeof source.path !== "string") return [];
+    if (item.status === "done") return [];
+    return [{
+      id: item.id,
+      name: item.name,
+      size: Math.max(0, Number(item.size) || 0),
+      progress: 0,
+      // A process restart has no live worker. Return its file job to pending;
+      // uploadCheckpoints retain acknowledged Telegram parts independently.
+      status: item.status === "uploading" ? "pending" as const : item.status,
+      file: {
+        name: source.name || item.name,
+        size: Math.max(0, Number(source.size ?? item.size) || 0),
+        path: source.path,
+        type: source.type || getMimeFromExtension(item.name),
+      },
+      ...(item.folderPath ? { folderPath: item.folderPath } : {}),
+      ...(item.error ? { error: item.error } : {}),
+      ...(item.priority ? { priority: item.priority } : {}),
+      ...(item.replaceExisting ? { replaceExisting: true } : {}),
+      ...(item.retryCount ? { retryCount: item.retryCount } : {}),
+      ...(item.nextAttemptAt ? { nextAttemptAt: item.nextAttemptAt } : {}),
+    }];
+  });
+}
+
+function scheduleDurableQueueSave(): void {
+  if (isWebRuntime()) return;
+  if (durableQueueSaveTimer) clearTimeout(durableQueueSaveTimer);
+  durableQueueSaveTimer = setTimeout(() => {
+    durableQueueSaveTimer = null;
+    const queue = serializeDurablePathQueue(useFileStore.getState().uploadQueue);
+    const signature = JSON.stringify(queue);
+    if (signature === lastDurableQueueSignature) return;
+    void invoke("save_upload_queue", { queue })
+      .then(() => {
+        lastDurableQueueSignature = signature;
+      })
+      .catch((error) => {
+        logger.warn("[uploadManager] Could not persist native upload queue; retrying:", error);
+        if (!durableQueueSaveTimer) {
+          durableQueueSaveTimer = setTimeout(() => {
+            durableQueueSaveTimer = null;
+            scheduleDurableQueueSave();
+          }, 5_000);
+        }
+      });
+  }, NATIVE_UPLOAD_QUEUE_PERSIST_DEBOUNCE_MS);
+}
+
+// Persist queue transitions, not every 120ms byte-progress update. Telegram
+// part acknowledgements are stored separately by uploadCheckpoints.
+useFileStore.subscribe((state, previous) => {
+  if (state.uploadQueue !== previous.uploadQueue) scheduleDurableQueueSave();
+});
+
+export async function initializePersistentUploadQueue(): Promise<number> {
+  if (isWebRuntime()) return 0;
+  if (durableQueueRestorePromise) return durableQueueRestorePromise;
+
+  durableQueueRestorePromise = (async () => {
+    const raw = await invoke<unknown>("load_upload_queue");
+    if (!Array.isArray(raw)) return 0;
+
+    const existingIds = new Set(useFileStore.getState().uploadQueue.map((item) => item.id));
+    const restored: UploadItem[] = [];
+    for (const candidate of raw) {
+      if (!candidate || typeof candidate !== "object") continue;
+      const item = candidate as Partial<DurablePathUpload>;
+      const source = item.file;
+      if (
+        typeof item.id !== "string" ||
+        typeof item.name !== "string" ||
+        !Number.isFinite(item.size) ||
+        !source ||
+        typeof source.path !== "string" ||
+        !source.path ||
+        existingIds.has(item.id)
+      ) continue;
+
+      const status = item.status === "error" ? "error" : "pending";
+      restored.push({
+        id: item.id,
+        name: item.name,
+        size: Math.max(0, Number(item.size) || 0),
+        progress: 0,
+        status,
+        file: {
+          name: source.name || item.name,
+          size: Math.max(0, Number(source.size ?? item.size) || 0),
+          path: source.path,
+          type: source.type || getMimeFromExtension(item.name),
+        },
+        folderPath: item.folderPath || "/",
+        ...(item.error ? { error: item.error } : {}),
+        ...(item.priority ? { priority: item.priority } : {}),
+        ...(item.replaceExisting ? { replaceExisting: true } : {}),
+        ...(item.retryCount ? { retryCount: item.retryCount } : {}),
+        ...(item.nextAttemptAt ? { nextAttemptAt: item.nextAttemptAt } : {}),
+      });
+      existingIds.add(item.id);
+    }
+
+    if (restored.length) {
+      useFileStore.getState().addManyToQueue(restored);
+      logger.info(`[uploadManager] Restored ${restored.length} native upload job(s) from the durable queue.`);
+      await invoke("log_vault_state", {
+        state: `UPLOAD_QUEUE_RESTORED count=${restored.length}`,
+      }).catch(() => {});
+    }
+    return restored.length;
+  })().catch((error) => {
+    logger.warn("[uploadManager] Durable upload queue restore failed; it will be retried on the next launch:", error);
+    return 0;
+  }).finally(() => {
+    durableQueueRestorePromise = null;
+  });
+
+  return durableQueueRestorePromise;
+}
+
+function uploadErrorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  if (error && typeof error === "object" && "message" in error) {
+    return String((error as { message?: unknown }).message ?? error);
+  }
+  return String(error ?? "Unknown upload error");
+}
+
+/** Only transient network/Telegram transport failures are retried indefinitely. */
+export function isRetryableUploadError(error: unknown): boolean {
+  const message = uploadErrorMessage(error);
+  if (/file not found|no valid file|invalid (?:file|path|media|peer)|unsupported (?:file|media)|exceeds (?:the )?(?:free|premium)|file too large|channel not configured|channel is private|forbidden|unauthorized|permission denied|access denied|auth_key_unregistered|user_deactivated/i.test(message)) {
+    return false;
+  }
+  return /FLOOD_WAIT|wait of \d+ seconds is required|network|timed? ?out|timeout|disconnect|connection|transport|not initialized|RPC_CALL_FAIL|temporar|socket|ECONN|ENET|EAI_AGAIN|429|502|503|504/i.test(message);
+}
+
+export function uploadRetryDelayMs(retryCount: number): number {
+  const attempt = Math.max(1, Math.floor(Number(retryCount) || 1));
+  return Math.min(NATIVE_UPLOAD_QUEUE_MAX_RETRY_MS, 1_000 * (2 ** Math.min(attempt - 1, 8)));
+}
 
 // ---------------------------------------------------------------------------
 // MIME type inference from file extension
@@ -885,25 +1060,32 @@ export async function processQueue(): Promise<void> {
           await invoke("log_vault_state", {
             state: `UPLOAD_ERR: ${item.name} size=${item.size} err=${err?.message || JSON.stringify(err)}\nStack: ${err?.stack || "no_stack"}`
           }).catch(() => {});
-          if (item.winfspStageId) {
+          const message = uploadErrorMessage(err);
+          if (item.winfspStageId || isRetryableUploadError(err)) {
             const retryCount = (item.retryCount ?? 0) + 1;
-            const delayMs = Math.min(5 * 60_000, 1_000 * (2 ** Math.min(retryCount - 1, 8)));
+            const delayMs = uploadRetryDelayMs(retryCount);
             updateQueueItem(item.id, {
               status: "pending",
               retryCount,
               nextAttemptAt: Date.now() + delayMs,
-              error: `Write-back retained locally; retry ${retryCount} in ${Math.ceil(delayMs / 1000)}s: ${err.message || "upload/index unavailable"}`,
+              // Keep the multipart checkpoint and acknowledged byte estimate.
+              // The next attempt resumes the same Telegram file ID/parts.
+              error: item.winfspStageId
+                ? `T: write-back retained locally; retry ${retryCount} in ${Math.ceil(delayMs / 1000)}s: ${message}`
+                : `Network recovery queued; retry ${retryCount} in ${Math.ceil(delayMs / 1000)}s: ${message}`,
             });
             scheduleQueueRetry(delayMs);
             await invoke("log_vault_state", {
-              state: `WINFSP_WRITEBACK_RETRY stage=${item.winfspStageId} attempt=${retryCount} delayMs=${delayMs} reason=${err?.message ?? err}`,
+              state: item.winfspStageId
+                ? `WINFSP_WRITEBACK_RETRY stage=${item.winfspStageId} attempt=${retryCount} delayMs=${delayMs} reason=${message}`
+                : `UPLOAD_RETRY_QUEUED id=${item.id} name=${item.name} attempt=${retryCount} delayMs=${delayMs} reason=${message}`,
             }).catch(() => {});
           } else {
             updateQueueItem(item.id, {
               status: "error",
-              error: err.message || i18n.t("messages:upload.failedFallback"),
+              error: message || i18n.t("messages:upload.failedFallback"),
             });
-            toast.error(i18n.t("messages:upload.failed", { name: item.name, message: err.message || i18n.t("messages:common.unknownError") }));
+            toast.error(i18n.t("messages:upload.failed", { name: item.name, message: message || i18n.t("messages:common.unknownError") }));
           }
         } finally {
           activeUploadIds.delete(item.id);
