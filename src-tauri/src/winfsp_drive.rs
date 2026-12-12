@@ -32,6 +32,8 @@ pub struct WinFspRequest {
     pub size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_path: Option<String>,
+    #[serde(default)]
+    pub replace_if_exists: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +356,7 @@ mod windows_host {
             offset: Option<u64>,
             length: Option<u32>,
             new_path: Option<&str>,
+            replace_if_exists: bool,
             staged: Option<&WinFspStagedWrite>,
         ) -> winfsp::Result<Value> {
             let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -373,6 +376,7 @@ mod windows_host {
                 local_path: staged.map(|value| value.local_path.clone()),
                 size: staged.map(|value| value.size),
                 new_path: new_path.map(str::to_string),
+                replace_if_exists,
             };
 
             if self.app.emit("winfsp-request", &request).is_err() {
@@ -415,15 +419,24 @@ mod windows_host {
             offset: Option<u64>,
             length: Option<u32>,
         ) -> winfsp::Result<Value> {
-            self.request_payload(operation, path, offset, length, None, None)
+            self.request_payload(operation, path, offset, length, None, false, None)
         }
 
         pub fn request_rename(
             &self,
             old_path: &str,
             new_path: &str,
+            replace_if_exists: bool,
         ) -> winfsp::Result<Value> {
-            self.request_payload("rename", old_path, None, None, Some(new_path), None)
+            self.request_payload(
+                "rename",
+                old_path,
+                None,
+                None,
+                Some(new_path),
+                replace_if_exists,
+                None,
+            )
         }
 
         pub fn request_delete(
@@ -431,10 +444,7 @@ mod windows_host {
             path: &str,
             staged: Option<&WinFspStagedWrite>,
         ) -> winfsp::Result<Value> {
-            // A staged handle may have been renamed while it was open. Its
-            // durable record is authoritative for the final virtual path.
-            let target_path = staged.map(|record| record.relative_path.as_str()).unwrap_or(path);
-            self.request_payload("delete", target_path, None, None, None, staged)
+            self.request_payload("delete", path, None, None, None, false, staged)
         }
 
         pub fn report_writeback_error(&self, staged: &WinFspStagedWrite, message: String) {
@@ -459,12 +469,13 @@ mod windows_host {
                 local_path: None,
                 size: None,
                 new_path: None,
+                replace_if_exists: false,
             };
             let _ = self.app.emit("winfsp-request", &request);
         }
 
         pub fn stage(&self, staged: &WinFspStagedWrite) -> winfsp::Result<Value> {
-            self.request_payload("stage", &staged.relative_path, None, None, None, Some(staged))
+            self.request_payload("stage", &staged.relative_path, None, None, None, false, Some(staged))
         }
 
         pub fn respond(
@@ -502,6 +513,7 @@ mod windows_host {
         staged: Option<StagedFile>,
         is_directory: bool,
         delete_pending: AtomicBool,
+        renamed_path: Mutex<Option<String>>,
     }
 
     pub struct TeleDriveFileSystem {
@@ -519,6 +531,15 @@ mod windows_host {
 
         fn request(&self, operation: &str, path: &str) -> winfsp::Result<Value> {
             self.broker.request(operation, path, None, None)
+        }
+
+        fn current_path(&self, context: &RemoteHandle) -> String {
+            context
+                .renamed_path
+                .lock()
+                .ok()
+                .and_then(|path| path.clone())
+                .unwrap_or_else(|| context.path.clone())
         }
 
         fn file_info_from_value(value: &Value) -> winfsp::Result<FileInfo> {
@@ -848,6 +869,7 @@ mod windows_host {
                 staged,
                 is_directory,
                 delete_pending: AtomicBool::new(false),
+                renamed_path: Mutex::new(None),
             })
         }
 
@@ -874,6 +896,7 @@ mod windows_host {
                     staged: None,
                     is_directory: true,
                     delete_pending: AtomicBool::new(false),
+                    renamed_path: Mutex::new(None),
                 });
             }
 
@@ -885,6 +908,7 @@ mod windows_host {
                 staged: Some(staged),
                 is_directory: false,
                 delete_pending: AtomicBool::new(false),
+                renamed_path: Mutex::new(None),
             })
         }
 
@@ -967,7 +991,7 @@ mod windows_host {
                 Some(staged) if Path::new(&staged.record.local_path).is_file() => {
                     Self::staged_file_info(Path::new(&staged.record.local_path))?
                 }
-                _ => self.file_info(&context.path)?,
+                _ => self.file_info(&self.current_path(context))?,
             };
             Ok(())
         }
@@ -989,7 +1013,7 @@ mod windows_host {
             }
             let response = self
                 .broker
-                .request("read", &context.path, Some(offset), Some(max_len as u32))?;
+                .request("read", &self.current_path(context), Some(offset), Some(max_len as u32))?;
             let encoded = response
                 .get("dataBase64")
                 .and_then(Value::as_str)
@@ -1097,7 +1121,7 @@ mod windows_host {
                 return Ok(());
             };
             let Some(staged) = &context.staged else {
-                *file_info = self.file_info(&context.path)?;
+                *file_info = self.file_info(&self.current_path(context))?;
                 return Ok(());
             };
             let updated = self.refresh_stage_record(staged)?;
@@ -1120,17 +1144,22 @@ mod windows_host {
             context: &Self::FileContext,
             _file_name: &U16CStr,
             new_file_name: &U16CStr,
-            _replace_if_exists: bool,
+            replace_if_exists: bool,
         ) -> winfsp::Result<()> {
+            let old_path = self.current_path(context);
             let new_path = Self::relative_path(new_file_name)?;
             if let Some(staged) = &context.staged {
                 // Persist the new destination, but do not queue the upload
                 // while Windows may still have the file open for writes.
                 // cleanup() publishes the final closed-file stage snapshot.
                 let _updated = self.update_staged_path(staged, &new_path)?;
-                return Ok(());
+            } else {
+                self.broker
+                    .request_rename(&old_path, &new_path, replace_if_exists)?;
             }
-            self.broker.request_rename(&context.path, &new_path)?;
+            if let Ok(mut renamed) = context.renamed_path.lock() {
+                *renamed = Some(new_path);
+            }
             Ok(())
         }
 
@@ -1145,7 +1174,7 @@ mod windows_host {
                 // frontend has committed the catalog tombstone (or safely
                 // discarded an uncommitted local-only stage).
                 self.broker
-                    .request_delete(&context.path, context.staged.as_ref().map(|value| &value.record))?;
+                    .request_delete(&self.current_path(context), context.staged.as_ref().map(|value| &value.record))?;
             }
             context.delete_pending.store(delete_file, Ordering::Release);
             Ok(())
@@ -1158,7 +1187,8 @@ mod windows_host {
             marker: DirMarker,
             buffer: &mut [u8],
         ) -> winfsp::Result<u32> {
-            let stat = self.request("stat", &context.path)?;
+            let current_path = self.current_path(context);
+            let stat = self.request("stat", &current_path)?;
             if !stat
                 .get("isDirectory")
                 .and_then(Value::as_bool)
@@ -1169,7 +1199,7 @@ mod windows_host {
 
             let lock = context.directory_buffer.acquire(marker.is_none(), None)?;
             if marker.is_none() {
-                let response = self.request("list", &context.path)?;
+                let response = self.request("list", &current_path)?;
                 let entries = response
                     .get("entries")
                     .and_then(Value::as_array)
@@ -1188,7 +1218,7 @@ mod windows_host {
                         .collect();
                 let mut names: std::collections::HashSet<String> =
                     listed.iter().map(|(name, _, _)| name.to_ascii_lowercase()).collect();
-                for (name, size) in self.staged_children(&context.path)? {
+                for (name, size) in self.staged_children(&current_path)? {
                     if names.insert(name.to_ascii_lowercase()) {
                         listed.push((name, false, size));
                     }
