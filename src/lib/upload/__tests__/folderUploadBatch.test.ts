@@ -275,6 +275,100 @@ describe("folder upload & native drop batch queue", () => {
     }
   });
 
+  it("reconciles a durable staged rename before requeueing the T: upload", async () => {
+    const stage = {
+      stageId: "stage-rename-42",
+      relativePath: "Projects/TRACEVEIL-X/new-name.ts",
+      remotePath: "Projects/TRACEVEIL-X/old-name.ts",
+      renameReplaceIfExists: true,
+      readyForUpload: true,
+      localPath: "C:\\TeleDrive\\winfsp-staging\\stage-rename-42.stage",
+      size: 2048,
+      updatedAt: 1_797_086_000_000,
+      channelId: "-100123456",
+    };
+    const reconcile = vi.fn(async () => undefined);
+    const unregister = registerWinFspStageRenameReconciler(reconcile);
+    const calls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    h.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      calls.push({ command, args });
+      if (command === "list_winfsp_pending_writes") return [stage];
+      return null;
+    });
+
+    try {
+      const recovered = await recoverPendingWinFspWrites();
+      expect(recovered).toBe(1);
+      expect(reconcile).toHaveBeenCalledWith(stage);
+      const completeIndex = calls.findIndex((call) => call.command === "complete_winfsp_staged_rename");
+      expect(completeIndex).toBeGreaterThanOrEqual(0);
+      expect(calls[completeIndex].args).toEqual({
+        stageId: "stage-rename-42",
+        expectedRemotePath: "Projects/TRACEVEIL-X/old-name.ts",
+      });
+      expect(useFileStore.getState().uploadQueue).toHaveLength(1);
+      expect(useFileStore.getState().uploadQueue[0]).toMatchObject({
+        id: "winfsp-stage-rename-42",
+        name: "new-name.ts",
+        folderPath: "/Projects/TRACEVEIL-X",
+        telegramChannelId: "-100123456",
+        status: "pending",
+      });
+    } finally {
+      unregister();
+    }
+  });
+
+  it("preserves a staged rename when catalog reconciliation fails", async () => {
+    const stage = {
+      stageId: "stage-rename-fail",
+      relativePath: "Projects/MULTIVERSE/new.txt",
+      remotePath: "Projects/MULTIVERSE/old.txt",
+      renameReplaceIfExists: false,
+      readyForUpload: true,
+      localPath: "C:\\TeleDrive\\winfsp-staging\\stage-rename-fail.stage",
+      size: 512,
+      channelId: "-100123456",
+    };
+    const reconcile = vi.fn(async () => {
+      throw new Error("Telegram catalog is temporarily unavailable");
+    });
+    const unregister = registerWinFspStageRenameReconciler(reconcile);
+    h.invoke.mockImplementation(async (command: string) => {
+      if (command === "list_winfsp_pending_writes") return [stage];
+      return null;
+    });
+
+    try {
+      const recovered = await recoverPendingWinFspWrites();
+      expect(recovered).toBe(0);
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(useFileStore.getState().uploadQueue).toHaveLength(0);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("does not enqueue a staged file whose initial remote materialization is incomplete", async () => {
+    const stage = {
+      stageId: "stage-incomplete-1",
+      relativePath: "Projects/OMNIMESH/source.bin",
+      localPath: "C:\\TeleDrive\\winfsp-staging\\stage-incomplete-1.stage",
+      size: 1024,
+      channelId: "-100123456",
+      readyForUpload: false,
+    };
+    h.invoke.mockImplementation(async (command: string) => {
+      if (command === "list_winfsp_pending_writes") return [stage];
+      return null;
+    });
+
+    const recovered = await recoverPendingWinFspWrites();
+
+    expect(recovered).toBe(0);
+    expect(useFileStore.getState().uploadQueue).toHaveLength(0);
+  });
+
   it("summarizes multiple 0-byte skipped files into a single toast and retries failed batch items", () => {
     const emptyA = new File([], "a.keep");
     const emptyB = new File([], "b.keep");
