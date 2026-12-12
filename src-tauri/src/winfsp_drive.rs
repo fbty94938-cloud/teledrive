@@ -591,6 +591,32 @@ mod windows_host {
             Ok(found)
         }
 
+        fn load_staged_by_id(&self, stage_id: &str) -> winfsp::Result<Option<StagedFile>> {
+            if !valid_stage_id(stage_id) {
+                return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED_I32));
+            }
+            let record_path = self.stage_record_path(stage_id);
+            let bytes = match fs::read(&record_path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(FspError::NTSTATUS(0xC00000E5u32 as i32)),
+            };
+            let mut record: WinFspStagedWrite = serde_json::from_slice(&bytes)
+                .map_err(|_| FspError::NTSTATUS(0xC000003Eu32 as i32))?;
+            if record.stage_id != stage_id {
+                return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED_I32));
+            }
+            let staged_path = self.stage_data_path(stage_id);
+            if !staged_path.is_file() {
+                return Ok(None);
+            }
+            record.local_path = staged_path.to_string_lossy().into_owned();
+            record.size = fs::metadata(&staged_path)
+                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?
+                .len();
+            Ok(Some(StagedFile { record }))
+        }
+
         fn stage_existing(&self, relative_path: &str, size: u64) -> winfsp::Result<StagedFile> {
             let staged = self.create_stage(relative_path)?;
             let path = Path::new(&staged.record.local_path);
@@ -771,7 +797,21 @@ mod windows_host {
             }
 
             if let Some(staged) = &context.staged {
-                match self.refresh_stage_record(staged) {
+                // Rename updates the durable record while the handle still owns
+                // an older in-memory StagedFile. Reload by stable stage ID so
+                // closing a renamed file cannot publish its old destination.
+                let authoritative = match self.load_staged_by_id(&staged.record.stage_id) {
+                    Ok(Some(authoritative)) => authoritative,
+                    Ok(None) => return,
+                    Err(error) => {
+                        self.broker.report_writeback_error(
+                            &staged.record,
+                            format!("Could not reload staged write-back metadata: {error:?}"),
+                        );
+                        return;
+                    }
+                };
+                match self.refresh_stage_record(&authoritative) {
                     Ok(updated) => {
                         let sync_result = OpenOptions::new()
                             .read(true)
@@ -797,7 +837,7 @@ mod windows_host {
                         }
                     }
                     Err(error) => self.broker.report_writeback_error(
-                        &staged.record,
+                        &authoritative.record,
                         format!("Could not persist staged write-back metadata: {error:?}"),
                     ),
                 }
