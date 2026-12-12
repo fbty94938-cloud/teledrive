@@ -109,6 +109,7 @@ function getMimeFromExtension(fileName: string): string {
 let uploadCommitChain = Promise.resolve();
 let indexSaveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let activeSavingChannelId: string | null = null;
+let winfspRecoveryPromise: Promise<number> | null = null;
 
 /**
  * Coalesces/debounces index saves to Telegram during active uploads.
@@ -1014,11 +1015,27 @@ export function enqueueWinFspStagedWrite(write: WinFspStagedWriteInput): void {
   scheduleQueueRetry(25);
 }
 
-/** Requeue any durable T: staged files left behind by an app or network interruption. */
-export async function recoverPendingWinFspWrites(): Promise<number> {
-  const writes = await invoke<WinFspStagedWriteInput[]>("list_winfsp_pending_writes");
-  for (const write of writes) enqueueWinFspStagedWrite(write);
-  return writes.length;
+/**
+ * Requeue durable T: stages left behind by an app or network interruption.
+ * A single-flight guard prevents StrictMode, startup recovery, and the manual
+ * Mount T: action from scanning/enqueuing the same staging directory at once.
+ * Queue item IDs are stable per stage, so subsequent explicit recovery remains
+ * idempotent as well.
+ */
+export function recoverPendingWinFspWrites(): Promise<number> {
+  if (winfspRecoveryPromise) return winfspRecoveryPromise;
+
+  const recovery = (async () => {
+    const writes = await invoke<WinFspStagedWriteInput[]>("list_winfsp_pending_writes");
+    for (const write of writes) enqueueWinFspStagedWrite(write);
+    return writes.length;
+  })();
+
+  winfspRecoveryPromise = recovery;
+  void recovery.finally(() => {
+    if (winfspRecoveryPromise === recovery) winfspRecoveryPromise = null;
+  }).catch(() => {});
+  return recovery;
 }
 
 /** Create a directory from T: and wait for its metadata transaction to commit. */
