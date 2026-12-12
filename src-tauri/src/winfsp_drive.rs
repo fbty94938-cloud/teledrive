@@ -273,10 +273,12 @@ pub fn complete_winfsp_pending_operation(
     }
 
     match std::fs::remove_file(&operation_path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("Could not clear T: operation journal: {error}")),
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Could not clear T: operation journal: {error}")),
     }
+    let _ = app.emit("winfsp-operation-complete", &operation);
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
