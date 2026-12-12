@@ -242,6 +242,7 @@ export function nextDeferredUploadRetryMs(
 
 let isProcessing = false;
 let queueRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let queueRetryAtMs = 0;
 let floodBackoffUntilMs = 0;
 
 /**
@@ -272,12 +273,16 @@ export function resolveMaxConcurrentUploads(
 }
 
 function scheduleQueueRetry(delayMs = 5000): void {
-  if (queueRetryTimer) return;
+  const targetAt = Date.now() + Math.max(0, delayMs);
+  if (queueRetryTimer && queueRetryAtMs <= targetAt) return;
+  if (queueRetryTimer) clearTimeout(queueRetryTimer);
+  queueRetryAtMs = targetAt;
   queueRetryTimer = setTimeout(() => {
     queueRetryTimer = null;
+    queueRetryAtMs = 0;
     if (!useAuthStore.getState().isAuthenticated) return;
     void processQueue();
-  }, delayMs);
+  }, Math.max(0, targetAt - Date.now()));
 }
 
 /**
@@ -306,11 +311,11 @@ export async function processQueue(): Promise<void> {
     }
 
     await invoke("log_vault_state", {
-      state: `PROCESS_QUEUE: pending=${pendingItems.length} uploading=${uploadingItems.length} total=${uploadQueue.length}`
+      state: `PROCESS_QUEUE: pending=${allPendingItems.length} ready=${pendingItems.length} uploading=${uploadingItems.length} total=${uploadQueue.length}`
     }).catch(() => {});
 
     // If nothing is uploading or pending, ensure any pending index save is flushed immediately!
-    if (uploadingItems.length === 0 && pendingItems.length === 0 && activeSavingChannelId) {
+    if (uploadingItems.length === 0 && allPendingItems.length === 0 && activeSavingChannelId) {
       scheduleUploadIndexSave(activeSavingChannelId, true);
     }
 
@@ -402,6 +407,38 @@ export async function processQueue(): Promise<void> {
           }
 
           const destinationFolder = normalizeFolderPath(item.folderPath);
+
+          // Telegram does not accept zero-byte media. Preserve an empty T:
+          // file as metadata-only so Explorer can create and read it correctly.
+          if (item.winfspStageId && item.size === 0) {
+            const emptyFile: TeleFile = {
+              id: item.id,
+              name: item.name,
+              size: 0,
+              mime: getMimeFromExtension(item.name),
+              folderPath: destinationFolder,
+              messageId: 0,
+              channelId: activeChannelId,
+              uploadedAt: Date.now(),
+              starred: false,
+              trashed: false,
+            };
+            await commitUploadedFileToStore(activeChannelId, emptyFile, true);
+            await enqueueSave(activeChannelId, useFileStore.getState().files);
+            await invoke("complete_winfsp_staged_write", {
+              stageId: item.winfspStageId,
+            });
+            updateQueueItem(item.id, {
+              status: "done",
+              progress: 100,
+              nextAttemptAt: undefined,
+              error: undefined,
+            });
+            await invoke("log_vault_state", {
+              state: `WINFSP_WRITEBACK_OK stage=${item.winfspStageId} bytes=0`,
+            }).catch(() => {});
+            return;
+          }
 
           // Ensure Telegram client is connected before starting the upload
           const client = getClient();
@@ -888,6 +925,116 @@ export async function enqueueNativePathsForUpload(
       })
     );
   }
+}
+
+export interface WinFspStagedWriteInput {
+  stageId: string;
+  relativePath: string;
+  localPath: string;
+  size: number;
+  updatedAt?: number;
+}
+
+function validateWinFspRelativePath(relativePath: string): string {
+  const normalized = relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const parts = normalized.split("/").filter(Boolean);
+  if (
+    parts.length === 0 ||
+    parts.some((part) =>
+      part === "." ||
+      part === ".." ||
+      part.includes(":") ||
+      /[\u0000-\u001f]/.test(part)
+    )
+  ) {
+    throw new Error("T: write-back path is not a safe relative path.");
+  }
+  return parts.join("/");
+}
+
+/** Enqueue a durable T: write-back record through the same uploader as Drive and Device Backup. */
+export function enqueueWinFspStagedWrite(write: WinFspStagedWriteInput): void {
+  if (!/^[A-Za-z0-9_-]{1,100}$/.test(write.stageId)) {
+    throw new Error("T: write-back staging identifier is invalid.");
+  }
+  const relativePath = validateWinFspRelativePath(write.relativePath);
+  if (!write.localPath || !Number.isFinite(write.size) || write.size < 0) {
+    throw new Error("T: write-back staging metadata is invalid.");
+  }
+
+  const parts = relativePath.split("/");
+  const name = parts.pop()!;
+  const folderPath = normalizeFolderPath(parts.length ? `/${parts.join("/")}` : "/");
+  const id = `winfsp-${write.stageId}`;
+  const file = {
+    name,
+    size: Math.floor(write.size),
+    path: write.localPath,
+    type: getMimeFromExtension(name),
+  };
+  const { uploadQueue, addManyToQueue, updateQueueItem } = useFileStore.getState();
+  const existing = uploadQueue.find((item) => item.id === id);
+
+  if (existing?.status === "uploading") {
+    // Repeated close notifications for the same handle are coalesced.
+    return;
+  }
+  if (existing) {
+    updateQueueItem(id, {
+      name,
+      size: Math.floor(write.size),
+      file,
+      folderPath,
+      status: "pending",
+      progress: 0,
+      error: undefined,
+      nextAttemptAt: undefined,
+      priority: "foreground",
+      replaceExisting: true,
+      winfspStageId: write.stageId,
+    });
+  } else {
+    addManyToQueue([{
+      id,
+      name,
+      size: Math.floor(write.size),
+      progress: 0,
+      status: "pending",
+      file,
+      folderPath,
+      priority: "foreground",
+      replaceExisting: true,
+      winfspStageId: write.stageId,
+    }]);
+  }
+
+  void invoke("log_vault_state", {
+    state: `WINFSP_WRITEBACK_QUEUED stage=${write.stageId} path=${relativePath} bytes=${Math.floor(write.size)}`,
+  }).catch(() => {});
+  scheduleQueueRetry(25);
+}
+
+/** Requeue any durable T: staged files left behind by an app or network interruption. */
+export async function recoverPendingWinFspWrites(): Promise<number> {
+  const writes = await invoke<WinFspStagedWriteInput[]>("list_winfsp_pending_writes");
+  for (const write of writes) enqueueWinFspStagedWrite(write);
+  return writes.length;
+}
+
+/** Create a directory from T: and wait for its metadata transaction to commit. */
+export async function createWinFspDirectory(relativePath: string): Promise<void> {
+  const safePath = validateWinFspRelativePath(relativePath);
+  const { phoneNumber } = useAuthStore.getState();
+  let channelId: string | null = null;
+  if (phoneNumber) {
+    channelId = await getSecret(channelIdKey(phoneNumber)).catch(() => null);
+  }
+  if (!channelId) channelId = await getSecret(VAULT_KEY_CHANNEL_ID).catch(() => null);
+  if (!channelId) throw new Error("Telegram storage channel is not configured.");
+  if (!isIndexReady()) throw new Error("TeleDrive index is not ready; directory creation is not yet safe.");
+
+  await ensureDroppedEmptyFolders([safePath], "/");
+  await enqueueSave(channelId, useFileStore.getState().files);
 }
 
 type UploadQueueInput =
