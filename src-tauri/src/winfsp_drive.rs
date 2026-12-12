@@ -551,6 +551,18 @@ mod windows_host {
             )
         }
 
+        pub fn bind_stage(&self, staged: &WinFspStagedWrite) -> winfsp::Result<Value> {
+            self.request_payload(
+                "bind_stage",
+                &staged.relative_path,
+                None,
+                None,
+                None,
+                false,
+                Some(staged),
+            )
+        }
+
         pub fn request_delete(
             &self,
             path: &str,
@@ -1008,6 +1020,14 @@ mod windows_host {
             } else {
                 existing_stage
             };
+            if writable && !is_directory {
+                if let Some(stage) = &staged {
+                    // Bind before exposing a writable handle. If TeleDrive exits
+                    // while Explorer is editing, startup recovery knows exactly
+                    // which Telegram storage channel owns this durable stage.
+                    self.broker.bind_stage(&stage.record)?;
+                }
+            }
             *file_info.as_mut() = match &staged {
                 Some(stage) => Self::staged_file_info(Path::new(&stage.record.local_path))?,
                 None => remote_info,
@@ -1050,6 +1070,7 @@ mod windows_host {
             }
 
             let staged = self.create_stage(&path, None, true)?;
+            self.broker.bind_stage(&staged.record)?;
             *file_info.as_mut() = Self::staged_file_info(Path::new(&staged.record.local_path))?;
             Ok(RemoteHandle {
                 path,
