@@ -955,6 +955,22 @@ export interface WinFspStagedWriteInput {
   size: number;
   updatedAt?: number;
   channelId?: string;
+  remotePath?: string;
+  renameReplaceIfExists?: boolean;
+  readyForUpload?: boolean;
+}
+
+type WinFspStageRenameReconciler = (write: WinFspStagedWriteInput) => Promise<void>;
+let winfspStageRenameReconciler: WinFspStageRenameReconciler | null = null;
+
+/** Register the frontend catalog reconciler without coupling the upload queue to WinFsp UI code. */
+export function registerWinFspStageRenameReconciler(
+  reconciler: WinFspStageRenameReconciler,
+): () => void {
+  winfspStageRenameReconciler = reconciler;
+  return () => {
+    if (winfspStageRenameReconciler === reconciler) winfspStageRenameReconciler = null;
+  };
 }
 
 function validateWinFspRelativePath(relativePath: string): string {
@@ -985,6 +1001,12 @@ export function enqueueWinFspStagedWrite(write: WinFspStagedWriteInput): void {
   }
   if (!write.channelId) {
     throw new Error("T: staged write is not bound to a Telegram storage channel.");
+  }
+  if (write.readyForUpload === false) {
+    throw new Error("T: existing remote file is not fully materialized in local staging yet.");
+  }
+  if (write.remotePath && write.remotePath !== write.relativePath) {
+    throw new Error("T: remote rename must be reconciled before uploading the staged file.");
   }
 
   const parts = relativePath.split("/");
@@ -1077,8 +1099,28 @@ export function recoverPendingWinFspWrites(): Promise<number> {
         state: `WINFSP_RECOVERY_CHANNEL_FILTER active=${activeChannelId} resumed=${eligible.length} preserved=${skipped}`,
       }).catch(() => {});
     }
-    for (const write of eligible) enqueueWinFspStagedWrite(write);
-    return eligible.length;
+    let recovered = 0;
+    for (const write of eligible) {
+      if (write.readyForUpload === false) continue;
+      if (write.remotePath && write.remotePath !== write.relativePath) {
+        if (!winfspStageRenameReconciler) {
+          logger.warn(
+            `[uploadManager] T: stage ${write.stageId} has a pending catalog rename; preserving its local copy until the catalog reconciler is registered.`,
+          );
+          continue;
+        }
+        await winfspStageRenameReconciler(write);
+        await invoke("complete_winfsp_staged_rename", {
+          stageId: write.stageId,
+          expectedRemotePath: write.remotePath,
+        });
+        write.remotePath = write.relativePath;
+        write.renameReplaceIfExists = false;
+      }
+      enqueueWinFspStagedWrite(write);
+      recovered += 1;
+    }
+    return recovered;
   })();
 
   winfspRecoveryPromise = recovery;
