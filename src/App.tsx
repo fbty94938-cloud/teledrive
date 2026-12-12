@@ -52,6 +52,9 @@ import {
   recoverPendingWinFspWrites,
 } from "./lib/upload/uploadManager";
 
+let startupWinFspMountInFlight = false;
+let startupWinFspMountedThisSession = false;
+
 // Full-screen spinner fallback
 function LoadingFallback() {
   return (
@@ -254,14 +257,19 @@ function App() {
 
   // Automatically mount T: on Windows once a cached/complete catalog is
   // available. Native stages and rename/delete/mkdir journals are recovered
-  // before the filesystem is exposed to Explorer.
+  // before the filesystem is exposed to Explorer. An explicit unmount is
+  // respected for the rest of this app session.
+  const canAutoMountTDrive =
+    bootstrapComplete && (indexLoadState === "ready" || cachedFileCount > 0);
+
   useEffect(() => {
     if (
       !isAuthenticated ||
       isWebRuntime() ||
-      !bootstrapComplete ||
-      (indexLoadState !== "ready" && cachedFileCount === 0) ||
-      localStorage.getItem("teledrive.autoMountTDrive") === "false"
+      !canAutoMountTDrive ||
+      localStorage.getItem("teledrive.autoMountTDrive") === "false" ||
+      sessionStorage.getItem("teledrive.tdrive.unmounted-this-session") === "true" ||
+      startupWinFspMountedThisSession
     ) {
       return;
     }
@@ -271,6 +279,8 @@ function App() {
     let completed = false;
 
     const attemptMount = async () => {
+      if (startupWinFspMountInFlight || startupWinFspMountedThisSession) return;
+      startupWinFspMountInFlight = true;
       try {
         const status = await invoke<{
           platformSupported: boolean;
@@ -278,19 +288,21 @@ function App() {
           runtimeInitialized: boolean;
           mounted: boolean;
         }>("get_winfsp_drive_status");
-        if (!active || !status.platformSupported || !status.driverInstalled || !status.runtimeInitialized) {
+        if (!active) return;
+        if (!status.platformSupported || !status.driverInstalled || !status.runtimeInitialized) {
           completed = true;
           return;
         }
         if (status.mounted) {
           completed = true;
+          startupWinFspMountedThisSession = true;
           return;
         }
 
         await listenForWinFspRequests();
         await recoverPendingWinFspWrites(true);
-        // Failed operations remain on the native journal and are retried by
-        // the WinFsp bridge while the drive is mounted.
+        // Replay the native rename/delete/mkdir journal before exposing T:.
+        // Failures remain journaled and the bridge retries them in the background.
         await recoverPendingWinFspOperations();
         await recoverPendingWinFspWrites(true);
         await processQueue();
@@ -298,9 +310,17 @@ function App() {
         if (!active) return;
         await invoke("start_winfsp_remote_mount", { mountPoint: "T:" });
         completed = true;
-        logger.info("[WinFsp] T: automatically mounted with pending writes recovered.");
+        startupWinFspMountedThisSession = true;
+        logger.info("[WinFsp] T: automatically mounted; durable write-back work recovered.");
       } catch (error) {
-        logger.info("[WinFsp] Automatic T: mount did not complete; retrying safely:", error);
+        const message = error instanceof Error ? error.message : String(error);
+        logger.info("[WinFsp] Automatic T: mount attempt failed:", message);
+        if (/failed to mount T:|already mounted|mount point.*(?:busy|in use)/i.test(message)) {
+          // Do not hammer Windows every 30 seconds when T: belongs to another drive.
+          completed = true;
+        }
+      } finally {
+        startupWinFspMountInFlight = false;
       }
 
       if (active && !completed && !retryTimer) {
@@ -316,7 +336,7 @@ function App() {
       active = false;
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [isAuthenticated, indexLoadState, bootstrapComplete, cachedFileCount]);
+  }, [isAuthenticated, canAutoMountTDrive]);
 
   if (isRestoring) {
     return <SplashLoader status={status} progress={splashProgress} />;
