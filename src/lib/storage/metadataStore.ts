@@ -302,7 +302,7 @@ export async function resolveChannelInputPeer(
   channelId: string,
   client?: any,
   priority: "interactive" | "background" = "interactive",
-) {
+): Promise<any> {
   // A caller may omit the client; never synchronously read the module's
   // mutable client slot while a reconnect/restore is replacing it.
   const activeClient = client ?? await getReadyTelegramClient();
