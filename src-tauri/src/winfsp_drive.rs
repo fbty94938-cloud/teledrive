@@ -42,6 +42,10 @@ pub struct WinFspStagedWrite {
     pub local_path: String,
     pub size: u64,
     pub updated_at: u64,
+    /// The Telegram storage channel chosen when the stage was created.
+    /// Older stage records deserialize as unbound and are not auto-uploaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -120,6 +124,35 @@ pub fn list_winfsp_pending_writes(
     }
     pending.sort_by(|left, right| left.updated_at.cmp(&right.updated_at));
     Ok(pending)
+}
+
+#[tauri::command]
+pub fn bind_winfsp_staged_write_channel(
+    app: tauri::AppHandle,
+    stage_id: String,
+    channel_id: String,
+) -> Result<(), String> {
+    if !valid_stage_id(&stage_id) {
+        return Err("Invalid T: staging identifier".to_string());
+    }
+    let channel_id = channel_id.trim();
+    if channel_id.is_empty()
+        || channel_id.len() > 128
+        || channel_id.chars().any(char::is_control)
+    {
+        return Err("Invalid Telegram storage channel identifier".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        return windows_host::bind_staged_write_channel(&app, &stage_id, channel_id);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, stage_id, channel_id);
+        Err("WinFsp staging is supported only on Windows".to_string())
+    }
 }
 
 #[tauri::command]
@@ -546,6 +579,7 @@ mod windows_host {
                 local_path: staged_path.to_string_lossy().into_owned(),
                 size: 0,
                 updated_at: now,
+                channel_id: None,
             };
             if let Err(error) = self.persist_stage_record(&record) {
                 let _ = fs::remove_file(&staged_path);
