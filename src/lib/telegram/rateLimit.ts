@@ -108,6 +108,7 @@ const TRANSIENT_PATTERNS: RegExp[] = [
  * (auth lost, channel missing, deserialization, etc.).
  */
 export function isTransientError(err: any): boolean {
+  if (err?.code === "TELEGRAM_TRANSPORT_UNAVAILABLE") return true;
   if (parseFloodWaitSeconds(err) != null) return true;
   const msg = telegramErrorText(err);
   return TRANSIENT_PATTERNS.some((p) => p.test(msg));
@@ -130,6 +131,7 @@ const HARD_PATTERNS: RegExp[] = [
 ];
 
 export function isHardError(err: any): boolean {
+  if (err?.code === "TELEGRAM_SESSION_UNAVAILABLE") return true;
   // Cancellation is a terminal control-flow signal, never a retryable network fault.
   if (err?.name === "AbortError" || err?.code === "ABORT_ERR") return true;
   const msg = telegramErrorText(err);
@@ -271,7 +273,10 @@ export async function withTelegramRetry<T>(
         error: err,
       });
       if (signal?.aborted) throw createAbortError();
-      if (/disconnect|socket|network|fetch|timeout|reset/i.test(telegramErrorText(err))) {
+      if (
+        err?.code !== "TELEGRAM_TRANSPORT_UNAVAILABLE" &&
+        /disconnect|socket|network|fetch|timeout|reset/i.test(telegramErrorText(err))
+      ) {
         try {
           await reconnectAfterTransportError();
         } catch {

@@ -44,8 +44,7 @@ import { useFileStore } from "@/stores/fileStore";
 import { useLicenseStore } from "@/stores/licenseStore";
 import { useAuthStore } from "@/stores/authStore";
 import { useBackupProgressStore } from "@/stores/backupProgressStore";
-import { getReadyClient } from "../telegram/client";
-import { restoreSession } from "../telegram/restoreSession";
+import { getReadyTelegramClient } from "../telegram/readyClient";
 import { telegramNetworkTuner } from "../telegram/networkTuning";
 import { getSecret, VAULT_KEY_CHANNEL_ID, channelIdKey } from "../secure/vault";
 import { logEvent } from "../events";
@@ -303,29 +302,7 @@ async function waitForBackupConnection(signal?: AbortSignal): Promise<boolean> {
   let attempt = 0;
   while (!signal?.aborted) {
     try {
-      let client: Awaited<ReturnType<typeof getReadyClient>>;
-      try {
-        client = await getReadyClient();
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        // The app can render from its saved-account snapshot before the
-        // background startup restore has installed the in-memory GramJS
-        // client. getReadyClient() waits for an initialization already underway;
-        // if no client exists at all, rehydrate the saved session once here.
-        if (!/TelegramClient not initialized\. Call initClient first\./i.test(message)) {
-          throw err;
-        }
-        logger.warn(
-          "[backup.runner] Telegram client is not initialized; restoring the saved account session before backup.",
-        );
-        const restored = await restoreSession();
-        if (!restored) {
-          throw new Error(
-            "Telegram's saved session could not be restored. Reconnect your Telegram account, then try the backup again.",
-          );
-        }
-        client = await getReadyClient();
-      }
+      const client = await getReadyTelegramClient();
       if (client.connected) {
         useBackupProgressStore.getState().setWaitingUntil(null);
         return true;
@@ -618,7 +595,7 @@ async function runBackupInner(opts: RunBackupOptions): Promise<BackupRunResult> 
       channelId,
       opts.signal,
       async () => {
-        const client = await getReadyClient();
+        const client = await getReadyTelegramClient();
         return client.getMessages(channelId, { ids });
       },
     );

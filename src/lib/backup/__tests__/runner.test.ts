@@ -70,6 +70,7 @@ vi.mock("../../telegram/client", () => ({
 }));
 vi.mock("../../telegram/restoreSession", () => ({
   restoreSession: vi.fn(async () => true),
+  getLastRestoreNetworkError: () => null,
 }));
 vi.mock("../../secure/vault", () => ({
   getSecret: vi.fn(async (key: string) =>
