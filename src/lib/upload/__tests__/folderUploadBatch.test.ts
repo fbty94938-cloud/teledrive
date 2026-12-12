@@ -129,6 +129,7 @@ describe("folder upload & native drop batch queue", () => {
       localPath: "C:\\TeleDrive\\winfsp-staging\\stage-test-42.stage",
       size: 4096,
       updatedAt: 1_797_086_000_000,
+      channelId: "-100123456",
     };
     let listCalls = 0;
     h.invoke.mockImplementation(async (command: string) => {
@@ -155,6 +156,7 @@ describe("folder upload & native drop batch queue", () => {
       status: "pending",
       priority: "foreground",
       winfspStageId: "stage-test-42",
+      telegramChannelId: "-100123456",
     });
   });
 
