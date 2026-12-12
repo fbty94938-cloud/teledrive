@@ -13,6 +13,7 @@ import {
   getIndexQueue,
   resetQueuesForTests,
   resetIndexCommitJournalForTests,
+  dropIndexCommitJournalMemoryForTests,
 } from "../indexQueue";
 import { discoverIndex } from "../metadataStore";
 
@@ -430,6 +431,7 @@ describe("atomic index writer", () => {
     // localStorage's commit journal and the existing Telegram messages.
     vi.clearAllTimers();
     resetQueuesForTests();
+    dropIndexCommitJournalMemoryForTests();
     seed(original);
     fake.calls = [];
 
