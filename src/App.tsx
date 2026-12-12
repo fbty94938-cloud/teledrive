@@ -41,6 +41,9 @@ import {
 } from "./lib/storage/localIndexCache";
 import { listSavedAccounts } from "./lib/telegram/accounts";
 import { getStorageChannelId } from "./lib/telegram/channelManager";
+import { isWebRuntime } from "./lib/runtime/bridge";
+import { listenForWinFspRequests } from "./lib/winfspBridge";
+import { recoverPendingWinFspWrites } from "./lib/upload/uploadManager";
 
 // Full-screen spinner fallback
 function LoadingFallback() {
@@ -122,6 +125,8 @@ function App() {
   const [isRestoring, setIsRestoring] = useState(true);
   const [splashProgress, setSplashProgress] = useState(20);
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
+  const indexLoadState = useFileStore((state) => state.indexLoadState);
+  const bootstrapComplete = useFileStore((state) => state.bootstrapComplete);
   const { t } = useTranslation("drive");
   const [status, setStatus] = useState(() => t("splash.connecting"));
 
@@ -233,6 +238,42 @@ function App() {
       active = false;
     };
   }, []);
+
+  // Recover durable T: write-back stages automatically after the active
+  // Telegram catalog is writable. This is deliberately separate from mount:
+  // pending local writes must resume even when the user has not opened Settings.
+  useEffect(() => {
+    if (
+      !isAuthenticated ||
+      isWebRuntime() ||
+      indexLoadState !== "ready" ||
+      !bootstrapComplete
+    ) {
+      return;
+    }
+
+    let active = true;
+    void (async () => {
+      try {
+        await listenForWinFspRequests();
+        const recovered = await recoverPendingWinFspWrites();
+        if (active && recovered > 0) {
+          await logVaultState(`WINFSP_AUTO_RECOVERY recovered=${recovered}`);
+          logger.info(`[App] Recovered ${recovered} durable T: write-back stage(s).`);
+        }
+      } catch (error) {
+        if (!active) return;
+        logger.warn("[App] Could not recover durable T: write-back stages:", error);
+        await logVaultState(
+          `WINFSP_AUTO_RECOVERY_ERR: ${error instanceof Error ? error.message : String(error)}`
+        ).catch(() => {});
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [isAuthenticated, indexLoadState, bootstrapComplete]);
 
   if (isRestoring) {
     return <SplashLoader status={status} progress={splashProgress} />;
