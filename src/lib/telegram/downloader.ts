@@ -1,4 +1,4 @@
-import { ensureConnected, getClient } from "./client";
+import { getReadyTelegramClient } from "./readyClient";
 import { withTelegramRetry } from "./rateLimit";
 import {
   withTelegramChannelRequest,
@@ -160,7 +160,7 @@ async function runDownload(job: DownloadJob): Promise<void> {
 
   await acquireWakeLock();
   try {
-    const client = getClient();
+    const client = await getReadyTelegramClient();
     if (!client.connected) {
       await client.connect();
     }
@@ -347,13 +347,14 @@ function toNumber(val: any): number {
 /**
  * Safely resolves a channel ID string to a peer entity for GramJS client queries.
  */
-async function resolvePeer(channelId: string, client = getClient()): Promise<any> {
+async function resolvePeer(channelId: string, client?: any): Promise<any> {
+  const activeClient = client ?? await getReadyTelegramClient();
   const id = canonicalChannelId(channelId);
   try {
-    return await withTelegramChannelRequest(channelId, "interactive", () => client.getInputEntity(id));
+    return await withTelegramChannelRequest(channelId, "interactive", () => activeClient.getInputEntity(id));
   } catch (err) {
     logger.warn(`[downloader] getInputEntity failed for ${id}, trying getEntity:`, err);
-    return await withTelegramChannelRequest(channelId, "interactive", () => client.getEntity(id));
+    return await withTelegramChannelRequest(channelId, "interactive", () => activeClient.getEntity(id));
   }
 }
 
@@ -362,7 +363,7 @@ export async function resolveDownloadSegments(
   messageId: number,
   options?: DownloadFileOptions
 ): Promise<{ peer: any; segments: ResolvedDownloadSegment[]; totalSize: number }> {
-  let client = await ensureConnected();
+  let client = await getReadyTelegramClient();
   let peer = await resolvePeer(channelId, client);
   const segSpecs =
     options?.segments && options.segments.length > 0
@@ -374,7 +375,7 @@ export async function resolveDownloadSegments(
       // A network failure can replace TelegramClient. Reacquire both the
       // current client and its peer on every attempt; never retry metadata
       // lookups through the stale object captured before reconnection.
-      client = await ensureConnected();
+      client = await getReadyTelegramClient();
       peer = await resolvePeer(channelId, client);
       return withTelegramChannelRequest(channelId, "interactive", () =>
         client.getMessages(peer, { ids: segSpecs.map((s) => s.messageId) }),
@@ -432,7 +433,7 @@ export async function* iterateTelegramPlainChunks(params: {
   requestSize?: number;
   signal?: AbortSignal;
 }): AsyncGenerator<Uint8Array> {
-  const client = getClient();
+  const client = await getReadyTelegramClient();
   const decryptor =
     params.enc && params.enc.v === 1
       ? new StreamDecryptor(
@@ -918,7 +919,7 @@ export async function downloadFileToBuffer(
     return concatChunks(chunks, received);
   }
 
-  const client = await ensureConnected();
+  const client = await getReadyTelegramClient();
   try {
     if (signal?.aborted) {
       throw new DOMException("Download aborted", "AbortError");
