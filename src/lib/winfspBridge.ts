@@ -15,7 +15,12 @@ import {
   StreamDecryptor,
 } from "@/lib/secure/e2ee";
 import { isWebRuntime } from "@/lib/runtime/bridge";
-import { enqueueWinFspStagedWrite, createWinFspDirectory, type WinFspStagedWriteInput } from "@/lib/upload/uploadManager";
+import {
+  enqueueWinFspStagedWrite,
+  createWinFspDirectory,
+  registerWinFspStageRenameReconciler,
+  type WinFspStagedWriteInput,
+} from "@/lib/upload/uploadManager";
 import { enqueueSave } from "@/lib/storage/indexQueue";
 import { useAuthStore } from "@/stores/authStore";
 import { getStorageChannelId } from "@/lib/telegram/channelManager";
@@ -31,6 +36,9 @@ interface WinFspRequest {
   size?: number;
   newPath?: string;
   replaceIfExists?: boolean;
+  remotePath?: string;
+  renameReplaceIfExists?: boolean;
+  readyForUpload?: boolean;
 }
 
 interface WinFspEntry {
@@ -121,7 +129,16 @@ async function renameCatalogPath(
   const source = state.files.find((file) =>
     pathKey(normalizeFolderFullPath(file.folderPath, file.name)) === oldKey && !file.trashed
   );
-  if (!source) throw new Error("source not found");
+  // Startup reconciliation is idempotent: if the old path is already gone
+  // and the new path exists, the remote rename committed before the previous
+  // process stopped, so do not attempt to rename it a second time.
+  if (!source) {
+    const destination = state.files.find((file) =>
+      pathKey(normalizeFolderFullPath(file.folderPath, file.name)) === newKey && !file.trashed
+    );
+    if (destination) return;
+    throw new Error("source not found");
+  }
   const isDirectory = isFolder(source);
   const sourcePrefix = oldKey + "/";
   const destinationExists = state.files.some((file) => {
@@ -161,6 +178,18 @@ async function renameCatalogPath(
     });
   await scheduleCatalogSnapshot(next, channelId);
 }
+
+// Reconcile a rename journal left between durable local path update and
+// Telegram catalog commit. If the old path is already gone, renameCatalogPath
+// recognizes the committed destination and returns successfully.
+registerWinFspStageRenameReconciler(async (write) => {
+  if (!write.remotePath || write.remotePath === write.relativePath) return;
+  await renameCatalogPath(
+    write.remotePath,
+    write.relativePath,
+    write.renameReplaceIfExists === true,
+  );
+});
 
 async function trashCatalogPath(relativePath: string): Promise<void> {
   const state = useFileStore.getState();
@@ -431,6 +460,9 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
         localPath: request.localPath,
         size: Math.max(0, Number(request.size)),
         channelId,
+        remotePath: request.remotePath,
+        renameReplaceIfExists: request.renameReplaceIfExists === true,
+        readyForUpload: request.readyForUpload !== false,
       };
       // A stage can be renamed while its Windows handle is open. Remove any
       // previous in-memory key for this stable stage ID before installing its
