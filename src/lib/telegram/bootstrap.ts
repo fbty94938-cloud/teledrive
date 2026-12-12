@@ -1,4 +1,4 @@
-import { getClient } from "./client";
+import { getReadyTelegramClient } from "./readyClient";
 import { withTelegramChannelRequest } from "./channelRequest";
 import { logger } from "@/lib/logger";
 import { ensureStorageChannel } from "./channelManager";
@@ -105,8 +105,6 @@ async function bootstrapTeleDriveInner(
   phone: string
 ): Promise<string> {
   onStatusChange?.(i18n.t("messages:bootstrap.status.connecting"));
-  const client = getClient();
-
   onStatusChange?.(i18n.t("messages:bootstrap.status.verifyingChannel"));
   const channelId = await ensureStorageChannel(phone);
   setActiveCacheChannelId(channelId);
@@ -309,16 +307,22 @@ async function bootstrapTeleDriveInner(
   // IIFE — that would be a synchronous preamble that any IPC wedge would
   // block on, defeating the safety-net below. Any pre-scan logging must
   // happen inside the IIFE so a hung Tauri IPC can't strand bootstrap.
+  const orphanScanController = new AbortController();
+  const orphanScanSignal = orphanScanController.signal;
   const orphanScanBlock = (async () => {
   await invoke("log_vault_state", {
     state: `BOOTSTRAP: Starting orphan scan for channelId=${channelId}`,
   }).catch(() => {});
+  if (orphanScanSignal.aborted) return;
   try {
     let recentMessages: any[] = [];
     try {
       recentMessages = await withTimeout(
         withTelegramChannelRequest(channelId, "background", () =>
-          client.getMessages(channelId, { limit: 400 }),
+          getReadyTelegramClient().then((activeClient) =>
+            activeClient.getMessages(channelId, { limit: 400 })
+          ),
+          orphanScanSignal,
         ),
         12000,
         "client.getMessages(orphan scan)"
@@ -328,7 +332,10 @@ async function bootstrapTeleDriveInner(
       try {
         recentMessages = await withTimeout(
           withTelegramChannelRequest(channelId, "background", () =>
-            client.getMessages(channelId, { limit: 150 }),
+            getReadyTelegramClient().then((activeClient) =>
+              activeClient.getMessages(channelId, { limit: 150 })
+            ),
+            orphanScanSignal,
           ),
           5000,
           "client.getMessages(orphan fallback)"
@@ -337,6 +344,8 @@ async function bootstrapTeleDriveInner(
         recentMessages = [];
       }
     }
+
+    if (orphanScanSignal.aborted) return;
 
     // Read current files from store
     const currentFiles = useFileStore.getState().files;
@@ -418,6 +427,7 @@ async function bootstrapTeleDriveInner(
       });
     }
 
+    if (orphanScanSignal.aborted) return;
     if (orphans.length > 0) {
       // Read latest store state — DO NOT use the cached `files` from
       // outer scope. The user may have done a drag/drop/rename since the
@@ -490,6 +500,7 @@ async function bootstrapTeleDriveInner(
         });
         // Reconcile folderPaths: if a user-moved file conflicts with a
         // recovered folder, prefer the user's path.
+        if (orphanScanSignal.aborted) return;
         const finalState = filterDeletedMessages(
           channelId,
           mergeWithUserPreference(cleaned, userOnlyEntries),
@@ -506,9 +517,11 @@ async function bootstrapTeleDriveInner(
         await invoke("log_vault_state", {
           state: `BOOTSTRAP_ORPHAN_RECOVER count=${newOrphans.length} total=${cleaned.length}`,
         }).catch(() => {});
-        fireAndForgetSaveIndex(channelId, cleaned);
+        fireAndForgetSaveIndex(channelId, finalState);
       }
     }
+
+    if (orphanScanSignal.aborted) return;
 
     // Reconciliation runs AFTER the orphan scan: drop superseded message ids
     // and collapse same-path duplicates. Running it before the scan lets the
@@ -516,7 +529,10 @@ async function bootstrapTeleDriveInner(
     try {
       const manifest = await ensureManifest(channelId, async (ids) => {
         const messages = await withTelegramChannelRequest(channelId, "background", () =>
-          client.getMessages(channelId, { ids }),
+          getReadyTelegramClient().then((activeClient) =>
+            activeClient.getMessages(channelId, { ids })
+          ),
+          orphanScanSignal,
         );
         const live = new Set<number>();
         for (const message of messages ?? []) {
@@ -525,6 +541,7 @@ async function bootstrapTeleDriveInner(
         }
         return live;
       });
+      if (orphanScanSignal.aborted) return;
       const current = useFileStore.getState().files;
       const reconciled = filterSupersededBackupFiles(manifest, current);
       if (reconciled.changed) {
@@ -535,6 +552,7 @@ async function bootstrapTeleDriveInner(
       logger.warn("[bootstrap] backup reconciliation failed:", reconcileErr);
     }
 
+    if (orphanScanSignal.aborted) return;
     await invoke("log_vault_state", {
       state: `BOOTSTRAP_ORPHAN_SCAN_DONE files=${useFileStore.getState().files.length}`,
     }).catch(() => {});
@@ -564,6 +582,7 @@ async function bootstrapTeleDriveInner(
       logger.warn("[bootstrap] Failed to record lastIndexMsgId:", cursorErr);
     }
   } catch (scanErr: any) {
+    if (orphanScanSignal.aborted) return;
     await invoke("log_vault_state", {
       state: `BOOTSTRAP_ORPHAN_SCAN_ERR: ${scanErr?.message || JSON.stringify(scanErr)}`,
     }).catch(() => {});
@@ -580,20 +599,26 @@ async function bootstrapTeleDriveInner(
   // GramJS request doesn't leak forever; any recovered files are merged
   // into state.files via setFiles() inside the IIFE and will be picked
   // up by the next user action's saveIndex.
-  void Promise.race([
-    orphanScanBlock,
-    new Promise<void>((resolve) => {
-      setTimeout(() => {
-        void invoke("log_vault_state", {
-          state: "BOOTSTRAP_ORPHAN_SCAN_HARD_TIMEOUT: 14s safety net triggered",
-        }).catch(() => {});
-        logger.warn(
-          "[bootstrap] Orphan-scan block exceeded 14s hard timeout — releasing bootstrap gate",
-        );
-        resolve();
-      }, 14000);
-    }),
-  ]).then(() => {
+  let orphanScanWatchdog: ReturnType<typeof setTimeout> | null = null;
+  const orphanScanWatchdogPromise = new Promise<void>((resolve) => {
+    orphanScanWatchdog = setTimeout(() => {
+      orphanScanController.abort();
+      void invoke("log_vault_state", {
+        state: "BOOTSTRAP_ORPHAN_SCAN_HARD_TIMEOUT: 14s safety net triggered; scan cancelled",
+      }).catch(() => {});
+      logger.warn(
+        "[bootstrap] Orphan-scan exceeded 14s; cancellation requested and late state writes are blocked",
+      );
+      resolve();
+    }, 14000);
+  });
+
+  void Promise.race([orphanScanBlock, orphanScanWatchdogPromise])
+    .finally(() => {
+      if (orphanScanWatchdog) clearTimeout(orphanScanWatchdog);
+      orphanScanWatchdog = null;
+    })
+    .then(() => {
     const encState = useEncryptionStore.getState();
     if (
       isIndexReady() &&
@@ -659,10 +684,11 @@ async function mergeBackupManifestSync(
   let manifest;
   try {
     manifest = await ensureManifest(channelId, async (ids) => {
-      const client = getClient();
       const messages = await withTelegramChannelRequest(channelId, "background", () =>
-          client.getMessages(channelId, { ids }),
-        );
+        getReadyTelegramClient().then((activeClient) =>
+          activeClient.getMessages(channelId, { ids })
+        ),
+      );
       const live = new Set<number>();
       for (const message of messages ?? []) {
         const id = Number((message as { id?: unknown })?.id);
