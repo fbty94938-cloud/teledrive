@@ -78,6 +78,14 @@ interface CatalogIndex {
 let indexedFiles: TeleFile[] | null = null;
 let catalogIndex: CatalogIndex | null = null;
 const pendingStagesByPath = new Map<string, WinFspStagedWriteInput>();
+const pendingDeletePaths = new Set<string>();
+
+function isPendingDeletedPath(fullPathKey: string): boolean {
+  for (const deletedPath of pendingDeletePaths) {
+    if (fullPathKey === deletedPath || fullPathKey.startsWith(deletedPath + "/")) return true;
+  }
+  return false;
+}
 
 function stagedPathEntry(relativePath: string): WinFspStagedWriteInput | undefined {
   return pendingStagesByPath.get(pathKey(catalogPath(relativePath)));
@@ -213,6 +221,7 @@ function getCatalogIndex(): CatalogIndex {
       if (file.trashed || file.archived) continue;
 
       const fullPathKey = pathKey(normalizeFolderFullPath(file.folderPath, file.name));
+      if (isPendingDeletedPath(fullPathKey)) continue;
       const previous = byPath.get(fullPathKey);
       if (!previous || (file.uploadedAt ?? 0) >= (previous.uploadedAt ?? 0)) {
         byPath.set(fullPathKey, file);
@@ -472,6 +481,8 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
       return { renamed: true };
     case "delete": {
       const operationId = request.operationId;
+      const deletePathKey = pathKey(catalogPath(request.path));
+      pendingDeletePaths.add(deletePathKey);
       if (request.stageId && operationId) {
         const preparation = prepareWinFspStagedDelete(request.stageId, operationId);
         pendingStagesByPath.delete(pathKey(catalogPath(request.path)));
@@ -490,6 +501,7 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
           await trashCatalogPath(request.path);
         }
         await invoke("complete_winfsp_pending_operation", { operationId });
+        pendingDeletePaths.delete(deletePathKey);
         return { deleted: true };
       }
 
@@ -497,6 +509,7 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
       if (operationId) {
         await invoke("complete_winfsp_pending_operation", { operationId });
       }
+      pendingDeletePaths.delete(deletePathKey);
       return { deleted: true };
     }
     default:
@@ -569,9 +582,15 @@ export function listenForWinFspRequests(): Promise<() => void> {
         if (stage.stageId === event.payload) pendingStagesByPath.delete(key);
       }
     }),
-  ]).then(([requestUnlisten, completeUnlisten]) => () => {
+    listen<WinFspPendingOperation>("winfsp-operation-complete", (event) => {
+      if (event.payload.operation === "delete") {
+        pendingDeletePaths.delete(pathKey(catalogPath(event.payload.relativePath)));
+      }
+    }),
+  ]).then(([requestUnlisten, completeUnlisten, operationUnlisten]) => () => {
     requestUnlisten();
     completeUnlisten();
+    operationUnlisten();
     requestListenerPromise = null;
   }).catch((error) => {
     requestListenerPromise = null;
