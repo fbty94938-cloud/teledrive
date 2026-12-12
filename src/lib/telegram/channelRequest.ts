@@ -5,6 +5,7 @@ import {
   isTelegramFloodWaitActive,
   recordTelegramFloodWait,
   waitForTelegramFloodWait,
+  type TelegramFloodWaitScope,
 } from "./floodWaitGate";
 import {
   withTelegramRequestPriority,
@@ -27,15 +28,16 @@ export async function withTelegramChannelRequest<T>(
   priority: TelegramChannelPriority,
   operation: () => Promise<T>,
   signal?: AbortSignal,
+  floodWaitScope: TelegramFloodWaitScope = "shared",
 ): Promise<T> {
   while (!signal?.aborted) {
-    const ready = await waitForTelegramFloodWait(channelId, signal);
+    const ready = await waitForTelegramFloodWait(channelId, signal, floodWaitScope);
     if (!ready) break;
 
     let deferred = false;
     try {
       const result = await withTelegramRequestPriority(priority, () => {
-        if (isTelegramFloodWaitActive(channelId)) {
+        if (isTelegramFloodWaitActive(channelId, floodWaitScope)) {
           deferred = true;
           return Promise.resolve(undefined as T);
         }
@@ -45,7 +47,7 @@ export async function withTelegramChannelRequest<T>(
     } catch (error) {
       const floodSeconds = parseFloodWaitSeconds(error);
       if (floodSeconds !== null) {
-        recordTelegramFloodWait(channelId, floodSeconds);
+        recordTelegramFloodWait(channelId, floodSeconds, error);
       }
       throw error;
     }
@@ -86,12 +88,12 @@ export async function withTelegramChannelTransfer<T>(
   priority: "foreground" | "background" = "foreground",
 ): Promise<T> {
   while (!signal?.aborted) {
-    const ready = await waitForTelegramFloodWait(channelId, signal);
+    const ready = await waitForTelegramFloodWait(channelId, signal, "transfer");
     if (!ready) break;
     let deferred = false;
     try {
       const result = await withTelegramTransferSlot(direction, async () => {
-        if (isTelegramFloodWaitActive(channelId)) {
+        if (isTelegramFloodWaitActive(channelId, "transfer")) {
           deferred = true;
           return undefined as T;
         }
@@ -99,14 +101,14 @@ export async function withTelegramChannelTransfer<T>(
           return await operation();
         } catch (error) {
           const seconds = parseFloodWaitSeconds(error);
-          if (seconds !== null) recordTelegramFloodWait(channelId, seconds);
+          if (seconds !== null) recordTelegramFloodWait(channelId, seconds, error);
           throw error;
         }
       }, signal, priority);
       if (!deferred) return result;
     } catch (error) {
       const seconds = parseFloodWaitSeconds(error);
-      if (seconds !== null) recordTelegramFloodWait(channelId, seconds);
+      if (seconds !== null) recordTelegramFloodWait(channelId, seconds, error);
       throw error;
     }
   }

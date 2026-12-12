@@ -351,7 +351,7 @@ async function withTelegramUploadRequestPermit<T>(
   const channelId = advanced?.telegramChannelId;
   while (true) {
     if (channelId) {
-      const ready = await waitForTelegramFloodWait(channelId, advanced?.signal);
+      const ready = await waitForTelegramFloodWait(channelId, advanced?.signal, "transfer");
       if (!ready) throw new DOMException("Upload aborted", "AbortError");
     }
     await advanced?.waitForTelegramUploadPermit?.();
@@ -369,7 +369,7 @@ async function withTelegramUploadRequestPermit<T>(
       throw new DOMException("Upload aborted", "AbortError");
     }
     if (
-      (channelId && isTelegramFloodWaitActive(channelId)) ||
+      (channelId && isTelegramFloodWaitActive(channelId, "transfer")) ||
       (advanced?.isTelegramUploadPermitted && !advanced.isTelegramUploadPermitted())
     ) {
       releaseSlot();
@@ -1170,7 +1170,7 @@ export async function uploadFileToTelegram(
     telegramChannelId: canonicalChannelId(channelId),
   };
   const reportRetry: UploadRetryCallback = (event) => {
-    if (event.floodSeconds !== null) recordTelegramFloodWait(channelId, event.floodSeconds);
+    if (event.floodSeconds !== null) recordTelegramFloodWait(channelId, event.floodSeconds, event.error);
     onRetry?.(event);
   };
   let repairTier = recoveryBaseKey ? loadUploadRecoveryTier(recoveryBaseKey) : 0;
@@ -1211,7 +1211,7 @@ export async function uploadFileToTelegram(
       return result;
     } catch (err) {
       const floodSeconds = parseFloodWaitSeconds(err);
-      if (floodSeconds !== null) recordTelegramFloodWait(channelId, floodSeconds);
+      if (floodSeconds !== null) recordTelegramFloodWait(channelId, floodSeconds, err);
       if (
         !advanced?.backupUploadId ||
         !recoveryBaseKey ||
