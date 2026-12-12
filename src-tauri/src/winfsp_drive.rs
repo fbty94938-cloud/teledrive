@@ -274,6 +274,7 @@ mod windows_host {
     use tauri::{AppHandle, Emitter};
     use windows::Win32::Foundation::{
         STATUS_ACCESS_DENIED, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND,
+        STATUS_SHARING_VIOLATION,
     };
     use winfsp::filesystem::{
         DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
@@ -286,6 +287,7 @@ mod windows_host {
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
     const STATUS_ACCESS_DENIED_I32: i32 = STATUS_ACCESS_DENIED.0;
+    const STATUS_SHARING_VIOLATION_I32: i32 = STATUS_SHARING_VIOLATION.0;
     const READ_CHUNK_BYTES: usize = 512 * 1024;
     const WRITE_ACCESS_MASK: u32 = 0x0000_0002 | 0x0000_0004 | 0x0000_0100
         | 0x4000_0000 | 0x1000_0000;
@@ -838,6 +840,21 @@ mod windows_host {
                 let _ = fs::remove_file(&staged_path);
                 return Err(error);
             }
+            Ok(StagedFile { record })
+        }
+
+        fn begin_staged_write(&self, staged: &StagedFile) -> winfsp::Result<StagedFile> {
+            if !staged.record.materialization_complete {
+                return Err(FspError::NTSTATUS(STATUS_SHARING_VIOLATION_I32));
+            }
+            let mut record = staged.record.clone();
+            record.ready_for_upload = true;
+            record.writer_pid = Some(std::process::id());
+            record.updated_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            self.persist_stage_record(&record)?;
             Ok(StagedFile { record })
         }
 
