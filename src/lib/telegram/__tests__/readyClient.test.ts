@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
 
 vi.mock("../client", () => ({
   getReadyClient: (...args: unknown[]) => state.getReadyClient(...args),
+  reconnectAfterTransportError: vi.fn(),
 }));
 vi.mock("../restoreSession", () => ({
   restoreSession: (...args: unknown[]) => state.restoreSession(...args),
