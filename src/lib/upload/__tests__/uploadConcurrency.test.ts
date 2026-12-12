@@ -118,6 +118,25 @@ describe("persistent upload queue scheduling", () => {
     ]);
   });
 
+  it("does not claim a T: stage while any Windows writer still has it open", () => {
+    const editing = {
+      ...item("tdrive-editing", "foreground"),
+      blockedUntilWinFspClose: true,
+    };
+    const ready = item("ordinary-upload", "foreground");
+
+    expect(prioritizePendingUploads([editing, ready]).map((entry) => entry.id))
+      .toEqual(["ordinary-upload"]);
+  });
+
+  it("does not schedule a deferred retry for a T: stage blocked by an open writer", () => {
+    const blocked = {
+      ...item("tdrive-editing", "foreground", 60_000),
+      blockedUntilWinFspClose: true,
+    };
+    expect(nextDeferredUploadRetryMs([blocked], 1_000)).toBeNull();
+  });
+
   it("does not release a deferred retry before its backoff deadline", () => {
     const queued = [
       item("ready", "normal"),
