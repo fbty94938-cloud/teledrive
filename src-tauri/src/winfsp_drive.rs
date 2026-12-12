@@ -32,6 +32,8 @@ pub struct WinFspRequest {
     pub local_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    #[serde(default)]
+    pub was_remote: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_path: Option<String>,
     #[serde(default)]
@@ -356,6 +358,7 @@ mod windows_host {
                 operation_id: None,
                 local_path: staged.map(|value| value.local_path.clone()),
                 size: staged.map(|value| value.size),
+                was_remote: staged.map(|value| value.was_remote).unwrap_or(false),
                 new_path: new_path.map(str::to_string),
                 replace_if_exists,
             };
@@ -431,6 +434,7 @@ mod windows_host {
                 operation_id: Some(operation.operation_id.clone()),
                 local_path: None,
                 size: None,
+                was_remote: operation.stage_was_remote,
                 new_path: operation.new_path.clone(),
                 replace_if_exists: operation.replace_if_exists,
             };
