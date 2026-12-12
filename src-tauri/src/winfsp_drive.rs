@@ -499,6 +499,7 @@ mod windows_host {
             old_path: &str,
             new_path: &str,
             replace_if_exists: bool,
+            staged: Option<&WinFspStagedWrite>,
         ) -> winfsp::Result<Value> {
             self.request_payload(
                 "rename",
@@ -507,7 +508,7 @@ mod windows_host {
                 None,
                 Some(new_path),
                 replace_if_exists,
-                None,
+                staged,
             )
         }
 
@@ -666,13 +667,22 @@ mod windows_host {
             &self,
             staged: &StagedFile,
             new_relative_path: &str,
+            replace_if_exists: bool,
         ) -> winfsp::Result<StagedFile> {
             let mut record = staged.record.clone();
             record.relative_path = new_relative_path.to_string();
+            record.rename_replace_if_exists = record
+                .remote_path
+                .as_deref()
+                .is_some_and(|remote_path| remote_path != new_relative_path)
+                && replace_if_exists;
             record.updated_at = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64;
+            // Persist the destination and replace policy together. A crash
+            // immediately after this write still leaves enough information
+            // to reconcile the exact Explorer rename.
             self.persist_stage_record(&record)?;
             Ok(StagedFile { record })
         }
@@ -700,8 +710,8 @@ mod windows_host {
                     _ => continue,
                 };
                 if !record.ready_for_upload {
-                    let _ = fs::remove_file(self.stage_data_path(&record.stage_id));
-                    let _ = fs::remove_file(self.stage_record_path(&record.stage_id));
+                    // A parallel opener may still be downloading this remote
+                    // file into staging. Never delete another live handle's stage.
                     continue;
                 }
                 let relative = record.relative_path.replace('\\', "/");
@@ -1265,23 +1275,27 @@ mod windows_host {
             let old_path = self.current_path(context);
             let new_path = Self::relative_path(new_file_name)?;
             if let Some(staged) = &context.staged {
-                // Journal the destination before the remote catalog operation.
-                // If the transport dies between these steps, startup recovery
-                // can compare remote_path and relative_path and finish the rename.
-                let mut updated = self.update_staged_path(staged, &new_path)?;
+                // Journal destination + Explorer replace policy atomically before
+                // the catalog mutation, then bind it to the current Telegram
+                // storage channel in the frontend request.
+                let updated = self.update_staged_path(staged, &new_path, replace_if_exists)?;
                 if let Some(remote_path) = updated.record.remote_path.clone() {
                     if remote_path != new_path {
-                        updated.record.rename_replace_if_exists = replace_if_exists;
-                        self.persist_stage_record(&updated.record)?;
-                        self.broker.request_rename(&remote_path, &new_path, replace_if_exists)?;
-                        updated.record.remote_path = Some(new_path.clone());
-                        updated.record.rename_replace_if_exists = false;
-                        self.persist_stage_record(&updated.record)?;
+                        self.broker.request_rename(
+                            &remote_path,
+                            &new_path,
+                            replace_if_exists,
+                            Some(&updated.record),
+                        )?;
+                        let mut committed = updated.record.clone();
+                        committed.remote_path = Some(new_path.clone());
+                        committed.rename_replace_if_exists = false;
+                        self.persist_stage_record(&committed)?;
                     }
                 }
             } else {
                 self.broker
-                    .request_rename(&old_path, &new_path, replace_if_exists)?;
+                    .request_rename(&old_path, &new_path, replace_if_exists, None)?;
             }
             if let Ok(mut renamed) = context.renamed_path.lock() {
                 *renamed = Some(new_path);
