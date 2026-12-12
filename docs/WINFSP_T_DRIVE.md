@@ -56,6 +56,8 @@ Telegram FloodWait responses are server-enforced cooldowns; the application must
 - T: stages bytes on the local Windows volume under TeleDrive's application data directory. Writes therefore require sufficient local free disk space, even when Telegram cloud storage has unlimited quota.
 - The Windows capacity reported by T: reflects the local staging volume's actual free space, not Telegram's cloud quota.
 - The application uses sidecars and an operation journal to recover from app/network interruptions. A successful local write is staged first; remote visibility in other TeleDrive clients follows after upload and index commit.
+- On the next app start, T: recovery syncs any write sidecars left open by the previous process, promotes them to the resumable upload queue, and replays rename/delete/mkdir operations. This recovery runs even when automatic T: mounting is disabled; mounting only controls whether Explorer sees the drive.
+- Recovery is per-stage: one unreadable or locked local stage is retained and reported without blocking unrelated project write-backs.
 - Keep active WSL2 `ext4.vhdx` files on a local filesystem. T: is **not** a block device and is not suitable for booting WSL or hosting a live virtual disk.
 - The implementation does not claim full POSIX filesystem semantics or transactional guarantees for every application workload. Test applications against the real Windows mount before placing critical workloads on it.
 
