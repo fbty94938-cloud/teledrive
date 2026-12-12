@@ -34,6 +34,10 @@ pub struct WinFspRequest {
     pub new_path: Option<String>,
     #[serde(default)]
     pub replace_if_exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_path: Option<String>,
+    #[serde(default)]
+    pub rename_replace_if_exists: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -437,6 +441,8 @@ mod windows_host {
                 size: staged.map(|value| value.size),
                 new_path: new_path.map(str::to_string),
                 replace_if_exists,
+                remote_path: staged.and_then(|value| value.remote_path.clone()),
+                rename_replace_if_exists: staged.map(|value| value.rename_replace_if_exists).unwrap_or(false),
             };
 
             if self.app.emit("winfsp-request", &request).is_err() {
@@ -530,6 +536,8 @@ mod windows_host {
                 size: None,
                 new_path: None,
                 replace_if_exists: false,
+                remote_path: None,
+                rename_replace_if_exists: false,
             };
             let _ = self.app.emit("winfsp-request", &request);
         }
@@ -1048,6 +1056,15 @@ mod windows_host {
                             );
                             return;
                         }
+                        if updated.record.remote_path.as_deref()
+                            .is_some_and(|remote_path| remote_path != updated.record.relative_path)
+                        {
+                            self.broker.report_writeback_error(
+                                &updated.record,
+                                "Remote rename is pending reconciliation; the local staged copy was retained.".to_string(),
+                            );
+                            return;
+                        }
                         // Upload only after all Windows handles are cleaned up. A
                         // Flush may happen while Explorer is still writing. On
                         // transport failure the durable stage is retained and
@@ -1234,10 +1251,20 @@ mod windows_host {
             let old_path = self.current_path(context);
             let new_path = Self::relative_path(new_file_name)?;
             if let Some(staged) = &context.staged {
-                // Persist the new destination, but do not queue the upload
-                // while Windows may still have the file open for writes.
-                // cleanup() publishes the final closed-file stage snapshot.
-                let _updated = self.update_staged_path(staged, &new_path)?;
+                // Journal the destination before the remote catalog operation.
+                // If the transport dies between these steps, startup recovery
+                // can compare remote_path and relative_path and finish the rename.
+                let mut updated = self.update_staged_path(staged, &new_path)?;
+                if let Some(remote_path) = updated.record.remote_path.clone() {
+                    if remote_path != new_path {
+                        updated.record.rename_replace_if_exists = replace_if_exists;
+                        self.persist_stage_record(&updated.record)?;
+                        self.broker.request_rename(&remote_path, &new_path, replace_if_exists)?;
+                        updated.record.remote_path = Some(new_path.clone());
+                        updated.record.rename_replace_if_exists = false;
+                        self.persist_stage_record(&updated.record)?;
+                    }
+                }
             } else {
                 self.broker
                     .request_rename(&old_path, &new_path, replace_if_exists)?;
