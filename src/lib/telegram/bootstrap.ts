@@ -603,6 +603,11 @@ async function bootstrapTeleDriveInner(
       encState.markRemotePublished(channelId);
       fireAndForgetSaveIndex(channelId, useFileStore.getState().files);
     }
+    if (isIndexReady()) {
+      void import("../backup/scheduler")
+        .then((mod) => mod.resumeInterruptedBackupAfterIndexReady(channelId))
+        .catch((err) => logger.warn("[bootstrap] cold-start interrupted backup resume failed:", err));
+    }
   });
 
   // Gate was released right after `setFiles(files)` near the top of this
