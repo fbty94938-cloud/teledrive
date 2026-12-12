@@ -443,6 +443,7 @@ export function prioritizePendingUploads(
     .map((item, index) => ({ item, index }))
     .filter(({ item }) =>
       item.status === "pending" &&
+      item.blockedUntilWinFspClose !== true &&
       (!item.nextAttemptAt || item.nextAttemptAt <= nowMs)
     )
     .sort((a, b) => {
@@ -458,7 +459,11 @@ export function nextDeferredUploadRetryMs(
   nowMs = Date.now(),
 ): number | null {
   const next = items
-    .filter((item) => item.status === "pending" && (item.nextAttemptAt ?? 0) > nowMs)
+    .filter((item) =>
+      item.status === "pending" &&
+      item.blockedUntilWinFspClose !== true &&
+      (item.nextAttemptAt ?? 0) > nowMs
+    )
     .reduce((value, item) => Math.min(value, item.nextAttemptAt!), Number.POSITIVE_INFINITY);
   return Number.isFinite(next) ? Math.max(250, next - nowMs) : null;
 }
@@ -1320,6 +1325,8 @@ export interface WinFspStagedWriteInput {
   size: number;
   updatedAt?: number;
   wasRemote?: boolean;
+  /** False while any Windows writer still has this local stage open. */
+  readyToUpload?: boolean;
 }
 
 function validateWinFspRelativePath(relativePath: string): string {
@@ -1365,19 +1372,25 @@ export function enqueueWinFspStagedWrite(
   };
   const { uploadQueue, addManyToQueue, updateQueueItem } = useFileStore.getState();
   const existing = uploadQueue.find((item) => item.id === id);
+  const blockedUntilWinFspClose = write.readyToUpload === false;
 
   if (existing?.status === "uploading") {
-    // Do not mutate the bytes of the in-flight upload and then delete its
-    // checkpoint. Record the newer durable revision and run it immediately
-    // after this upload/index commit has settled.
-    if (sourceUpdatedAt > (existing.sourceUpdatedAt ?? 0)) {
+    // Do not mutate the bytes of an in-flight upload and then discard its
+    // checkpoint. A writable T: open blocks the next revision until the final
+    // Windows writer closes; the current transfer is allowed to settle and is
+    // then requeued with its durable checkpoint.
+    const newerRevision = sourceUpdatedAt > (existing.sourceUpdatedAt ?? 0);
+    const blockChanged = blockedUntilWinFspClose !== (existing.blockedUntilWinFspClose === true);
+    if (newerRevision || blockChanged) {
       updateQueueItem(id, {
         name,
         size: Math.floor(write.size),
         file,
         folderPath,
-        sourceUpdatedAt,
-        uploadAgainAfterCurrent: true,
+        sourceUpdatedAt: newerRevision ? sourceUpdatedAt : existing.sourceUpdatedAt,
+        uploadAgainAfterCurrent:
+          existing.uploadAgainAfterCurrent === true || newerRevision || blockedUntilWinFspClose,
+        blockedUntilWinFspClose,
         priority: "foreground",
         replaceExisting: true,
         winfspStageId: write.stageId,
@@ -1400,6 +1413,7 @@ export function enqueueWinFspStagedWrite(
       winfspStageId: write.stageId,
       sourceUpdatedAt,
       uploadAgainAfterCurrent: false,
+      blockedUntilWinFspClose,
     });
   } else {
     addManyToQueue([{
@@ -1415,6 +1429,7 @@ export function enqueueWinFspStagedWrite(
       winfspStageId: write.stageId,
       sourceUpdatedAt,
       uploadAgainAfterCurrent: false,
+      blockedUntilWinFspClose,
     }]);
   }
 
