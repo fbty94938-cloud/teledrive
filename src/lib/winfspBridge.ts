@@ -403,11 +403,19 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
       if (!request.stageId || !request.localPath || !Number.isFinite(request.size)) {
         throw new Error("T: write-back stage metadata is incomplete.");
       }
+      const channelId = await activeStorageChannelId();
+      // Persist the account/channel association before the stage can enter the
+      // retry queue. Startup recovery will only replay it into this channel.
+      await invoke("bind_winfsp_staged_write_channel", {
+        stageId: request.stageId,
+        channelId,
+      });
       const stage: WinFspStagedWriteInput = {
         stageId: request.stageId,
         relativePath: request.path,
         localPath: request.localPath,
         size: Math.max(0, Number(request.size)),
+        channelId,
       };
       // A stage can be renamed while its Windows handle is open. Remove any
       // previous in-memory key for this stable stage ID before installing its
