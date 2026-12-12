@@ -2111,20 +2111,20 @@ mod tests {
         migrate_staging_files(&roots.old, &roots.new).unwrap();
 
         let migrated_bytes = std::fs::read(roots.new.join(format!("{stage_id}.stage"))).unwrap();
-        assert_eq!(migrated_bytes, bytes);
+        assert_eq!(migrated_bytes.as_slice(), bytes);
         let migrated: WinFspStagedWrite = serde_json::from_slice(
             &std::fs::read(roots.new.join(format!("{stage_id}.json"))).unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            migrated.local_path,
-            roots.new.join(format!("{stage_id}.stage")).to_string_lossy()
-        );
+        let expected_local_path = roots
+            .new
+            .join(format!("{stage_id}.stage"))
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(migrated.local_path, expected_local_path);
         // The old folder remains intact until the new location is activated.
-        assert_eq!(
-            std::fs::read(roots.old.join(format!("{stage_id}.stage"))).unwrap(),
-            bytes
-        );
+        let original_bytes = std::fs::read(roots.old.join(format!("{stage_id}.stage"))).unwrap();
+        assert_eq!(original_bytes.as_slice(), bytes);
     }
 
     #[test]
@@ -2140,10 +2140,8 @@ mod tests {
         .unwrap();
 
         assert!(migrate_staging_files(&roots.old, &roots.new).is_err());
-        assert_eq!(
-            std::fs::read(roots.old.join(format!("{stage_id}.stage"))).unwrap(),
-            original
-        );
+        let original_bytes = std::fs::read(roots.old.join(format!("{stage_id}.stage"))).unwrap();
+        assert_eq!(original_bytes.as_slice(), original);
     }
 
     #[test]
