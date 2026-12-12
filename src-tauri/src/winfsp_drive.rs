@@ -274,6 +274,28 @@ mod windows_host {
             self.request_payload("rename", old_path, None, None, Some(new_path), None)
         }
 
+        pub fn request_delete(
+            &self,
+            path: &str,
+            staged: Option<&WinFspStagedWrite>,
+        ) -> winfsp::Result<Value> {
+            // A staged handle may have been renamed while it was open. Its
+            // durable record is authoritative for the final virtual path.
+            let target_path = staged.map(|record| record.relative_path.as_str()).unwrap_or(path);
+            self.request_payload("delete", target_path, None, None, None, staged)
+        }
+
+        pub fn report_writeback_error(&self, staged: &WinFspStagedWrite, message: String) {
+            let _ = self.app.emit(
+                "winfsp-writeback-error",
+                serde_json::json!({
+                    "stageId": staged.stage_id,
+                    "path": staged.relative_path,
+                    "error": message,
+                }),
+            );
+        }
+
         pub fn notify(&self, operation: &str, path: &str) {
             let request = WinFspRequest {
                 request_id: 0,
@@ -742,22 +764,42 @@ mod windows_host {
                     let _ = fs::remove_file(&staged.record.local_path);
                     let _ = fs::remove_file(self.stage_record_path(&staged.record.stage_id));
                 }
-                // Deletion is asynchronous: do not make Explorer wait for a
-                // Telegram index commit, but keep the backend operation logged.
-                self.broker.notify("delete", &context.path);
+                // set_delete() has already received an acknowledgement from the
+                // frontend after the catalog mutation committed. cleanup only
+                // releases the local write-back stage.
                 return;
             }
 
             if let Some(staged) = &context.staged {
-                if let Ok(updated) = self.refresh_stage_record(staged) {
-                    let _ = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&updated.local_path)
-                        .and_then(|file| file.sync_all());
-                    // Upload only after all Windows handles are cleaned up. A
-                    // Flush may happen while Explorer is still writing.
-                    let _ = self.broker.stage(&updated);
+                match self.refresh_stage_record(staged) {
+                    Ok(updated) => {
+                        let sync_result = OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&updated.local_path)
+                            .and_then(|file| file.sync_all());
+                        if let Err(error) = sync_result {
+                            self.broker.report_writeback_error(
+                                &updated,
+                                format!("Could not flush staged bytes: {error}"),
+                            );
+                            return;
+                        }
+                        // Upload only after all Windows handles are cleaned up. A
+                        // Flush may happen while Explorer is still writing. On
+                        // transport failure the durable stage is retained and
+                        // startup recovery will queue it again.
+                        if let Err(error) = self.broker.stage(&updated) {
+                            self.broker.report_writeback_error(
+                                &updated,
+                                format!("Could not enqueue staged write-back: {error:?}"),
+                            );
+                        }
+                    }
+                    Err(error) => self.broker.report_writeback_error(
+                        &staged.record,
+                        format!("Could not persist staged write-back metadata: {error:?}"),
+                    ),
                 }
             }
         }
@@ -944,6 +986,13 @@ mod windows_host {
             _file_name: &U16CStr,
             delete_file: bool,
         ) -> winfsp::Result<()> {
+            if delete_file {
+                // WinFsp must not report a successful delete until the shared
+                // frontend has committed the catalog tombstone (or safely
+                // discarded an uncommitted local-only stage).
+                self.broker
+                    .request_delete(&context.path, context.staged.as_ref().map(|value| &value.record))?;
+            }
             context.delete_pending.store(delete_file, Ordering::Release);
             Ok(())
         }
