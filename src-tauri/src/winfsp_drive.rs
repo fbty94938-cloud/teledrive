@@ -762,9 +762,8 @@ mod windows_host {
                     Ok(record) if valid_stage_id(&record.stage_id) => record,
                     _ => continue,
                 };
-                if !record.ready_for_upload {
-                    // A parallel opener may still be downloading this remote
-                    // file into staging. Never delete another live handle's stage.
+                if !record.materialization_complete {
+                    // Never enumerate a partial copy of the original remote file.
                     continue;
                 }
                 let relative = record.relative_path.replace('\\', "/");
@@ -860,9 +859,14 @@ mod windows_host {
                     Ok(record) => record,
                     Err(_) => continue,
                 };
-                if !record.ready_for_upload {
-                    // A different open handle may still be materializing this file.
-                    // Leave its durable record and bytes untouched.
+                if !record.materialization_complete {
+                    if record.writer_pid == Some(std::process::id()) {
+                        return Err(FspError::NTSTATUS(STATUS_SHARING_VIOLATION_I32));
+                    }
+                    // The previous process stopped during initial materialization.
+                    // Discard only this partial cache; the cloud original remains safe.
+                    let _ = fs::remove_file(self.stage_data_path(&record.stage_id));
+                    let _ = fs::remove_file(self.stage_record_path(&record.stage_id));
                     continue;
                 }
                 if record.relative_path.eq_ignore_ascii_case(relative_path)
