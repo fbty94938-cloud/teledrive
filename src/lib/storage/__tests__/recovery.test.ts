@@ -15,6 +15,7 @@ const h = vi.hoisted(() => ({ client: null as any }));
 
 vi.mock("../../telegram/client", () => ({
   getClient: () => h.client,
+  getReadyClient: async () => h.client,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({

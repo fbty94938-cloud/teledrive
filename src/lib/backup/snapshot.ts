@@ -18,7 +18,7 @@
  */
 import { Api } from "telegram";
 import { logger } from "@/lib/logger";
-import { getClient } from "../telegram/client";
+import { getReadyTelegramClient } from "../telegram/readyClient";
 import { resolveChannelInputPeer } from "../storage/metadataStore";
 import { stableTelegramRandomId, withTelegramChannelRequest } from "../telegram/channelRequest";
 import { withTelegramRetry } from "../telegram/rateLimit";
@@ -83,7 +83,7 @@ export async function takeSnapshot(
   try {
     messageId = await withTelegramRetry(
       async () => {
-        const client = getClient();
+        const client = await getReadyTelegramClient();
         const peer = await resolveChannelInputPeer(channelId);
         const body =
           `${SNAPSHOT_PREFIX}\n` + JSON.stringify(snapshotPayload, null, 2);

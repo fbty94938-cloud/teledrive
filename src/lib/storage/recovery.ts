@@ -9,7 +9,7 @@
 
 import { Api } from "telegram";
 import { logger } from "@/lib/logger";
-import { getClient } from "../telegram/client";
+import { getReadyTelegramClient } from "../telegram/readyClient";
 import {
   reconstructMissingFolders,
   resolveChannelInputPeer,
@@ -270,7 +270,7 @@ export async function scanIndexHistory(
     };
   }
 
-  const client = getClient();
+  const client = await getReadyTelegramClient();
   const peer = await resolveChannelInputPeer(channelId);
   const started = Date.now();
 
@@ -515,7 +515,7 @@ export async function verifyExistingMessages(
   channelId: string,
   files: TeleFile[]
 ): Promise<{ live: TeleFile[]; missing: TeleFile[] }> {
-  const client = getClient();
+  const client = await getReadyTelegramClient();
   const peer = await resolveChannelInputPeer(channelId);
   const ids = [...new Set(files.flatMap((f) => getFileMessageIds(f)))];
   const found = await fetchMessagesByIds(channelId, client, peer, ids);

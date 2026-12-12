@@ -8,6 +8,7 @@ const { fakeHolder } = vi.hoisted(() => ({
 
 vi.mock("../../telegram/client", () => ({
   getClient: () => fakeHolder.client,
+  getReadyClient: vi.fn(async () => fakeHolder.client),
   ensureConnected: vi.fn(async () => fakeHolder.client),
 }));
 

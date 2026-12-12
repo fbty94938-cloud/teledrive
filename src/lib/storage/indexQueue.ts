@@ -210,6 +210,141 @@ interface KnownIndex {
   hasManifest: boolean;
 }
 
+/**
+ * Durable description of one structural catalog transaction.
+ *
+ * The queue's pending-index cache already persists the full file snapshot.
+ * This small journal pins the epoch timestamp and acknowledged Telegram IDs,
+ * so retries and cold-start replays resume the SAME copy-on-write operation.
+ */
+interface IndexCommitJournal {
+  channelId: string;
+  transactionId: string;
+  snapshotFingerprint: string;
+  baseIds: number[];
+  baseEpoch: number;
+  totalChunks: number;
+  savedAt: number;
+  manifestOmitted: boolean;
+  chunkIds: Record<string, number>;
+}
+
+const INDEX_COMMIT_JOURNAL_PREFIX = "teledrive_index_commit:";
+const indexCommitJournalMemory = new Map<string, IndexCommitJournal>();
+
+function indexCommitJournalKey(channelId: string): string {
+  return INDEX_COMMIT_JOURNAL_PREFIX + canonicalChannelId(channelId);
+}
+
+function readIndexCommitJournal(channelId: string): IndexCommitJournal | null {
+  const key = indexCommitJournalKey(channelId);
+  let raw: string | null = null;
+  try {
+    if (typeof localStorage !== "undefined") raw = localStorage.getItem(key);
+  } catch {
+    // Fall back to this process' copy when browser storage is unavailable.
+  }
+  if (!raw) return indexCommitJournalMemory.get(key) ?? null;
+
+  try {
+    const value = JSON.parse(raw) as Partial<IndexCommitJournal>;
+    if (
+      value.channelId !== canonicalChannelId(channelId) ||
+      typeof value.transactionId !== "string" ||
+      value.transactionId.length < 8 ||
+      typeof value.snapshotFingerprint !== "string" ||
+      !/^\d+:[0-9a-f]{16}$/.test(value.snapshotFingerprint) ||
+      !Array.isArray(value.baseIds) ||
+      !value.baseIds.every((id) => Number.isSafeInteger(id) && id > 0) ||
+      !Number.isSafeInteger(value.baseEpoch) ||
+      (value.baseEpoch ?? -1) < 0 ||
+      !Number.isSafeInteger(value.totalChunks) ||
+      (value.totalChunks ?? 0) < 1 ||
+      !Number.isSafeInteger(value.savedAt) ||
+      (value.savedAt ?? 0) <= (value.baseEpoch ?? 0) ||
+      typeof value.manifestOmitted !== "boolean" ||
+      !value.chunkIds ||
+      typeof value.chunkIds !== "object" ||
+      Array.isArray(value.chunkIds)
+    ) {
+      return null;
+    }
+
+    const chunkIds: Record<string, number> = {};
+    for (const [index, id] of Object.entries(value.chunkIds)) {
+      if (
+        !/^\d+$/.test(index) ||
+        Number(index) >= value.totalChunks! ||
+        !Number.isSafeInteger(id) ||
+        id <= 0
+      ) {
+        return null;
+      }
+      chunkIds[index] = id;
+    }
+    const journal: IndexCommitJournal = {
+      channelId: canonicalChannelId(channelId),
+      transactionId: value.transactionId,
+      snapshotFingerprint: value.snapshotFingerprint,
+      baseIds: [...value.baseIds],
+      baseEpoch: value.baseEpoch!,
+      totalChunks: value.totalChunks!,
+      savedAt: value.savedAt!,
+      manifestOmitted: value.manifestOmitted,
+      chunkIds,
+    };
+    indexCommitJournalMemory.set(key, journal);
+    return journal;
+  } catch {
+    return null;
+  }
+}
+
+function writeIndexCommitJournal(journal: IndexCommitJournal): void {
+  const key = indexCommitJournalKey(journal.channelId);
+  indexCommitJournalMemory.set(key, journal);
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(key, JSON.stringify(journal));
+    }
+  } catch {
+    // The in-memory journal still prevents duplicate generations in this run.
+  }
+}
+
+function clearIndexCommitJournal(channelId: string, transactionId?: string): void {
+  const key = indexCommitJournalKey(channelId);
+  const current = readIndexCommitJournal(channelId);
+  if (transactionId && current?.transactionId !== transactionId) return;
+  indexCommitJournalMemory.delete(key);
+  try {
+    if (typeof localStorage !== "undefined") localStorage.removeItem(key);
+  } catch {
+    // Best effort; an old journal is harmless once its snapshot is committed.
+  }
+}
+
+/** Test seam: clear the durable transaction journal without touching user data. */
+export function resetIndexCommitJournalForTests(channelId?: string): void {
+  if (channelId) {
+    clearIndexCommitJournal(channelId);
+    return;
+  }
+  for (const key of indexCommitJournalMemory.keys()) {
+    try {
+      if (typeof localStorage !== "undefined") localStorage.removeItem(key);
+    } catch {
+      // Best effort in tests.
+    }
+  }
+  indexCommitJournalMemory.clear();
+}
+
+/** Simulates a cold process while retaining the persisted localStorage journal. */
+export function dropIndexCommitJournalMemoryForTests(): void {
+  indexCommitJournalMemory.clear();
+}
+
 class ChannelQueue {
   private pending: QueueEntry | null = null;
   private retryingEntry: QueueEntry | null = null;
@@ -380,6 +515,77 @@ class ChannelQueue {
 
   private commit(state: TeleFile[]): Promise<void> {
     return this.commitOverride ? this.commitOverride(state) : this.commitOnce(state);
+  }
+
+  private getOrCreateCommitJournal(
+    state: TeleFile[],
+    cache: KnownIndex | null,
+    totalChunks: number,
+    manifestOmitted: boolean,
+  ): IndexCommitJournal {
+    const channelId = canonicalChannelId(this.channelId);
+    const snapshotFingerprint = fingerprintPendingFiles(state);
+    const baseIds = cache ? [...cache.ids] : [];
+    const baseEpoch = cache?.epoch ?? 0;
+    const existing = readIndexCommitJournal(channelId);
+    const sameBase =
+      existing?.baseEpoch === baseEpoch &&
+      existing.baseIds.length === baseIds.length &&
+      existing.baseIds.every((id, index) => id === baseIds[index]);
+    if (
+      existing &&
+      existing.snapshotFingerprint === snapshotFingerprint &&
+      sameBase &&
+      existing.totalChunks === totalChunks &&
+      existing.manifestOmitted === manifestOmitted
+    ) {
+      return existing;
+    }
+
+    const transactionId = [
+      snapshotFingerprint,
+      baseEpoch.toString(36),
+      baseIds.join("."),
+      totalChunks.toString(36),
+      manifestOmitted ? "cow" : "manifest",
+      Date.now().toString(36),
+    ].join(":");
+    const journal: IndexCommitJournal = {
+      channelId,
+      transactionId,
+      snapshotFingerprint,
+      baseIds,
+      baseEpoch,
+      totalChunks,
+      savedAt: Math.max(Date.now(), baseEpoch + 1),
+      manifestOmitted,
+      chunkIds: {},
+    };
+    writeIndexCommitJournal(journal);
+    void this.log(
+      `INDEX_TRANSACTION_BEGIN id=${transactionId.slice(0, 48)} chunks=${totalChunks} files=${state.length} savedAt=${journal.savedAt}`
+    ).catch(() => {});
+    return journal;
+  }
+
+  private recordCommitChunk(
+    journal: IndexCommitJournal,
+    chunkIndex: number,
+    messageId: number,
+  ): void {
+    journal.chunkIds[String(chunkIndex)] = messageId;
+    writeIndexCommitJournal(journal);
+  }
+
+  private clearCommitJournal(journal: IndexCommitJournal): void {
+    clearIndexCommitJournal(this.channelId, journal.transactionId);
+  }
+
+  private clearCommittedJournalForState(state: TeleFile[]): void {
+    const journal = readIndexCommitJournal(this.channelId);
+    if (journal?.snapshotFingerprint === fingerprintPendingFiles(state)) {
+      clearIndexCommitJournal(this.channelId, journal.transactionId);
+    }
   }
 
   private queueDurabilitySnapshot(state: TeleFile[], recordPending: boolean): void {
@@ -863,12 +1069,17 @@ class ChannelQueue {
     const nextSavedAt = Math.max(Date.now(), (cache?.epoch ?? 0) + 1);
 
     if (!cache) {
+      const journal = this.getOrCreateCommitJournal(
+        state,
+        null,
+        totalChunks,
+        manifestOmitted,
+      );
       await this.sendAllNew(
         client,
         peer,
         chunks,
-        nextSavedAt,
-        manifestOmitted,
+        journal,
         state.length,
         this.recoveryOld
       );
@@ -880,7 +1091,13 @@ class ChannelQueue {
     const changed = this.changedChunks(cache, chunks);
 
     // Nothing changed and a manifest is already present: no write needed.
-    if (sameCount && changed.length === 0 && cache.hasManifest) return;
+    if (sameCount && changed.length === 0 && cache.hasManifest) {
+      // A previous process may have crashed after chunk zero committed but
+      // before its journal was removed. Discovery proves this snapshot is
+      // already live, so retire that completed transaction.
+      this.clearCommittedJournalForState(state);
+      return;
+    }
 
     // Fast path: exactly one changed chunk, stable count, manifest present.
     if (sameCount && cache.hasManifest && !manifestOmitted) {
@@ -910,6 +1127,7 @@ class ChannelQueue {
           cache.savedAt[i] = nextSavedAt;
           cache.epoch = Math.max(cache.epoch, nextSavedAt);
           await this.log(`INDEX_COMMIT_FAST chunk=${i} files=${state.length}`);
+          this.clearCommittedJournalForState(state);
           return;
         }
         // Manifest unexpectedly no longer fits: fall through to COW.
@@ -969,12 +1187,17 @@ class ChannelQueue {
       // Manifest cannot fit: full COW without a manifest (below).
     }
 
+    const journal = this.getOrCreateCommitJournal(
+      state,
+      cache,
+      totalChunks,
+      manifestOmitted,
+    );
     await this.structuralCommit(
       client,
       peer,
       chunks,
-      nextSavedAt,
-      manifestOmitted,
+      journal,
       state.length
     );
   }
@@ -1024,12 +1247,13 @@ class ChannelQueue {
     client: any,
     peer: any,
     chunks: TeleFile[][],
-    savedAt: number,
-    manifestOmitted: boolean,
+    journal: IndexCommitJournal,
     fileCount: number
   ): Promise<void> {
+    const savedAt = journal.savedAt;
+    const manifestOmitted = journal.manifestOmitted;
     await this.log(
-      `INDEX_COMMIT_STRUCTURAL chunks=${chunks.length} files=${fileCount} manifest=${manifestOmitted ? 0 : 1}`
+      `INDEX_COMMIT_STRUCTURAL chunks=${chunks.length} files=${fileCount} manifest=${manifestOmitted ? 0 : 1} transaction=${journal.transactionId.slice(0, 32)}`
     );
     const cache = this.known;
     if (!cache) {
@@ -1037,8 +1261,7 @@ class ChannelQueue {
         client,
         peer,
         chunks,
-        savedAt,
-        manifestOmitted,
+        journal,
         fileCount,
         null
       );
@@ -1054,8 +1277,7 @@ class ChannelQueue {
         client,
         peer,
         chunks,
-        savedAt,
-        true,
+        journal,
         fileCount,
         cache
       );
@@ -1084,9 +1306,21 @@ class ChannelQueue {
       const text = serializeChunk(
         chunkPayload(chunks[i], i, totalChunks, savedAt)
       );
+      const journalMessageId = journal.chunkIds[String(i)];
+      if (journalMessageId) {
+        // A previous attempt already received this Telegram message ID.
+        // Reuse the acknowledged chunk rather than creating another orphan.
+        ids.push(journalMessageId);
+        orphans.push(journalMessageId);
+        texts[i] = text;
+        savedAts[i] = savedAt;
+        await this.log(`INDEX_TRANSACTION_RESUME_CHUNK index=${i} id=${journalMessageId}`);
+        continue;
+      }
       await sleep(CHUNK_SEND_DELAY_MS);
       try {
-        const id = await this.sendChunk(client, peer, text, `new chunk ${i}`);
+        const id = await this.sendChunk(client, peer, text, `new chunk ${i}`, journal, i);
+        this.recordCommitChunk(journal, i, id);
         ids.push(id);
         orphans.push(id);
         texts[i] = text;
@@ -1106,8 +1340,7 @@ class ChannelQueue {
         client,
         peer,
         chunks,
-        savedAt,
-        true,
+        journal,
         fileCount,
         cache
       );
@@ -1140,6 +1373,7 @@ class ChannelQueue {
       hasManifest: true,
     };
     this.deleteUnreferenced(client, peer, oldIds, ids);
+    this.clearCommitJournal(journal);
     await this.log(
       `INDEX_COMMIT_STRUCTURAL_OK chunks=${totalChunks} files=${fileCount} new=${orphans.length}`
     );
@@ -1154,12 +1388,13 @@ class ChannelQueue {
     client: any,
     peer: any,
     chunks: TeleFile[][],
-    savedAt: number,
-    manifestOmitted: boolean,
+    journal: IndexCommitJournal,
     fileCount: number,
     old: KnownIndex | null
   ): Promise<void> {
     const totalChunks = chunks.length;
+    const savedAt = journal.savedAt;
+    const manifestOmitted = journal.manifestOmitted;
     const ids: number[] = Array.from({ length: totalChunks }, () => 0);
     const texts: string[] = Array.from({ length: totalChunks });
     const savedAts: number[] = Array.from({ length: totalChunks }, () => savedAt);
@@ -1169,9 +1404,18 @@ class ChannelQueue {
       const text = serializeChunk(
         chunkPayload(chunks[i], i, totalChunks, savedAt)
       );
+      const journalMessageId = journal.chunkIds[String(i)];
+      if (journalMessageId) {
+        ids[i] = journalMessageId;
+        texts[i] = text;
+        orphans.push(journalMessageId);
+        await this.log(`INDEX_TRANSACTION_RESUME_CHUNK index=${i} id=${journalMessageId}`);
+        continue;
+      }
       if (i > 1) await sleep(CHUNK_SEND_DELAY_MS);
       try {
-        const id = await this.sendChunk(client, peer, text, `chunk ${i}`);
+        const id = await this.sendChunk(client, peer, text, `chunk ${i}`, journal, i);
+        this.recordCommitChunk(journal, i, id);
         ids[i] = id;
         texts[i] = text;
         orphans.push(id);
@@ -1197,13 +1441,21 @@ class ChannelQueue {
       }
     }
 
-    if (totalChunks > 1) await sleep(CHUNK_SEND_DELAY_MS);
-    try {
-      ids[0] = await this.sendChunk(client, peer, zeroText, "chunk 0");
+    const existingZeroId = journal.chunkIds["0"];
+    if (existingZeroId) {
+      ids[0] = existingZeroId;
       texts[0] = zeroText;
-    } catch (err) {
-      await this.logOrphans(orphans);
-      throw err;
+      await this.log(`INDEX_TRANSACTION_RESUME_CHUNK index=0 id=${existingZeroId}`);
+    } else {
+      if (totalChunks > 1) await sleep(CHUNK_SEND_DELAY_MS);
+      try {
+        ids[0] = await this.sendChunk(client, peer, zeroText, "chunk 0", journal, 0);
+        this.recordCommitChunk(journal, 0, ids[0]);
+        texts[0] = zeroText;
+      } catch (err) {
+        await this.logOrphans(orphans);
+        throw err;
+      }
     }
 
     this.known = {
@@ -1216,6 +1468,7 @@ class ChannelQueue {
     this.pinChunk(client, peer, ids[0]);
     if (old) this.deleteUnreferenced(client, peer, old.ids, ids);
     this.recoveryOld = null;
+    this.clearCommitJournal(journal);
     await this.log(
       `INDEX_COMMIT_COW_OK chunks=${totalChunks} files=${fileCount} manifest=${hasManifest ? 1 : 0}`
     );
@@ -1314,14 +1567,19 @@ class ChannelQueue {
     client: any,
     peer: any,
     text: string,
-    label: string
+    label: string,
+    journal: IndexCommitJournal,
+    chunkIndex: number,
   ): Promise<number> {
-    // Reuse this exact request and random_id when a server commit succeeds but
-    // the acknowledgement is lost. Telegram deduplicates a repeated random_id.
+    // Bind Telegram's idempotency key to the durable transaction/chunk, not
+    // an attempt-local timestamp. This also survives a lost response/restart.
     const request = new Api.messages.SendMessage({
       peer,
       message: text,
-      randomId: stableTelegramRandomId(this.channelId, text),
+      randomId: stableTelegramRandomId(
+        this.channelId,
+        `teledrive-index:${journal.transactionId}:chunk:${chunkIndex}`
+      ),
       noWebpage: true,
     });
     const updates = await this.rpc(

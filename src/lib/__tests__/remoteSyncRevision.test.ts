@@ -11,7 +11,10 @@ const h = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("../telegram/client", () => ({ getClient: () => h.client }));
+vi.mock("../telegram/client", () => ({
+  getClient: () => h.client,
+  getReadyClient: vi.fn(async () => h.client),
+}));
 
 const CHANNEL = "chan_revision";
 
