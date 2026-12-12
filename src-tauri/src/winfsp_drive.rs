@@ -612,7 +612,7 @@ mod windows_host {
                                 .relative_path
                                 .replace('\\', "/")
                                 .trim_matches('/')
-                                .to_ascii_lowercase()
+                                .to_ascii_lowercase(),
                         );
                     }
                 }
@@ -769,7 +769,13 @@ mod windows_host {
                 updated_at: now,
                 was_remote,
             };
-            self.persist_stage_record(&record)?;
+            if let Err(error) = self.persist_stage_record(&record) {
+                let _ = fs::remove_file(&staged_path);
+                let _ = fs::remove_file(
+                    self.staging_root.join(format!("{}.json.tmp", record.stage_id)),
+                );
+                return Err(error);
+            }
             Ok(StagedFile { record })
         }
 
@@ -814,39 +820,73 @@ mod windows_host {
         }
 
         fn stage_existing(&self, relative_path: &str, size: u64) -> winfsp::Result<StagedFile> {
-            let staged = self.create_stage(relative_path, true)?;
-            let path = Path::new(&staged.record.local_path);
-            let mut output = OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(path)
-                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            let mut offset = 0u64;
-            while offset < size {
-                let length = (size - offset).min(READ_CHUNK_BYTES as u64) as u32;
-                let response =
-                    self.broker
-                        .request("read", relative_path, Some(offset), Some(length))?;
-                let encoded = response
-                    .get("dataBase64")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-                let bytes = BASE64
-                    .decode(encoded)
-                    .map_err(|_| FspError::NTSTATUS(0xC000003Eu32 as i32))?;
-                if bytes.is_empty() {
-                    return Err(FspError::NTSTATUS(0xC00000E5u32 as i32));
-                }
-                output
-                    .write_all(&bytes)
+            // Stage remote bytes privately first. Do not publish a JSON sidecar
+            // until the full file has been downloaded and durably flushed, or
+            // a retry after a network interruption could mistake a partial
+            // local copy for a complete writable file.
+            let stage_id = Self::make_stage_id();
+            let staged_path = self.stage_data_path(&stage_id);
+            let result = (|| {
+                let mut output = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&staged_path)
                     .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-                offset += bytes.len() as u64;
+
+                let mut offset = 0u64;
+                while offset < size {
+                    let length = (size - offset).min(READ_CHUNK_BYTES as u64) as u32;
+                    let response = self
+                        .broker
+                        .request("read", relative_path, Some(offset), Some(length))?;
+                    let encoded = response
+                        .get("dataBase64")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+                    let bytes = BASE64
+                        .decode(encoded)
+                        .map_err(|_| FspError::NTSTATUS(0xC000003Eu32 as i32))?;
+                    if bytes.is_empty() || bytes.len() != length as usize {
+                        return Err(FspError::NTSTATUS(0xC00000E5u32 as i32));
+                    }
+                    output
+                        .write_all(&bytes)
+                        .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+                    offset += bytes.len() as u64;
+                }
+
+                output
+                    .set_len(size)
+                    .and_then(|_| output.sync_all())
+                    .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let record = WinFspStagedWrite {
+                    stage_id: stage_id.clone(),
+                    relative_path: relative_path.to_string(),
+                    local_path: staged_path.to_string_lossy().into_owned(),
+                    size,
+                    updated_at: now,
+                    was_remote: true,
+                };
+                self.persist_stage_record(&record)?;
+                Ok(StagedFile { record })
+            })();
+
+            if result.is_err() {
+                // A failed copy has no committed sidecar and is not resumable.
+                // Delete its incomplete bytes; the remote original is untouched.
+                let _ = fs::remove_file(&staged_path);
+                let _ = fs::remove_file(self.stage_record_path(&stage_id));
+                let _ = fs::remove_file(
+                    self.staging_root.join(format!("{stage_id}.json.tmp")),
+                );
             }
-            output
-                .set_len(size)
-                .and_then(|_| output.sync_all())
-                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            Ok(staged)
+            result
         }
 
         fn current_path(&self, context: &RemoteHandle) -> String {
