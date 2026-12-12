@@ -737,6 +737,24 @@ export async function recoverPendingWinFspOperations(): Promise<number> {
   return recovered;
 }
 
+/** Recover durable local writes left by a previous process. The native
+ * side marks only those stages whose old Windows write handles cannot exist
+ * anymore; the regular upload queue then resumes them after journal replay. */
+export async function recoverWinFspInterruptedStages(): Promise<number> {
+  const recovered = await invoke<WinFspStagedWriteInput[]>(
+    "recover_winfsp_interrupted_stages",
+  );
+  for (const staged of recovered) {
+    pendingStagesByPath.set(pathKey(catalogPath(staged.relativePath)), staged);
+  }
+  if (recovered.length > 0) {
+    await invoke("log_vault_state", {
+      state: `WINFSP_INTERRUPTED_STAGES_RECOVERED count=${recovered.length}`,
+    }).catch(() => {});
+  }
+  return recovered.length;
+}
+
 let requestListenerPromise: Promise<() => void> | null = null;
 
 export function listenForWinFspRequests(): Promise<() => void> {
