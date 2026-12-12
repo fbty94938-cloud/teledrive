@@ -30,6 +30,7 @@ interface WinFspRequest {
   localPath?: string;
   size?: number;
   newPath?: string;
+  replaceIfExists?: boolean;
 }
 
 interface WinFspEntry {
@@ -102,7 +103,11 @@ async function scheduleCatalogSnapshot(files: TeleFile[], channelId: string): Pr
   await enqueueSave(channelId, files);
 }
 
-async function renameCatalogPath(oldRelativePath: string, newRelativePath: string): Promise<void> {
+async function renameCatalogPath(
+  oldRelativePath: string,
+  newRelativePath: string,
+  replaceIfExists: boolean,
+): Promise<void> {
   const state = useFileStore.getState();
   if (state.indexLoadState !== "ready" || !state.bootstrapComplete) {
     throw new Error("TeleDrive index is not ready for rename.");
@@ -112,6 +117,7 @@ async function renameCatalogPath(oldRelativePath: string, newRelativePath: strin
   if (oldPath === "/" || newPath === "/") throw new Error("Renaming the drive root is not allowed.");
   const oldKey = pathKey(oldPath);
   const newKey = pathKey(newPath);
+  if (oldKey === newKey) return;
   const source = state.files.find((file) =>
     pathKey(normalizeFolderFullPath(file.folderPath, file.name)) === oldKey && !file.trashed
   );
@@ -126,7 +132,6 @@ async function renameCatalogPath(oldRelativePath: string, newRelativePath: strin
     const key = pathKey(normalizeFolderFullPath(file.folderPath, file.name));
     return key === oldKey || (isDirectory && key.startsWith(sourcePrefix));
   });
-  const replaceIfExists = false;
   if (destinationExists && !replaceIfExists) {
     throw new Error("destination already exists");
   }
@@ -442,7 +447,7 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
       return { created: true };
     case "rename":
       if (!request.newPath) throw new Error("T: rename destination is missing.");
-      await renameCatalogPath(request.path, request.newPath);
+      await renameCatalogPath(request.path, request.newPath, request.replaceIfExists === true);
       return { renamed: true };
     case "delete": {
       if (request.stageId) {
