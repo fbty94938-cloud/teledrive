@@ -512,6 +512,77 @@ class ChannelQueue {
     return this.commitOverride ? this.commitOverride(state) : this.commitOnce(state);
   }
 
+  private getOrCreateCommitJournal(
+    state: TeleFile[],
+    cache: KnownIndex | null,
+    totalChunks: number,
+    manifestOmitted: boolean,
+  ): IndexCommitJournal {
+    const channelId = canonicalChannelId(this.channelId);
+    const snapshotFingerprint = fingerprintPendingFiles(state);
+    const baseIds = cache ? [...cache.ids] : [];
+    const baseEpoch = cache?.epoch ?? 0;
+    const existing = readIndexCommitJournal(channelId);
+    const sameBase =
+      existing?.baseEpoch === baseEpoch &&
+      existing.baseIds.length === baseIds.length &&
+      existing.baseIds.every((id, index) => id === baseIds[index]);
+    if (
+      existing &&
+      existing.snapshotFingerprint === snapshotFingerprint &&
+      sameBase &&
+      existing.totalChunks === totalChunks &&
+      existing.manifestOmitted === manifestOmitted
+    ) {
+      return existing;
+    }
+
+    const transactionId = [
+      snapshotFingerprint,
+      baseEpoch.toString(36),
+      baseIds.join("."),
+      totalChunks.toString(36),
+      manifestOmitted ? "cow" : "manifest",
+      Date.now().toString(36),
+    ].join(":");
+    const journal: IndexCommitJournal = {
+      channelId,
+      transactionId,
+      snapshotFingerprint,
+      baseIds,
+      baseEpoch,
+      totalChunks,
+      savedAt: Math.max(Date.now(), baseEpoch + 1),
+      manifestOmitted,
+      chunkIds: {},
+    };
+    writeIndexCommitJournal(journal);
+    void this.log(
+      `INDEX_TRANSACTION_BEGIN id=${transactionId.slice(0, 48)} chunks=${totalChunks} files=${state.length} savedAt=${journal.savedAt}`
+    ).catch(() => {});
+    return journal;
+  }
+
+  private recordCommitChunk(
+    journal: IndexCommitJournal,
+    chunkIndex: number,
+    messageId: number,
+  ): void {
+    journal.chunkIds[String(chunkIndex)] = messageId;
+    writeIndexCommitJournal(journal);
+  }
+
+  private clearCommitJournal(journal: IndexCommitJournal): void {
+    clearIndexCommitJournal(this.channelId, journal.transactionId);
+  }
+
+  private clearCommittedJournalForState(state: TeleFile[]): void {
+    const journal = readIndexCommitJournal(this.channelId);
+    if (journal?.snapshotFingerprint === fingerprintPendingFiles(state)) {
+      clearIndexCommitJournal(this.channelId, journal.transactionId);
+    }
+  }
+
   private queueDurabilitySnapshot(state: TeleFile[], recordPending: boolean): void {
     if (!recordPending) return;
     const markerWritten = writePendingMarker({
@@ -993,12 +1064,17 @@ class ChannelQueue {
     const nextSavedAt = Math.max(Date.now(), (cache?.epoch ?? 0) + 1);
 
     if (!cache) {
+      const journal = this.getOrCreateCommitJournal(
+        state,
+        null,
+        totalChunks,
+        manifestOmitted,
+      );
       await this.sendAllNew(
         client,
         peer,
         chunks,
-        nextSavedAt,
-        manifestOmitted,
+        journal,
         state.length,
         this.recoveryOld
       );
@@ -1010,7 +1086,13 @@ class ChannelQueue {
     const changed = this.changedChunks(cache, chunks);
 
     // Nothing changed and a manifest is already present: no write needed.
-    if (sameCount && changed.length === 0 && cache.hasManifest) return;
+    if (sameCount && changed.length === 0 && cache.hasManifest) {
+      // A previous process may have crashed after chunk zero committed but
+      // before its journal was removed. Discovery proves this snapshot is
+      // already live, so retire that completed transaction.
+      this.clearCommittedJournalForState(state);
+      return;
+    }
 
     // Fast path: exactly one changed chunk, stable count, manifest present.
     if (sameCount && cache.hasManifest && !manifestOmitted) {
@@ -1040,6 +1122,7 @@ class ChannelQueue {
           cache.savedAt[i] = nextSavedAt;
           cache.epoch = Math.max(cache.epoch, nextSavedAt);
           await this.log(`INDEX_COMMIT_FAST chunk=${i} files=${state.length}`);
+          this.clearCommittedJournalForState(state);
           return;
         }
         // Manifest unexpectedly no longer fits: fall through to COW.
@@ -1099,12 +1182,17 @@ class ChannelQueue {
       // Manifest cannot fit: full COW without a manifest (below).
     }
 
+    const journal = this.getOrCreateCommitJournal(
+      state,
+      cache,
+      totalChunks,
+      manifestOmitted,
+    );
     await this.structuralCommit(
       client,
       peer,
       chunks,
-      nextSavedAt,
-      manifestOmitted,
+      journal,
       state.length
     );
   }
