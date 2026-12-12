@@ -77,9 +77,7 @@ fn valid_stage_id(stage_id: &str) -> bool {
 }
 
 #[tauri::command]
-pub fn list_winfsp_pending_writes(
-    app: tauri::AppHandle,
-) -> Result<Vec<WinFspStagedWrite>, String> {
+pub fn list_winfsp_pending_writes(app: tauri::AppHandle) -> Result<Vec<WinFspStagedWrite>, String> {
     let root = application_staging_root(&app)?;
     let mut pending = Vec::new();
     for entry in std::fs::read_dir(&root)
@@ -123,10 +121,7 @@ pub fn list_winfsp_pending_writes(
 }
 
 #[tauri::command]
-pub fn complete_winfsp_staged_write(
-    app: tauri::AppHandle,
-    stage_id: String,
-) -> Result<(), String> {
+pub fn complete_winfsp_staged_write(app: tauri::AppHandle, stage_id: String) -> Result<(), String> {
     if !valid_stage_id(&stage_id) {
         return Err("Invalid T: staging identifier".to_string());
     }
@@ -174,8 +169,8 @@ mod windows_host {
     const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
     const STATUS_ACCESS_DENIED_I32: i32 = STATUS_ACCESS_DENIED.0;
     const READ_CHUNK_BYTES: usize = 512 * 1024;
-    const WRITE_ACCESS_MASK: u32 = 0x0000_0002 | 0x0000_0004 | 0x0000_0100
-        | 0x4000_0000 | 0x1000_0000;
+    const WRITE_ACCESS_MASK: u32 =
+        0x0000_0002 | 0x0000_0004 | 0x0000_0100 | 0x4000_0000 | 0x1000_0000;
     static NEXT_STAGE_ID: AtomicU64 = AtomicU64::new(1);
 
     type PendingResponse = Result<Value, String>;
@@ -302,7 +297,15 @@ mod windows_host {
         }
 
         pub fn stage(&self, staged: &WinFspStagedWrite) -> winfsp::Result<Value> {
-            self.request_payload("stage", &staged.relative_path, None, None, None, false, Some(staged))
+            self.request_payload(
+                "stage",
+                &staged.relative_path,
+                None,
+                None,
+                None,
+                false,
+                Some(staged),
+            )
         }
 
         pub fn respond(
@@ -420,7 +423,10 @@ mod windows_host {
             Ok(StagedFile { record })
         }
 
-        fn staged_children(&self, parent_relative_path: &str) -> winfsp::Result<Vec<(String, u64)>> {
+        fn staged_children(
+            &self,
+            parent_relative_path: &str,
+        ) -> winfsp::Result<Vec<(String, u64)>> {
             let parent = parent_relative_path
                 .replace('\\', "/")
                 .trim_matches('/')
@@ -465,7 +471,10 @@ mod windows_host {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis();
-            format!("stage-{epoch}-{}", NEXT_STAGE_ID.fetch_add(1, Ordering::Relaxed))
+            format!(
+                "stage-{epoch}-{}",
+                NEXT_STAGE_ID.fetch_add(1, Ordering::Relaxed)
+            )
         }
 
         fn stage_record_path(&self, stage_id: &str) -> PathBuf {
@@ -478,9 +487,11 @@ mod windows_host {
 
         fn persist_stage_record(&self, record: &WinFspStagedWrite) -> winfsp::Result<()> {
             let target = self.stage_record_path(&record.stage_id);
-            let temp = self.staging_root.join(format!("{}.json.tmp", record.stage_id));
-            let bytes = serde_json::to_vec(record)
-                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+            let temp = self
+                .staging_root
+                .join(format!("{}.json.tmp", record.stage_id));
+            let bytes =
+                serde_json::to_vec(record).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
             fs::write(&temp, bytes).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
             fs::rename(&temp, &target).map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
             Ok(())
@@ -537,7 +548,9 @@ mod windows_host {
                     found = Some(StagedFile {
                         record: WinFspStagedWrite {
                             local_path: staged_path.to_string_lossy().into_owned(),
-                            size: fs::metadata(&staged_path).map(|m| m.len()).unwrap_or(record.size),
+                            size: fs::metadata(&staged_path)
+                                .map(|m| m.len())
+                                .unwrap_or(record.size),
                             ..record
                         },
                     });
@@ -557,7 +570,9 @@ mod windows_host {
             let mut offset = 0u64;
             while offset < size {
                 let length = (size - offset).min(READ_CHUNK_BYTES as u64) as u32;
-                let response = self.broker.request("read", relative_path, Some(offset), Some(length))?;
+                let response =
+                    self.broker
+                        .request("read", relative_path, Some(offset), Some(length))?;
                 let encoded = response
                     .get("dataBase64")
                     .and_then(Value::as_str)
@@ -607,11 +622,7 @@ mod windows_host {
             Ok(base)
         }
 
-        fn read_staged(
-            staged: &StagedFile,
-            buffer: &mut [u8],
-            offset: u64,
-        ) -> winfsp::Result<u32> {
+        fn read_staged(staged: &StagedFile, buffer: &mut [u8], offset: u64) -> winfsp::Result<u32> {
             let mut file = File::open(&staged.record.local_path)
                 .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
             file.seek(SeekFrom::Start(offset))
@@ -722,12 +733,7 @@ mod windows_host {
             // handles. The durable local stage remains until cloud/index commit.
         }
 
-        fn cleanup(
-            &self,
-            context: &Self::FileContext,
-            _file_name: Option<&U16CStr>,
-            _flags: u32,
-        ) {
+        fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, _flags: u32) {
             if context.delete_pending.swap(false, Ordering::AcqRel) {
                 let mut delete_path = self.current_path(context);
                 if let Some(staged) = &context.staged {
@@ -788,9 +794,12 @@ mod windows_host {
             if max_len == 0 {
                 return Ok(0);
             }
-            let response = self
-                .broker
-                .request("read", &self.current_path(context), Some(offset), Some(max_len as u32))?;
+            let response = self.broker.request(
+                "read",
+                &self.current_path(context),
+                Some(offset),
+                Some(max_len as u32),
+            )?;
             let encoded = response
                 .get("dataBase64")
                 .and_then(Value::as_str)
@@ -825,13 +834,11 @@ mod windows_host {
                 .metadata()
                 .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?
                 .len();
-            let write_offset = if write_to_eof {
-                current_size
-            } else {
-                offset
-            };
+            let write_offset = if write_to_eof { current_size } else { offset };
             let write_len = if constrained_io {
-                current_size.saturating_sub(write_offset).min(buffer.len() as u64) as usize
+                current_size
+                    .saturating_sub(write_offset)
+                    .min(buffer.len() as u64) as usize
             } else {
                 buffer.len()
             };
@@ -929,7 +936,8 @@ mod windows_host {
                 let updated = self.update_staged_path(staged, &new_path)?;
                 self.broker.stage(&updated)?;
             } else {
-                self.broker.request_rename(&old_path, &new_path, replace_if_exists)?;
+                self.broker
+                    .request_rename(&old_path, &new_path, replace_if_exists)?;
             }
             if let Ok(mut renamed) = context.renamed_path.lock() {
                 *renamed = Some(new_path);
@@ -972,27 +980,30 @@ mod windows_host {
                     .and_then(Value::as_array)
                     .ok_or_else(|| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
 
-                let mut listed: Vec<(String, bool, u64)> =
-                    [(".".to_string(), true, 0u64), ("..".to_string(), true, 0u64)]
-                        .into_iter()
-                        .chain(entries.iter().filter_map(|entry| {
-                            Some((
-                                entry.get("name")?.as_str()?.to_string(),
-                                entry.get("isDirectory")?.as_bool()?,
-                                entry.get("size").and_then(Value::as_u64).unwrap_or(0),
-                            ))
-                        }))
-                        .collect();
-                let mut names: std::collections::HashSet<String> =
-                    listed.iter().map(|(name, _, _)| name.to_ascii_lowercase()).collect();
+                let mut listed: Vec<(String, bool, u64)> = [
+                    (".".to_string(), true, 0u64),
+                    ("..".to_string(), true, 0u64),
+                ]
+                .into_iter()
+                .chain(entries.iter().filter_map(|entry| {
+                    Some((
+                        entry.get("name")?.as_str()?.to_string(),
+                        entry.get("isDirectory")?.as_bool()?,
+                        entry.get("size").and_then(Value::as_u64).unwrap_or(0),
+                    ))
+                }))
+                .collect();
+                let mut names: std::collections::HashSet<String> = listed
+                    .iter()
+                    .map(|(name, _, _)| name.to_ascii_lowercase())
+                    .collect();
                 for (name, size) in self.staged_children(&current_path)? {
                     if names.insert(name.to_ascii_lowercase()) {
                         listed.push((name, false, size));
                     }
                 }
 
-                for (name, is_directory, size) in listed.into_iter()
-                {
+                for (name, is_directory, size) in listed.into_iter() {
                     let mut info = DirInfo::<255>::new();
                     *info.file_info_mut() = FileInfo {
                         file_attributes: if is_directory {
