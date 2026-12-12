@@ -517,6 +517,7 @@ async function bootstrapTeleDriveInner(
         await invoke("log_vault_state", {
           state: `BOOTSTRAP_ORPHAN_RECOVER count=${newOrphans.length} total=${cleaned.length}`,
         }).catch(() => {});
+        if (orphanScanSignal.aborted) return;
         fireAndForgetSaveIndex(channelId, finalState);
       }
     }
@@ -556,6 +557,7 @@ async function bootstrapTeleDriveInner(
     await invoke("log_vault_state", {
       state: `BOOTSTRAP_ORPHAN_SCAN_DONE files=${useFileStore.getState().files.length}`,
     }).catch(() => {});
+    if (orphanScanSignal.aborted) return;
 
     void flushDeletionTombstones(channelId);
 
@@ -567,6 +569,7 @@ async function bootstrapTeleDriveInner(
     // loadIndex), because the orphan scan pulls the freshest slice and any
     // newer messages sent during bootstrap would be missed otherwise.
     try {
+      if (orphanScanSignal.aborted) return;
       const observedIds = (recentMessages || [])
         .map((m: any) => Number(m?.id))
         .filter((id: number) => Number.isFinite(id) && id > 0);
