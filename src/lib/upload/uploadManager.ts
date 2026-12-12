@@ -62,6 +62,7 @@ type DurablePathUpload = {
 
 let durableQueueSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let durableQueueRestorePromise: Promise<number> | null = null;
+let durableQueueSaveChain: Promise<void> = Promise.resolve();
 let lastDurableQueueSignature = "";
 
 function serializeDurablePathQueue(items: UploadItem[]): DurablePathUpload[] {
@@ -106,9 +107,17 @@ function scheduleDurableQueueSave(): void {
     const queue = serializeDurablePathQueue(useFileStore.getState().uploadQueue);
     const signature = JSON.stringify(queue);
     if (signature === lastDurableQueueSignature) return;
-    void invoke("save_upload_queue", { queue })
-      .then(() => {
-        lastDurableQueueSignature = signature;
+
+    // Serialize native writes: two queue snapshots must never race through the
+    // same temporary filename and let an older snapshot overwrite a newer one.
+    durableQueueSaveChain = durableQueueSaveChain
+      .catch(() => undefined)
+      .then(async () => {
+        const latestQueue = serializeDurablePathQueue(useFileStore.getState().uploadQueue);
+        const latestSignature = JSON.stringify(latestQueue);
+        if (latestSignature === lastDurableQueueSignature) return;
+        await invoke("save_upload_queue", { queue: latestQueue });
+        lastDurableQueueSignature = latestSignature;
       })
       .catch((error) => {
         logger.warn("[uploadManager] Could not persist native upload queue; retrying:", error);
@@ -122,15 +131,48 @@ function scheduleDurableQueueSave(): void {
   }, NATIVE_UPLOAD_QUEUE_PERSIST_DEBOUNCE_MS);
 }
 
-// Persist only durable job-state transitions, not byte-progress updates.
-// The durable projection deliberately omits progress/speed/uploadedBytes, so a
-// continuously transferring large file cannot keep postponing its own queue
-// journal write forever. Telegram part acknowledgements live separately in
-// uploadCheckpoints.
+function durablePathUploadSignature(item: UploadItem): string | null {
+  if (item.winfspStageId || !item.file || typeof item.file !== "object" || !("path" in item.file)) {
+    return null;
+  }
+  const source = item.file as { name?: string; size?: number; path?: string; type?: string };
+  if (!source.path || typeof source.path !== "string" || item.status === "done") return null;
+  return JSON.stringify({
+    id: item.id,
+    name: item.name,
+    size: Math.max(0, Number(item.size) || 0),
+    status: item.status === "uploading" ? "pending" : item.status,
+    path: source.path,
+    sourceName: source.name || item.name,
+    sourceSize: Math.max(0, Number(source.size ?? item.size) || 0),
+    sourceType: source.type || getMimeFromExtension(item.name),
+    folderPath: item.folderPath || "/",
+    error: item.status === "error" ? item.error ?? "" : "",
+    priority: item.priority ?? "normal",
+    replaceExisting: item.replaceExisting === true,
+    retryCount: item.retryCount ?? 0,
+    nextAttemptAt: item.nextAttemptAt ?? 0,
+  });
+}
+
+// Compare only changed array slots and only durable fields. Progress callbacks
+// replace the active item object frequently; those updates are O(1) to ignore
+// and cannot continually reset the persistence debounce for a 20k-file queue.
 useFileStore.subscribe((state, previous) => {
-  const nextSignature = JSON.stringify(serializeDurablePathQueue(state.uploadQueue));
-  const previousSignature = JSON.stringify(serializeDurablePathQueue(previous.uploadQueue));
-  if (nextSignature !== previousSignature) scheduleDurableQueueSave();
+  const next = state.uploadQueue;
+  const prior = previous.uploadQueue;
+  if (next === prior) return;
+  if (next.length !== prior.length) {
+    scheduleDurableQueueSave();
+    return;
+  }
+  for (let i = 0; i < next.length; i += 1) {
+    if (next[i] === prior[i]) continue;
+    if (durablePathUploadSignature(next[i]) !== durablePathUploadSignature(prior[i])) {
+      scheduleDurableQueueSave();
+      return;
+    }
+  }
 });
 
 export async function initializePersistentUploadQueue(): Promise<number> {
