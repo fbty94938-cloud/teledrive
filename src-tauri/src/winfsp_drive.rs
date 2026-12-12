@@ -94,10 +94,11 @@ pub fn list_winfsp_pending_writes(app: tauri::AppHandle) -> Result<Vec<WinFspSta
             Ok(bytes) => bytes,
             Err(_) => continue,
         };
-        let mut record: WinFspStagedWrite = match serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
-            Ok(record) => record,
-            Err(_) => continue,
-        };
+        let mut record: WinFspStagedWrite =
+            match serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
+                Ok(record) => record,
+                Err(_) => continue,
+            };
         if !valid_stage_id(&record.stage_id) {
             continue;
         }
@@ -446,10 +447,11 @@ mod windows_host {
                     Ok(bytes) => bytes,
                     Err(_) => continue,
                 };
-                let record: WinFspStagedWrite = match serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
-                    Ok(record) if valid_stage_id(&record.stage_id) => record,
-                    _ => continue,
-                };
+                let record: WinFspStagedWrite =
+                    match serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
+                        Ok(record) if valid_stage_id(&record.stage_id) => record,
+                        _ => continue,
+                    };
                 let relative = record.relative_path.replace('\\', "/");
                 let (candidate_parent, name) = match relative.rsplit_once('/') {
                     Some((candidate_parent, name)) => (candidate_parent, name),
@@ -536,10 +538,11 @@ mod windows_host {
                     Ok(bytes) => bytes,
                     Err(_) => continue,
                 };
-                let record: WinFspStagedWrite = match serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
-                    Ok(record) => record,
-                    Err(_) => continue,
-                };
+                let record: WinFspStagedWrite =
+                    match serde_json::from_slice::<WinFspStagedWrite>(&bytes) {
+                        Ok(record) => record,
+                        Err(_) => continue,
+                    };
                 if record.relative_path.eq_ignore_ascii_case(relative_path)
                     && valid_stage_id(&record.stage_id)
                 {
