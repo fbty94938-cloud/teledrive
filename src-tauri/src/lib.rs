@@ -2359,6 +2359,8 @@ pub fn run() {
             winfsp_drive::start_winfsp_remote_mount,
             winfsp_drive::stop_winfsp_mount,
             winfsp_drive::respond_winfsp_request,
+            winfsp_drive::list_winfsp_pending_writes,
+            winfsp_drive::complete_winfsp_staged_write,
         ])
         .setup(|app| {
             #[cfg(not(mobile))]
