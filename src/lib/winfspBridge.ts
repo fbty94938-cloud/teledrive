@@ -159,29 +159,29 @@ async function renameCatalogPath(
     throw new Error("destination already exists");
   }
   const movingIds = new Set(oldPathFiles.map((file) => file.id));
+  const overwrittenIds = new Set(state.files.filter((file) => {
+    if (movingIds.has(file.id) || file.trashed) return false;
+    const key = pathKey(normalizeFolderFullPath(file.folderPath, file.name));
+    return key === newKey || (isDirectory && key.startsWith(newKey + "/"));
+  }).map((file) => file.id));
   const channelId = await activeStorageChannelId();
   const { name: destinationName, folderPath: destinationParent } = splitVirtualPath(newPath);
-  const next = state.files
-    .filter((file) => {
-      if (movingIds.has(file.id)) return true;
-      const key = pathKey(normalizeFolderFullPath(file.folderPath, file.name));
-      return !(key === newKey || (isDirectory && key.startsWith(newKey + "/")));
-    })
-    .map((file) => {
-      if (!movingIds.has(file.id)) return file;
-      const currentPath = normalizeFolderFullPath(file.folderPath, file.name);
-      const suffix = currentPath.slice(oldPath.length);
-      const target = normalizeFolderPath(newPath + suffix);
-      const parts = target.replace(/^\/+/, "").split("/").filter(Boolean);
-      const name = parts.pop()!;
-      return {
-        ...file,
-        name: currentPath === oldPath ? destinationName : name,
-        folderPath: currentPath === oldPath
-          ? destinationParent
-          : normalizeFolderPath(parts.length ? `/${parts.join("/")}` : "/"),
-      };
-    });
+  const next = state.files.map((file) => {
+    if (overwrittenIds.has(file.id)) return { ...file, trashed: true };
+    if (!movingIds.has(file.id)) return file;
+    const currentPath = normalizeFolderFullPath(file.folderPath, file.name);
+    const suffix = currentPath.slice(oldPath.length);
+    const target = normalizeFolderPath(newPath + suffix);
+    const parts = target.replace(/^\/+/, "").split("/").filter(Boolean);
+    const name = parts.pop()!;
+    return {
+      ...file,
+      name: currentPath === oldPath ? destinationName : name,
+      folderPath: currentPath === oldPath
+        ? destinationParent
+        : normalizeFolderPath(parts.length ? `/${parts.join("/")}` : "/"),
+    };
+  });
   await scheduleCatalogSnapshot(next, channelId);
 }
 
@@ -463,26 +463,52 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
     case "mkdir":
       await createWinFspDirectory(request.path);
       return { created: true };
-    case "rename":
+    case "rename": {
       if (!request.newPath) throw new Error("T: rename destination is missing.");
-      await renameCatalogPath(request.path, request.newPath, request.replaceIfExists === true);
-      if (request.stageId) {
-        for (const [key, staged] of pendingStagesByPath) {
-          if (staged.stageId !== request.stageId) continue;
-          pendingStagesByPath.delete(key);
-          pendingStagesByPath.set(pathKey(catalogPath(request.newPath)), {
-            ...staged,
-            relativePath: request.newPath,
-            updatedAt: Date.now(),
-          });
+      const existingRemote = findEntry(request.path);
+      const remoteBacked = request.wasRemote === true || Boolean(existingRemote);
+      const staged = request.stageId
+        ? [...pendingStagesByPath.values()].find((entry) => entry.stageId === request.stageId)
+        : undefined;
+
+      if (remoteBacked) {
+        await renameCatalogPath(request.path, request.newPath, request.replaceIfExists === true);
+      } else {
+        // A newly-created local T: file may be renamed before its first
+        // Telegram upload. Its native sidecar + upload-queue path are the
+        // source of truth until the first remote message exists.
+        if (!request.stageId || !request.operationId) {
+          throw new Error("A local-only T: rename requires its durable stage and operation IDs.");
         }
-      }
-      if (request.operationId) {
         await invoke("complete_winfsp_pending_operation", {
           operationId: request.operationId,
         });
       }
+
+      if (request.stageId && staged) {
+        for (const [key, pending] of pendingStagesByPath) {
+          if (pending.stageId === request.stageId) pendingStagesByPath.delete(key);
+        }
+        const movedStage = {
+          ...staged,
+          relativePath: request.newPath,
+          updatedAt: Date.now(),
+        };
+        pendingStagesByPath.set(pathKey(catalogPath(request.newPath)), movedStage);
+        // Update the shared foreground upload job. If it is already uploading,
+        // the queue records this path/revision and schedules it after the
+        // current transaction, never dropping the new destination.
+        enqueueWinFspStagedWrite(movedStage);
+      }
+      if (remoteBacked && request.operationId) {
+        await invoke("complete_winfsp_pending_operation", {
+          operationId: request.operationId,
+        });
+      }
+      indexedFiles = null;
+      catalogIndex = null;
       return { renamed: true };
+    }
     case "delete": {
       const operationId = request.operationId;
       const deletePathKey = pathKey(catalogPath(request.path));
