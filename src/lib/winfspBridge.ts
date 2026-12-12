@@ -42,7 +42,7 @@ interface WinFspRequest {
 
 interface WinFspPendingOperation {
   operationId: string;
-  operation: "rename" | "delete";
+  operation: "mkdir" | "rename" | "delete";
   relativePath: string;
   newPath?: string;
   replaceIfExists: boolean;
@@ -80,6 +80,25 @@ let indexedFiles: TeleFile[] | null = null;
 let catalogIndex: CatalogIndex | null = null;
 const pendingStagesByPath = new Map<string, WinFspStagedWriteInput>();
 const pendingDeletePaths = new Set<string>();
+const pendingDirectoriesByPath = new Map<string, string>();
+let pendingOperationRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingOperationRetryDelayMs = 2_000;
+
+function schedulePendingOperationRetry(): void {
+  if (pendingOperationRetryTimer || isWebRuntime()) return;
+  const delay = pendingOperationRetryDelayMs;
+  pendingOperationRetryDelayMs = Math.min(120_000, Math.ceil(pendingOperationRetryDelayMs * 1.8));
+  pendingOperationRetryTimer = setTimeout(() => {
+    pendingOperationRetryTimer = null;
+    void recoverPendingWinFspOperations();
+  }, delay);
+}
+
+function clearPendingOperationRetry(): void {
+  if (pendingOperationRetryTimer) clearTimeout(pendingOperationRetryTimer);
+  pendingOperationRetryTimer = null;
+  pendingOperationRetryDelayMs = 2_000;
+}
 
 function isPendingDeletedPath(fullPathKey: string): boolean {
   for (const deletedPath of pendingDeletePaths) {
@@ -144,7 +163,16 @@ async function renameCatalogPath(
   const source = state.files.find((file) =>
     pathKey(normalizeFolderFullPath(file.folderPath, file.name)) === oldKey && !file.trashed
   );
-  if (!source) throw new Error("source not found");
+  if (!source) {
+    // A previous attempt may have committed the rename and lost its response
+    // before the local operation journal was cleared. Treat that state as
+    // success so recovery is idempotent.
+    const alreadyMoved = state.files.some((file) =>
+      pathKey(normalizeFolderFullPath(file.folderPath, file.name)) === newKey && !file.trashed
+    );
+    if (alreadyMoved) return;
+    throw new Error("source not found");
+  }
   const isDirectory = isFolder(source);
   const sourcePrefix = oldKey + "/";
   const destinationExists = state.files.some((file) => {
@@ -196,7 +224,15 @@ async function trashCatalogPath(relativePath: string): Promise<void> {
   const source = state.files.find((file) =>
     pathKey(normalizeFolderFullPath(file.folderPath, file.name)) === targetKey && !file.trashed
   );
-  if (!source) throw new Error("file not found");
+  if (!source) {
+    // A retry after a successful Trash commit must be a no-op, not a permanent
+    // "file not found" that leaves the durable T: operation journal behind.
+    const alreadyTrashed = state.files.some((file) =>
+      pathKey(normalizeFolderFullPath(file.folderPath, file.name)) === targetKey && file.trashed
+    );
+    if (alreadyTrashed) return;
+    throw new Error("file not found");
+  }
   const recursive = isFolder(source);
   const next = state.files.map((file) => {
     const key = pathKey(normalizeFolderFullPath(file.folderPath, file.name));
@@ -210,8 +246,10 @@ async function trashCatalogPath(relativePath: string): Promise<void> {
 
 function getCatalogIndex(): CatalogIndex {
   const state = useFileStore.getState();
-  if (state.indexLoadState !== "ready" || !state.bootstrapComplete) {
-    throw new Error("TeleDrive catalog is not ready yet. Wait for the initial Telegram index sync.");
+  // Keep the last complete in-memory snapshot browseable while a later remote
+  // refresh is incomplete. Mutations remain gated on indexLoadState === ready.
+  if (!state.files.length || !state.bootstrapComplete) {
+    throw new Error("TeleDrive catalog has no usable cached snapshot yet.");
   }
 
   if (indexedFiles !== state.files || !catalogIndex) {
@@ -276,6 +314,10 @@ function statEntry(relativePath: string) {
   if (fullPath === "/") {
     return { exists: true, isDirectory: true, size: 0, indexNumber: 1 };
   }
+  const pendingDirectory = pendingDirectoriesByPath.get(pathKey(fullPath));
+  if (pendingDirectory) {
+    return { exists: true, isDirectory: true, size: 0, indexNumber: 0, pending: true };
+  }
   const staged = stagedPathEntry(relativePath);
   if (staged) {
     return { exists: true, isDirectory: false, size: staged.size, indexNumber: 0, staged: true };
@@ -298,6 +340,19 @@ function listDirectory(relativePath: string): { entries: WinFspEntry[] } {
   const merged = new Map<string, WinFspEntry>();
   for (const entry of getCatalogIndex().children.get(pathKey(parent)) ?? []) {
     merged.set(entry.name.normalize("NFC").toLocaleLowerCase("en-US"), entry);
+  }
+  for (const pendingDirectory of pendingDirectoriesByPath.values()) {
+    const parts = pendingDirectory.replace(/^\/+/, "").split("/").filter(Boolean);
+    const name = parts.pop();
+    if (!name) continue;
+    const directoryParent = normalizeFolderPath(parts.length ? `/${parts.join("/")}` : "/");
+    if (pathKey(directoryParent) === pathKey(parent)) {
+      merged.set(name.normalize("NFC").toLocaleLowerCase("en-US"), {
+        name,
+        isDirectory: true,
+        size: 0,
+      });
+    }
   }
   for (const staged of pendingStagesByPath.values()) {
     const stagedFullPath = catalogPath(staged.relativePath);
@@ -460,9 +515,30 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
       enqueueWinFspStagedWrite(stage);
       return { queued: true, stageId: stage.stageId };
     }
-    case "mkdir":
-      await createWinFspDirectory(request.path);
-      return { created: true };
+    case "mkdir": {
+      const directoryPath = catalogPath(request.path);
+      const key = pathKey(directoryPath);
+      pendingDirectoriesByPath.set(key, directoryPath);
+      try {
+        await createWinFspDirectory(request.path);
+        if (request.operationId) {
+          await invoke("complete_winfsp_pending_operation", {
+            operationId: request.operationId,
+          });
+        }
+        pendingDirectoriesByPath.delete(key);
+        indexedFiles = null;
+        catalogIndex = null;
+        clearPendingOperationRetry();
+        return { created: true };
+      } catch (error) {
+        // The native operation journal remains durable. Keep the directory
+        // visible in the mounted T: overlay and retry when the index/network
+        // becomes available again.
+        schedulePendingOperationRetry();
+        throw error;
+      }
+    }
     case "rename": {
       if (!request.newPath) throw new Error("T: rename destination is missing.");
       const existingRemote = request.wasRemote === true ? findEntry(request.path) : undefined;
@@ -505,6 +581,12 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
           operationId: request.operationId,
         });
       }
+      const oldPendingDirectoryKey = pathKey(catalogPath(request.path));
+      const pendingDirectory = pendingDirectoriesByPath.get(oldPendingDirectoryKey);
+      if (pendingDirectory) {
+        pendingDirectoriesByPath.delete(oldPendingDirectoryKey);
+        pendingDirectoriesByPath.set(pathKey(catalogPath(request.newPath)), catalogPath(request.newPath));
+      }
       indexedFiles = null;
       catalogIndex = null;
       return { renamed: true };
@@ -532,6 +614,8 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
         }
         await invoke("complete_winfsp_pending_operation", { operationId });
         pendingDeletePaths.delete(deletePathKey);
+        pendingDirectoriesByPath.delete(deletePathKey);
+        clearPendingOperationRetry();
         return { deleted: true };
       }
 
@@ -540,6 +624,8 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
         await invoke("complete_winfsp_pending_operation", { operationId });
       }
       pendingDeletePaths.delete(deletePathKey);
+      pendingDirectoriesByPath.delete(deletePathKey);
+      clearPendingOperationRetry();
       return { deleted: true };
     }
     default:
@@ -555,19 +641,33 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
 export async function recoverPendingWinFspOperations(): Promise<number> {
   const operations = await invoke<WinFspPendingOperation[]>("list_winfsp_pending_operations");
   let recovered = 0;
+  let failed = 0;
   for (const operation of operations) {
-    await handleRequest({
-      requestId: 0,
-      operation: operation.operation,
-      path: operation.relativePath,
-      operationId: operation.operationId,
-      stageId: operation.stageId,
-      wasRemote: operation.stageWasRemote,
-      newPath: operation.newPath,
-      replaceIfExists: operation.replaceIfExists,
-    });
-    recovered++;
+    try {
+      await handleRequest({
+        requestId: 0,
+        operation: operation.operation,
+        path: operation.relativePath,
+        operationId: operation.operationId,
+        stageId: operation.stageId,
+        wasRemote: operation.stageWasRemote,
+        newPath: operation.newPath,
+        replaceIfExists: operation.replaceIfExists,
+      });
+      recovered++;
+    } catch (error) {
+      failed++;
+      logger.info("[WinFsp] Durable filesystem operation remains queued:", operation.operation, operation.relativePath, error);
+      if (operation.operation === "mkdir") {
+        pendingDirectoriesByPath.set(
+          pathKey(catalogPath(operation.relativePath)),
+          catalogPath(operation.relativePath),
+        );
+      }
+    }
   }
+  if (failed > 0) schedulePendingOperationRetry();
+  else clearPendingOperationRetry();
   return recovered;
 }
 
@@ -595,6 +695,9 @@ export function listenForWinFspRequests(): Promise<() => void> {
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           logger.warn("[WinFsp] Remote request failed:", request.operation, request.path, message);
+          if (request.operation === "mkdir" || request.operation === "rename" || request.operation === "delete") {
+            schedulePendingOperationRetry();
+          }
           if (request.requestId !== 0) {
             await invoke("respond_winfsp_request", {
               requestId: request.requestId,
@@ -613,9 +716,9 @@ export function listenForWinFspRequests(): Promise<() => void> {
       }
     }),
     listen<WinFspPendingOperation>("winfsp-operation-complete", (event) => {
-      if (event.payload.operation === "delete") {
-        pendingDeletePaths.delete(pathKey(catalogPath(event.payload.relativePath)));
-      }
+      const key = pathKey(catalogPath(event.payload.relativePath));
+      if (event.payload.operation === "delete") pendingDeletePaths.delete(key);
+      if (event.payload.operation === "mkdir") pendingDirectoriesByPath.delete(key);
     }),
   ]).then(([requestUnlisten, completeUnlisten, operationUnlisten]) => () => {
     requestUnlisten();
