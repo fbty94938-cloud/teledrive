@@ -211,6 +211,82 @@ mod windows_host {
         | 0x4000_0000 | 0x1000_0000;
     static NEXT_STAGE_ID: AtomicU64 = AtomicU64::new(1);
 
+    fn persist_stage_record_file(
+        staging_root: &Path,
+        record: &WinFspStagedWrite,
+    ) -> winfsp::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        let target = staging_root.join(format!("{}.json", record.stage_id));
+        let temp = staging_root.join(format!(
+            "{}.json.tmp-{}",
+            record.stage_id,
+            NEXT_STAGE_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        let bytes = serde_json::to_vec(record)
+            .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+
+        // Flush the complete replacement record before swapping it into place.
+        // MoveFileExW replaces an existing destination atomically on Windows.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp)
+            .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
+        drop(file);
+
+        let source_wide: Vec<u16> = temp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let target_wide: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let moved = unsafe {
+            MoveFileExW(
+                PCWSTR(source_wide.as_ptr()),
+                PCWSTR(target_wide.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved.is_err() {
+            let _ = fs::remove_file(&temp);
+            return Err(FspError::NTSTATUS(0xC00000E5u32 as i32));
+        }
+        Ok(())
+    }
+
+    pub fn bind_staged_write_channel(
+        app: &AppHandle,
+        stage_id: &str,
+        channel_id: &str,
+    ) -> Result<(), String> {
+        let root = super::application_staging_root(app)?;
+        let path = root.join(format!("{stage_id}.json"));
+        let bytes = fs::read(&path)
+            .map_err(|error| format!("Could not load T: staging record: {error}"))?;
+        let mut record: WinFspStagedWrite = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("T: staging record is invalid: {error}"))?;
+        if record.stage_id != stage_id {
+            return Err("T: staging record identifier mismatch".to_string());
+        }
+        if let Some(existing) = record.channel_id.as_deref() {
+            if existing != channel_id {
+                return Err("T: staged write belongs to a different Telegram storage channel".to_string());
+            }
+        }
+        record.channel_id = Some(channel_id.to_string());
+        record.updated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        persist_stage_record_file(&root, &record)
+            .map_err(|_| "Could not durably bind T: staging record to the Telegram storage channel".to_string())
+    }
+
     type PendingResponse = Result<Value, String>;
 
     pub struct RequestBroker {
@@ -519,46 +595,7 @@ mod windows_host {
         }
 
         fn persist_stage_record(&self, record: &WinFspStagedWrite) -> winfsp::Result<()> {
-            use std::os::windows::ffi::OsStrExt;
-            use windows::core::PCWSTR;
-            use windows::Win32::Storage::FileSystem::{
-                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-            };
-
-            let target = self.stage_record_path(&record.stage_id);
-            let temp = self.staging_root.join(format!(
-                "{}.json.tmp-{}",
-                record.stage_id,
-                NEXT_STAGE_ID.fetch_add(1, Ordering::Relaxed),
-            ));
-            let bytes = serde_json::to_vec(record)
-                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-
-            // Flush the complete replacement record before swapping it into
-            // place. std::fs::rename does not replace an existing destination
-            // consistently on Windows; MoveFileExW does so atomically.
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            file.write_all(&bytes)
-                .and_then(|_| file.sync_all())
-                .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-            drop(file);
-
-            let source_wide: Vec<u16> = temp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-            let target_wide: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-            unsafe {
-                MoveFileExW(
-                    PCWSTR(source_wide.as_ptr()),
-                    PCWSTR(target_wide.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            }
-            .map_err(|_| FspError::NTSTATUS(0xC00000E5u32 as i32))?;
-
-            Ok(())
+            persist_stage_record_file(&self.staging_root, record)
         }
 
         fn create_stage(&self, relative_path: &str) -> winfsp::Result<StagedFile> {
