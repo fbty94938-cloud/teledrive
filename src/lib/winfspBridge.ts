@@ -191,6 +191,17 @@ registerWinFspStageRenameReconciler(async (write) => {
   );
 });
 
+// Startup recovery uses the same catalog mutation path as live Explorer
+// renames. The upload manager invokes this before requeueing a journaled stage.
+registerWinFspStageRenameReconciler(async (write) => {
+  if (!write.remotePath || write.remotePath === write.relativePath) return;
+  await renameCatalogPath(
+    write.remotePath,
+    write.relativePath,
+    write.renameReplaceIfExists === true,
+  );
+});
+
 async function trashCatalogPath(relativePath: string): Promise<void> {
   const state = useFileStore.getState();
   if (state.indexLoadState !== "ready" || !state.bootstrapComplete) {
