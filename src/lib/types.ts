@@ -79,4 +79,13 @@ export interface UploadItem {
   eta?: number;
   /** Bytes uploaded so far — updated during upload */
   uploadedBytes?: number;
+  /** Put filesystem write-back jobs ahead of bulk backup jobs. */
+  priority?: "foreground" | "normal";
+  /** Replace an existing file at the same virtual path after upload succeeds. */
+  replaceExisting?: boolean;
+  /** Durable WinFsp staging identifier; removed only after upload + index commit. */
+  winfspStageId?: string;
+  /** Retry bookkeeping for durable filesystem write-back jobs. */
+  retryCount?: number;
+  nextAttemptAt?: number;
 }
