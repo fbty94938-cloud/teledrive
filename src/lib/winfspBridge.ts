@@ -18,6 +18,8 @@ import { isWebRuntime } from "@/lib/runtime/bridge";
 import {
   enqueueWinFspStagedWrite,
   createWinFspDirectory,
+  beginWinFspStageEdit,
+  endWinFspStageEdit,
   registerWinFspStageRenameReconciler,
   type WinFspStagedWriteInput,
 } from "@/lib/upload/uploadManager";
@@ -445,22 +447,20 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
     }
     case "bind_stage": {
       if (!request.stageId) throw new Error("T: write-back stage identifier is missing.");
-      const queueId = `winfsp-${request.stageId}`;
-      const queued = useFileStore.getState().uploadQueue.find((item) => item.id === queueId);
-      if (queued?.status === "uploading") {
-        throw new Error("This T: file is already uploading. Wait for write-back to finish before editing it.");
+      // This reservation is synchronous and is also checked by processQueue
+      // immediately before a candidate enters "uploading".
+      beginWinFspStageEdit(request.stageId);
+      try {
+        const channelId = await activeStorageChannelId();
+        await invoke("bind_winfsp_staged_write_channel", {
+          stageId: request.stageId,
+          channelId,
+        });
+        return { bound: true, channelId };
+      } catch (error) {
+        endWinFspStageEdit(request.stageId);
+        throw error;
       }
-      if (queued && queued.status !== "done") {
-        // Withdraw a merely pending retry while Explorer has the file open.
-        // cleanup() will enqueue the final, closed-file contents again.
-        useFileStore.getState().removeFromQueue(queueId);
-      }
-      const channelId = await activeStorageChannelId();
-      await invoke("bind_winfsp_staged_write_channel", {
-        stageId: request.stageId,
-        channelId,
-      });
-      return { bound: true, channelId };
     }
     case "stage": {
       if (!request.stageId || !request.localPath || !Number.isFinite(request.size)) {
@@ -512,14 +512,7 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
       return { renamed: true };
     case "delete": {
       if (request.stageId) {
-        const stageQueueId = `winfsp-${request.stageId}`;
-        const queueItem = useFileStore.getState().uploadQueue.find((item) => item.id === stageQueueId);
-        if (queueItem?.status === "uploading") {
-          throw new Error("This T: file is currently uploading. Wait for write-back to finish before deleting it.");
-        }
-        if (queueItem && queueItem.status !== "done") {
-          useFileStore.getState().removeFromQueue(stageQueueId);
-        }
+        beginWinFspStageEdit(request.stageId);
 
         // A newly-created staged file has no remote catalog row yet. An edit
         // of an existing file does, and must commit its tombstone before the
@@ -532,6 +525,7 @@ async function handleRequest(request: WinFspRequest): Promise<unknown> {
           if (stage.stageId === request.stageId) pendingStagesByPath.delete(key);
         }
         await invoke("complete_winfsp_staged_write", { stageId: request.stageId });
+        endWinFspStageEdit(request.stageId);
         return { deleted: true, staged: true };
       }
 
@@ -580,6 +574,7 @@ export function listenForWinFspRequests(): Promise<() => void> {
       })();
     }),
     listen<string>("winfsp-writeback-complete", (event) => {
+      endWinFspStageEdit(event.payload);
       for (const [key, stage] of pendingStagesByPath) {
         if (stage.stageId === event.payload) pendingStagesByPath.delete(key);
       }
