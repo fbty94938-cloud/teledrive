@@ -257,15 +257,52 @@ fn application_staging_root(app: &tauri::AppHandle) -> Result<std::path::PathBuf
 pub struct WinFspStagingInfo {
     pub path: String,
     pub is_default: bool,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[cfg(target_os = "windows")]
+fn staging_volume_space(path: &std::path::Path) -> (u64, u64) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut available_to_caller = 0u64;
+    let mut total_bytes = 0u64;
+    let result = unsafe {
+        windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            PCWSTR(wide_path.as_ptr()),
+            Some(&mut available_to_caller as *mut u64),
+            Some(&mut total_bytes as *mut u64),
+            None,
+        )
+    };
+    if result.is_ok() {
+        (available_to_caller, total_bytes)
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn staging_volume_space(_path: &std::path::Path) -> (u64, u64) {
+    (0, 0)
 }
 
 #[tauri::command]
 pub fn get_winfsp_staging_directory(app: tauri::AppHandle) -> Result<WinFspStagingInfo, String> {
     let path = application_staging_root(&app)?;
     let default = default_application_staging_root(&app)?;
+    let (free_bytes, total_bytes) = staging_volume_space(&path);
     Ok(WinFspStagingInfo {
         is_default: path == default,
         path: path.to_string_lossy().into_owned(),
+        free_bytes,
+        total_bytes,
     })
 }
 
@@ -502,9 +539,12 @@ pub fn set_winfsp_staging_directory(
         std::fs::rename(&temporary, &config_path)
             .map_err(|error| format!("Could not activate T: staging folder: {error}"))?;
 
+        let (free_bytes, total_bytes) = staging_volume_space(&selected);
         Ok(WinFspStagingInfo {
             path: selected.to_string_lossy().into_owned(),
             is_default: selected == default_application_staging_root(&app)?,
+            free_bytes,
+            total_bytes,
         })
     }
 }
